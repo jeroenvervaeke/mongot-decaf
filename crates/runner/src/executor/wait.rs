@@ -1,0 +1,107 @@
+use std::time::Duration;
+
+use bson::{Bson, doc};
+
+use super::{Run, StepFailure};
+use crate::namespace::Namespace;
+use crate::scenario::{Action, WaitStep};
+
+/// How often a poll repeats. Polling only decides when a condition is seen, never the result.
+const POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+impl Run<'_, '_> {
+    pub(super) async fn wait(&mut self, index: usize, wait: &WaitStep) -> Result<(), StepFailure> {
+        match wait {
+            WaitStep::Ms(ms) => {
+                tokio::time::sleep(Duration::from_millis(*ms)).await;
+                Ok(())
+            }
+            WaitStep::Index {
+                index: target,
+                timeout_ms,
+            } => {
+                let timeout = self.scaled(*timeout_ms);
+                let uuid = self.collection_uuid(&target.ns).await?;
+                self.wait_index_status(&target.ns, &uuid, &target.name, &target.status, timeout)
+                    .await
+            }
+            WaitStep::Until { step, timeout_ms } => {
+                let timeout = self.scaled(*timeout_ms);
+                let deadline = tokio::time::Instant::now() + timeout;
+                loop {
+                    let attempt = if let Action::Wait(_) = &step.action {
+                        Err(StepFailure::scenario("wait.until holds a wait"))
+                    } else {
+                        match self.act(step).await {
+                            Ok(result) => self.check(index, step, &result),
+                            Err(e) => Err(e),
+                        }
+                    };
+                    match attempt {
+                        Ok(()) => return Ok(()),
+                        Err(last) if tokio::time::Instant::now() > deadline => {
+                            let mut failure = StepFailure::timeout(format!(
+                                "wait.until did not hold within {timeout:?}"
+                            ));
+                            failure.context = format!("last attempt: {last}");
+                            return Err(failure);
+                        }
+                        Err(_) => tokio::time::sleep(POLL_INTERVAL).await,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Polls `$listSearchIndexes` through `manageSearchIndex` until the index has a status.
+    pub(super) async fn wait_index_status(
+        &mut self,
+        ns: &Namespace,
+        uuid: &Bson,
+        name: &str,
+        status: &str,
+        timeout: Duration,
+    ) -> Result<(), StepFailure> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let seen = self.index_status(ns, uuid, name).await?;
+            if seen == status {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() > deadline {
+                return Err(StepFailure::timeout(format!(
+                    "index {ns}/{name} is {seen}, not {status}, after {timeout:?}"
+                )));
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    async fn index_status(
+        &mut self,
+        ns: &Namespace,
+        uuid: &Bson,
+        name: &str,
+    ) -> Result<String, StepFailure> {
+        let reply = self
+            .manage(doc! {
+                "manageSearchIndex": ns.collection(),
+                "$db": ns.db(),
+                "collectionUUID": uuid.clone(),
+                "userCommand": { "$listSearchIndexes": { "name": name } },
+            })
+            .await?;
+        let first = reply
+            .get_document("cursor")
+            .ok()
+            .and_then(|c| c.get_array("firstBatch").ok())
+            .and_then(|b| b.first())
+            .and_then(Bson::as_document);
+        Ok(match first {
+            None => "DOES_NOT_EXIST".to_owned(),
+            Some(index) => index.get_str("status").map(str::to_owned).map_err(|e| {
+                StepFailure::infrastructure(format!("list reply without status: {e}: {reply}"))
+            })?,
+        })
+    }
+}

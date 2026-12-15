@@ -1,0 +1,139 @@
+mod check;
+mod list;
+mod record;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand};
+use runner::reference::Reference;
+use runner::scenario::Tag;
+use runner::suite::Selection;
+
+/// Runs the mongot conformance scenarios against a mongot image.
+#[derive(Debug, Parser)]
+#[command(name = "runner", version)]
+pub struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run scenarios and check them, goldens included.
+    Check(check::CheckArgs),
+    /// Run scenarios twice against the reference image and write their goldens.
+    Record(record::RecordArgs),
+    /// List the selected scenarios without running them.
+    List(Common),
+}
+
+/// Options every command shares.
+#[derive(Debug, Args)]
+pub struct Common {
+    /// The conformance directory: scenarios, goldens, base-config.yaml and reference.yaml.
+    #[arg(long, default_value = "conformance")]
+    conformance: PathBuf,
+    /// The mongot image; defaults to the official image pinned in reference.yaml.
+    #[arg(long)]
+    image: Option<String>,
+    /// The mongod version from reference.yaml; defaults to the first one.
+    #[arg(long)]
+    mongod_version: Option<String>,
+    /// Only scenario files whose name contains this text. Repeatable.
+    #[arg(long = "file")]
+    files: Vec<String>,
+    /// Only this scenario id, or ids starting with the text before a trailing `*`. Repeatable.
+    #[arg(long = "id")]
+    ids: Vec<String>,
+    /// Skip scenarios with this tag. Repeatable.
+    #[arg(long = "skip-tag", value_enum)]
+    skip_tags: Vec<Tag>,
+    /// Shuffle the scenario order with this seed.
+    #[arg(long)]
+    seed: Option<u64>,
+    /// Prefix of container, volume and network names.
+    #[arg(long, default_value = "cf")]
+    prefix: String,
+    /// Multiplies every wait timeout.
+    #[arg(long, default_value_t = 1.0)]
+    timeout_factor: f64,
+    /// Leave a failed scenario's mongot container running, not only its volumes.
+    #[arg(long)]
+    keep_failed: bool,
+}
+
+impl Cli {
+    pub async fn run(self) -> anyhow::Result<ExitCode> {
+        match self.command {
+            Command::Check(args) => check::run(args).await,
+            Command::Record(args) => record::run(args).await,
+            Command::List(common) => list::run(&common),
+        }
+    }
+}
+
+/// The resolved images and selection of a command.
+struct Resolved {
+    mongot_image: String,
+    mongod_image: String,
+    mongod_version: String,
+    selection: Selection,
+}
+
+impl Common {
+    fn resolve(&self) -> anyhow::Result<Resolved> {
+        let reference = Reference::load(&self.conformance.join("reference.yaml"))?;
+        let mongod_version = match &self.mongod_version {
+            Some(v) => v.clone(),
+            None => reference
+                .mongod
+                .versions
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("reference.yaml lists no mongod version"))?,
+        };
+        let mongot_image = match &self.image {
+            Some(image) => image.clone(),
+            None => reference.official_mongot(&platform()?)?,
+        };
+        Ok(Resolved {
+            mongot_image,
+            mongod_image: reference.mongod(&mongod_version)?,
+            selection: Selection {
+                files: self.files.clone(),
+                ids: self.ids.clone(),
+                skip_tags: self.skip_tags.clone(),
+                mongod_version: mongod_version.clone(),
+                seed: self.seed,
+            },
+            mongod_version,
+        })
+    }
+
+    fn on_failure(&self) -> runner::mongot::Cleanup {
+        if self.keep_failed {
+            runner::mongot::Cleanup::KeepAll
+        } else {
+            runner::mongot::Cleanup::KeepVolumes
+        }
+    }
+
+    fn scenarios_dir(&self) -> PathBuf {
+        self.conformance.join("scenarios")
+    }
+
+    /// A per-process prefix, so two runs on one machine do not share containers.
+    fn run_prefix(&self) -> String {
+        format!("{}-{}", self.prefix, std::process::id())
+    }
+}
+
+/// The docker platform of this machine.
+fn platform() -> anyhow::Result<String> {
+    match std::env::consts::ARCH {
+        "x86_64" => Ok("linux/amd64".to_owned()),
+        "aarch64" => Ok("linux/arm64".to_owned()),
+        other => anyhow::bail!("no pinned image for architecture {other}"),
+    }
+}

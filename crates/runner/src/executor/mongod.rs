@@ -1,0 +1,358 @@
+use std::time::Duration;
+
+use bson::{Bson, Document, doc};
+
+use super::{Run, StepFailure};
+use crate::matcher::{GoldenMode, Matcher, Path};
+use crate::namespace::Namespace;
+use crate::proxy::{CommandMatcher, FaultAction, FaultRule, Recorded, Remaining, Transform};
+use crate::render;
+use crate::replset::{Target, UpdateSpec, WriteOp};
+use crate::scenario::{ExpectReceived, Fault, FindStep, Member, MongodStep, Times};
+use crate::template::Template;
+
+impl Run<'_, '_> {
+    pub(super) async fn mongod(&mut self, step: &MongodStep) -> Result<Document, StepFailure> {
+        match step {
+            MongodStep::Insert { .. }
+            | MongodStep::InsertGenerated { .. }
+            | MongodStep::Update { .. }
+            | MongodStep::Replace { .. }
+            | MongodStep::Delete { .. } => {
+                let op = self.write_op(step)?;
+                self.env.replset.write(&op).await.map_err(infra)?;
+            }
+            MongodStep::Transaction(steps) => {
+                let ops = steps
+                    .iter()
+                    .map(|s| self.write_op(s))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.env.replset.transaction(&ops).await.map_err(infra)?;
+            }
+            MongodStep::DropCollection { ns } => {
+                self.env.replset.drop_collection(ns).await.map_err(infra)?
+            }
+            MongodStep::RenameCollection {
+                from,
+                to,
+                drop_target,
+            } => {
+                self.env
+                    .replset
+                    .rename_collection(from, to, *drop_target)
+                    .await
+                    .map_err(infra)?;
+            }
+            MongodStep::DropDatabase { db } => {
+                self.env.replset.drop_database(db).await.map_err(infra)?
+            }
+            MongodStep::StepDown(options) => {
+                let options = self.document(options)?;
+                self.env.replset.step_down(options).await.map_err(infra)?;
+            }
+            MongodStep::TruncateOplogBefore(when) => {
+                if when != "now" {
+                    return Err(StepFailure::scenario(format!(
+                        "truncateOplogBefore: {when}; only `now` exists"
+                    )));
+                }
+                self.env.replset.truncate_oplog().await.map_err(infra)?;
+            }
+            MongodStep::Find(find) => return self.find(find).await,
+            MongodStep::AdminCommand(command) => {
+                let command = self.document(command)?;
+                if !command.contains_key("setParameter") {
+                    return Err(StepFailure::unsupported(
+                        "adminCommand other than setParameter",
+                    ));
+                }
+                let replies = self
+                    .env
+                    .replset
+                    .set_parameters(&command)
+                    .await
+                    .map_err(infra)?;
+                return Ok(doc! { "replies": replies });
+            }
+            MongodStep::StopMember(member) => {
+                self.env
+                    .replset
+                    .stop_members(target(*member))
+                    .await
+                    .map_err(infra)?;
+            }
+            MongodStep::StartMember(member) => self.start_members(target(*member)).await?,
+            MongodStep::RestartMember(member) => {
+                self.env
+                    .replset
+                    .stop_members(target(*member))
+                    .await
+                    .map_err(infra)?;
+                self.start_members(Target::All).await?;
+            }
+            MongodStep::ClearFaults(_) => self.env.proxy.clear_faults(),
+            MongodStep::Mark(name) => self.env.proxy.mark(name),
+            MongodStep::Fault(fault) => self.arm(fault)?,
+            MongodStep::ExpectReceived(expect) => return self.expect_received(expect),
+        }
+        Ok(Document::new())
+    }
+
+    fn write_op(&self, step: &MongodStep) -> Result<WriteOp, StepFailure> {
+        Ok(match step {
+            MongodStep::Insert { ns, docs } => WriteOp::Insert {
+                ns: ns.clone(),
+                docs: docs
+                    .iter()
+                    .map(|d| self.document(d))
+                    .collect::<Result<_, _>>()?,
+            },
+            MongodStep::InsertGenerated { ns, count, doc } => WriteOp::Insert {
+                ns: ns.clone(),
+                docs: self.generated(doc, *count)?,
+            },
+            MongodStep::Update {
+                ns,
+                filter,
+                update,
+                multi,
+            } => {
+                let update = match render::render(update, &self.captures).map_err(scenario)? {
+                    Bson::Document(d) => UpdateSpec::Document(d),
+                    Bson::Array(stages) => UpdateSpec::Pipeline(
+                        stages
+                            .into_iter()
+                            .map(|s| {
+                                s.as_document().cloned().ok_or_else(|| {
+                                    StepFailure::scenario(format!(
+                                        "pipeline stage {s} is not a document"
+                                    ))
+                                })
+                            })
+                            .collect::<Result<_, _>>()?,
+                    ),
+                    other @ (Bson::Double(_)
+                    | Bson::String(_)
+                    | Bson::Boolean(_)
+                    | Bson::Null
+                    | Bson::RegularExpression(_)
+                    | Bson::JavaScriptCode(_)
+                    | Bson::JavaScriptCodeWithScope(_)
+                    | Bson::Int32(_)
+                    | Bson::Int64(_)
+                    | Bson::Timestamp(_)
+                    | Bson::Binary(_)
+                    | Bson::ObjectId(_)
+                    | Bson::DateTime(_)
+                    | Bson::Symbol(_)
+                    | Bson::Decimal128(_)
+                    | Bson::Undefined
+                    | Bson::MaxKey
+                    | Bson::MinKey
+                    | Bson::DbPointer(_)) => {
+                        return Err(StepFailure::scenario(format!(
+                            "update {other} is neither a document nor a pipeline"
+                        )));
+                    }
+                };
+                WriteOp::Update {
+                    ns: ns.clone(),
+                    filter: self.document(filter)?,
+                    update,
+                    multi: *multi,
+                }
+            }
+            MongodStep::Replace { ns, filter, doc } => WriteOp::Replace {
+                ns: ns.clone(),
+                filter: self.document(filter)?,
+                doc: self.document(doc)?,
+            },
+            MongodStep::Delete { ns, filter } => WriteOp::Delete {
+                ns: ns.clone(),
+                filter: self.document(filter)?,
+            },
+            MongodStep::Transaction(_)
+            | MongodStep::DropCollection { .. }
+            | MongodStep::RenameCollection { .. }
+            | MongodStep::DropDatabase { .. }
+            | MongodStep::StepDown(_)
+            | MongodStep::TruncateOplogBefore(_)
+            | MongodStep::Find(_)
+            | MongodStep::AdminCommand(_)
+            | MongodStep::StopMember(_)
+            | MongodStep::StartMember(_)
+            | MongodStep::RestartMember(_)
+            | MongodStep::ClearFaults(_)
+            | MongodStep::Mark(_)
+            | MongodStep::Fault(_)
+            | MongodStep::ExpectReceived(_) => {
+                return Err(StepFailure::scenario(
+                    "a transaction holds only insert, update, replace and delete",
+                ));
+            }
+        })
+    }
+
+    async fn start_members(&mut self, target: Target) -> Result<(), StepFailure> {
+        let started = self
+            .env
+            .replset
+            .start_members(target)
+            .await
+            .map_err(infra)?;
+        for index in started {
+            if let Some(member) = self.env.replset.members().get(index) {
+                let address = std::net::SocketAddr::from(([127, 0, 0, 1], member.host_port));
+                self.env.proxy.set_upstream(index, address);
+            }
+        }
+        Ok(())
+    }
+
+    async fn find(&self, find: &FindStep) -> Result<Document, StepFailure> {
+        let ns = match (&find.ns, &find.db, &find.collection) {
+            (Some(ns), None, None) => ns.clone(),
+            (None, Some(db), Some(collection)) => {
+                let rendered = render::render(collection, &self.captures).map_err(scenario)?;
+                let name = rendered.as_str().ok_or_else(|| {
+                    StepFailure::scenario(format!("find collection {rendered} is not a string"))
+                })?;
+                Namespace::try_from(format!("{db}.{name}")).map_err(scenario)?
+            }
+            _ => {
+                return Err(StepFailure::scenario(
+                    "find needs either ns or db and collection",
+                ));
+            }
+        };
+        let filter = self.document(&find.filter)?;
+        let docs = self.env.replset.find(&ns, filter).await.map_err(infra)?;
+        Ok(doc! { "docs": docs })
+    }
+
+    fn arm(&self, fault: &Fault) -> Result<(), StepFailure> {
+        let reply = fault.reply.as_ref().map(|r| self.document(r)).transpose()?;
+        let transform = fault
+            .transform_reply
+            .as_ref()
+            .map(|t| {
+                let set = t
+                    .set
+                    .iter()
+                    .map(|(path, value)| {
+                        Ok((
+                            path.clone(),
+                            render::render(value, &self.captures).map_err(scenario)?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, StepFailure>>()?;
+                Ok::<_, StepFailure>(Transform {
+                    set,
+                    unset: t.unset.clone(),
+                })
+            })
+            .transpose()?;
+        self.env.proxy.arm(FaultRule {
+            matcher: CommandMatcher::new(fault.matcher.clone(), self.captures.clone()),
+            remaining: match fault.times {
+                Times::Count(n) => Remaining::Count(n),
+                Times::Always => Remaining::Always,
+            },
+            action: FaultAction {
+                delay: fault.delay_ms.map(Duration::from_millis),
+                reply,
+                close_connection: fault.close_connection,
+                transform,
+            },
+        });
+        Ok(())
+    }
+
+    /// The commands recorded since a mark that match, checked for count, first and last.
+    /// Returns `{count, first, last}` for captures.
+    fn expect_received(&self, expect: &ExpectReceived) -> Result<Document, StepFailure> {
+        let since = match &expect.since {
+            Some(mark) => self
+                .env
+                .proxy
+                .mark_seq(mark)
+                .ok_or_else(|| StepFailure::scenario(format!("no mark named `{mark}`")))?,
+            None => 0,
+        };
+        let matcher = CommandMatcher::new(expect.matcher.clone(), self.captures.clone());
+        let matching: Vec<Recorded> = self
+            .env
+            .proxy
+            .recorded_since(since)
+            .into_iter()
+            .filter(|r| matcher.matches(&r.command))
+            .collect();
+        let check = Matcher::new(&self.captures, GoldenMode::Record);
+        let count = i64::try_from(matching.len()).map_err(scenario)?;
+        if let Some(expected) = &expect.count {
+            check
+                .check_number(expected, count, &Path::root("count"))
+                .map_err(|m| self.received_mismatch(m, &matching))?;
+        }
+        let mut result = doc! { "count": count };
+        for (key, template, recorded) in [
+            ("first", &expect.first, matching.first()),
+            ("last", &expect.last, matching.last()),
+        ] {
+            let command = recorded.map(|r| Bson::Document(r.command.clone()));
+            if let Some(expected) = template {
+                check
+                    .check(
+                        &super::expect::as_partial(expected),
+                        command.as_ref(),
+                        &Path::root(key),
+                    )
+                    .map_err(|m| self.received_mismatch(m, &matching))?;
+            }
+            if let Some(command) = command {
+                result.insert(key, command);
+            }
+        }
+        Ok(result)
+    }
+
+    fn received_mismatch(
+        &self,
+        mismatch: crate::matcher::Mismatch,
+        matching: &[Recorded],
+    ) -> StepFailure {
+        let mut failure = StepFailure::mismatch(mismatch);
+        let shown: Vec<String> = matching
+            .iter()
+            .rev()
+            .take(5)
+            .map(|r| r.command.to_string())
+            .collect();
+        failure.context = format!(
+            "{} matching commands; the last ones:\n  {}",
+            matching.len(),
+            shown.join("\n  ")
+        );
+        failure
+    }
+
+    pub(super) fn document(&self, template: &Template) -> Result<Document, StepFailure> {
+        render::render_document(template, &self.captures).map_err(scenario)
+    }
+}
+
+fn target(member: Member) -> Target {
+    match member {
+        Member::Primary => Target::Primary,
+        Member::Secondary => Target::Secondary,
+        Member::All => Target::All,
+    }
+}
+
+fn infra(error: impl std::fmt::Display) -> StepFailure {
+    StepFailure::infrastructure(error.to_string())
+}
+
+fn scenario(error: impl std::fmt::Display) -> StepFailure {
+    StepFailure::scenario(error.to_string())
+}
