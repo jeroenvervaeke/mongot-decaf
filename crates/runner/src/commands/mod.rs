@@ -71,8 +71,9 @@ pub struct Common {
 }
 
 impl Cli {
-    /// Runs the command. Docker resources of runners that are gone are removed first, and this
-    /// runner's own are removed on every way out, a signal included.
+    /// Runs the command. Docker resources of runners that are gone are removed first, which
+    /// includes what `--keep-failed` kept. A run that finishes removes its own resources itself;
+    /// after an error or a signal they are removed here.
     pub async fn run(self) -> anyhow::Result<ExitCode> {
         if let Command::List(_) = self.command {
             return self.dispatch().await;
@@ -81,16 +82,20 @@ impl Cli {
         if stale > 0 {
             eprintln!("removed {stale} docker resources left by runners that are gone");
         }
-        let result = tokio::select! {
-            result = self.dispatch() => result,
+        tokio::select! {
+            result = self.dispatch() => {
+                if result.is_err() {
+                    docker::remove_owned(Owners::Me).await?;
+                }
+                result
+            }
             signal = shutdown_signal() => {
                 signal?;
                 eprintln!("interrupted, removing this run's containers");
+                docker::remove_owned(Owners::Me).await?;
                 Ok(ExitCode::from(130))
             }
-        };
-        docker::remove_owned(Owners::Me).await?;
-        result
+        }
     }
 
     async fn dispatch(self) -> anyhow::Result<ExitCode> {

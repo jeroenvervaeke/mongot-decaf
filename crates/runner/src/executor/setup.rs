@@ -289,11 +289,14 @@ impl Run<'_, '_> {
     }
 
     /// Where `manageSearchIndex` sends commands for an index on `ns`: the collection itself, or
-    /// for a view the collection the view reads from, with the view's name.
+    /// for a view the collection the view reads from, with the view's name. A collection that no
+    /// longer exists, such as one a step dropped, is addressed by the UUID setup gave it.
     pub(super) async fn index_target(&self, ns: &Namespace) -> Result<IndexTarget, StepFailure> {
         let mut current = ns.clone();
         for _ in 0..MAX_VIEW_DEPTH {
-            let info = self.collection_info(&current).await?;
+            let Some(info) = self.collection_info(&current).await? else {
+                return self.declared_target(&current, ns);
+            };
             match info.get_str("type") {
                 Ok("view") => {
                     let source = info
@@ -326,8 +329,36 @@ impl Run<'_, '_> {
         )))
     }
 
-    /// The `listCollections` entry of a collection or view.
-    async fn collection_info(&self, ns: &Namespace) -> Result<Document, StepFailure> {
+    /// The target of a collection that does not exist, from the UUID setup declared for it.
+    fn declared_target(
+        &self,
+        collection: &Namespace,
+        ns: &Namespace,
+    ) -> Result<IndexTarget, StepFailure> {
+        let uuid = self
+            .scenario
+            .setup
+            .mongod
+            .collections
+            .iter()
+            .find(|c| &c.ns == collection)
+            .and_then(|c| c.uuid)
+            .ok_or_else(|| {
+                StepFailure::scenario(format!(
+                    "collection {collection} does not exist and setup gives it no uuid"
+                ))
+            })?;
+        Ok(IndexTarget {
+            collection: collection.clone(),
+            uuid: Bson::Binary(bson::Binary::from_uuid(bson::Uuid::from_bytes(
+                uuid.into_bytes(),
+            ))),
+            view: (collection != ns).then(|| ns.collection().to_owned()),
+        })
+    }
+
+    /// The `listCollections` entry of a collection or view, if it exists.
+    async fn collection_info(&self, ns: &Namespace) -> Result<Option<Document>, StepFailure> {
         let reply = self
             .env
             .replset
@@ -337,14 +368,13 @@ impl Run<'_, '_> {
             )
             .await
             .map_err(|e| StepFailure::infrastructure(e.to_string()))?;
-        reply
+        Ok(reply
             .get_document("cursor")
             .ok()
             .and_then(|c| c.get_array("firstBatch").ok())
             .and_then(|b| b.first())
             .and_then(Bson::as_document)
-            .cloned()
-            .ok_or_else(|| StepFailure::scenario(format!("collection {ns} does not exist")))
+            .cloned())
     }
 
     pub(super) fn mongot(&self) -> Result<&Mongot, StepFailure> {
