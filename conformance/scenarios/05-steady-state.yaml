@@ -1,0 +1,3119 @@
+# Steady-state replication and synonym sync, observed from outside.
+#
+# Conventions used in this file:
+# - `path:line` comments are relative to src/main/java/com/xgen/mongot/.
+# - test.movies always has collection UUID c0ffee00-0000-4000-8000-000000000001 and
+#   test.synonyms has c0ffee00-0000-4000-8000-000000000002.
+# - Search replies are matched with `$$partial` on the envelope (`ok`, `cursor.id`, `cursor.ns`
+#   and any other top-level fields). The envelope belongs to the query and cursor areas; this
+#   area only owns which `_id`s come back. `$searchScore` is checked by type only, because the
+#   value is a Lucene score and is out of scope here.
+# - Commands recorded by the proxy are matched with a top-level `$$partial`. The Java driver adds
+#   `$db`, `lsid`, `$clusterTime` and possibly `$readPreference` and `readConcern` to every
+#   command; that session plumbing belongs to the driver, not to this area. Every field that
+#   mongot itself sets is listed explicitly, and fields it must not send are listed as `$$absent`.
+# - Index status names are the external ones returned by $listSearchIndexes (READY, BUILDING,
+#   STALE, FAILED, DOES_NOT_EXIST, PENDING), see server/command/management/util/IndexMapper.java:235.
+# - Scenarios that read status or synonym status after setup pass
+#   --internalListAllIndexesForTesting, which makes the community metadata updater persist index
+#   stats every 2 s instead of 30 s (config/provider/community/OnPremMongotBootstrapper.java:945).
+#
+# Hooks this file needs that the format does not define (each use is tagged `needs-hook`):
+# - keyTemplate: a string key or value containing `{{name}}` is expanded with a captured value
+#   before matching. Needed because mongot puts the index id inside field names
+#   (`fullDocument.<indexId>._id`), and `$$ref` can only stand for a value.
+# - featureFlags: `setup.mongot.featureFlags: { <flagName>: true }`. Parallel readers, priority
+#   scheduling and same-cursor throttling retry are static feature flags that the community
+#   config cannot turn on (featureflag/FeatureFlags.java:288).
+# - recordingMark: `mongod: { mark: <name> }` and `expectReceived: { since: <name>, ... }`, so a
+#   count can be limited to commands sent after a point in the script.
+# - generatedData: `mongod: { insertGenerated: { ns, count, doc } }` and the value generator
+#   `{ $$fill: { char: "x", bytes: N } }` for documents that are too large or too many to write
+#   out (16 MB events, 10,000-document collections).
+# - waitHttp: `wait.until` with an `http` step instead of a `client` step.
+# - captureReceived: `capture` on an `expectReceived` step, with paths rooted at `last`.
+# - waitReceived: `wait.until` with a `mongod.expectReceived` step, retried until it passes.
+# - viewIndex: the `setup.indexes` shortcut creating an index on a view, which means sending
+#   manageSearchIndex on the source collection with `view: { name, effectivePipeline }`.
+# - renameDropTarget: a `dropTarget: true` option on the `renameCollection` step.
+# - synonymDocLimit: setting the per-collection synonym document limit, which the community
+#   config does not expose (replication/mongodb/synonyms/SynonymDocumentIndexer.java:39).
+area: steady-state
+description: >-
+  Change stream aggregate and getMore shapes, CRUD visibility, batching and dedupe, large events,
+  drop, rename and invalidate, change stream errors, TTL restart, resume after restart, parallel
+  readers, scheduling config, and synonym collection sync.
+scenarios:
+
+  # ---------------------------------------------------------------------------------------------
+  # Outbound $changeStream aggregate: shape per index definition
+  # ---------------------------------------------------------------------------------------------
+
+  - id: steady-state.aggregate.dynamic-default-shape
+    title: A dynamic search index opens one $changeStream with the community default options and stage order
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamAggregateOperationFactory.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamAggregateOperationBuilder.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/MetadataNamespace.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/CommonReplicationConfig.java
+      - src/main/java/com/xgen/mongot/config/provider/community/MongoDbReplicationConfigMapper.java
+    tags: [protocol, replication, needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "Heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - client:
+          stream: m
+          method: manage
+          send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: { name: default } } }
+        capture: { indexId: reply.cursor.firstBatch.0.id }
+      - mongod:
+          expectReceived:
+            match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+            count: { $$gte: 1 }
+            last:
+              $$partial:
+                aggregate: movies
+                cursor: { batchSize: 0 }                  # replication/mongodb/common/ChangeStreamAggregateOperationFactory.java:55
+                # maxTimeMS carries changeStreamMaxTimeMs (default 1000,
+                # replication/mongodb/common/MongoDbReplicationConfig.java:23) through the driver's
+                # TimeoutContext (util/mongodb/BatchMongoClient.java:123). The driver decides whether
+                # it is int32 or int64, so only presence is checked here.
+                maxTimeMS: { $$any }
+                pipeline:
+                  - $changeStream:
+                      startAfter: { _data: { $$type: string } }   # ChangeStreamAggregateOperationFactory.java:91
+                      fullDocument: updateLookup                  # ChangeStreamAggregateOperationFactory.java:56
+                      showMigrationEvents: true                   # ChangeStreamAggregateOperationFactory.java:60
+                      matchCollectionUUIDForUpdateLookup: true    # ChangeStreamAggregateOperationBuilder.java:261, community default CommonReplicationConfig.java:85
+                      startAtOperationTime: { $$absent: true }
+                      showExpandedEvents: { $$absent: true }
+                  # needs-hook keyTemplate: MetadataNamespace.java:21
+                  - $addFields: { "fullDocument.{{indexId}}._id": "$fullDocument._id" }
+                  # community always enables splitting, MongoDbReplicationConfigMapper.java:34
+                  - $changeStreamSplitLargeEvent: {}       # ChangeStreamAggregateOperationBuilder.java:132
+
+  - id: steady-state.aggregate.dynamic-shape-without-index-id
+    title: The default pipeline has exactly three stages in the order $changeStream, $addFields, $changeStreamSplitLargeEvent
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamAggregateOperationBuilder.java
+    tags: [protocol, replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "Heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod:
+          expectReceived:
+            match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+            count: { $$gte: 1 }
+            # Stage order is fixed in ChangeStreamAggregateOperationBuilder.java:210-223.
+            # The $addFields key holds the index id, so its body is only type-checked here.
+            last:
+              $$partial:
+                pipeline:
+                  - { $changeStream: { $$type: object } }
+                  - { $addFields: { $$type: object } }
+                  - { $changeStreamSplitLargeEvent: {} }
+
+  - id: steady-state.aggregate.static-mapping-no-projection-on-small-collection
+    title: A static mapping on a small collection does not add an indexed-fields $project
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamAggregateOperationFactory.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/HeuristicChangeStreamModeSelector.java
+    tags: [protocol, replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "Heat", year: 1995 } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: false, fields: { title: { type: string } } } }
+    steps:
+      # The heuristic selector picks INDEXED_FIELDS only for collections with at least 10,000
+      # documents (replication/mongodb/common/HeuristicChangeStreamModeSelector.java:116,244), and the
+      # community mapper passes no projection override (MongoDbReplicationConfigMapper.java:64-80).
+      - mongod:
+          expectReceived:
+            match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+            count: { $$gte: 1 }
+            last:
+              $$partial:
+                pipeline:
+                  - { $changeStream: { $$type: object } }
+                  - { $addFields: { $$type: object } }
+                  - { $changeStreamSplitLargeEvent: {} }
+
+  - id: steady-state.aggregate.stored-source-no-projection-on-small-collection
+    title: storedSource does not change the pipeline while the index is in ALL_FIELDS mode
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamAggregateOperationFactory.java
+    tags: [protocol, replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "Heat", year: 1995 } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: false, fields: { title: { type: string } } }, storedSource: { include: [ year ] } }
+    steps:
+      - mongod:
+          expectReceived:
+            match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+            count: { $$gte: 1 }
+            last:
+              $$partial:
+                pipeline:   # ChangeStreamAggregateOperationFactory.java:63 only projects in INDEXED_FIELDS mode
+                  - { $changeStream: { $$type: object } }
+                  - { $addFields: { $$type: object } }
+                  - { $changeStreamSplitLargeEvent: {} }
+
+  - id: steady-state.aggregate.view-match-becomes-deleted-flag
+    title: A view $match is rewritten into an $addFields that sets the metadata deleted flag
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ViewPipeline.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamAggregateOperationBuilder.java
+    tags: [protocol, replication, needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "Heat", year: 1995 } ] }
+        views:
+          - { ns: test.recent_movies, viewOn: movies, pipeline: [ { $match: { $expr: { $gte: [ "$year", 2000 ] } } } ] }
+      indexes:
+        # The runner sends manageSearchIndex on the source collection with
+        # view: { name: recent_movies, effectivePipeline: [...] }; the format's index shortcut
+        # does not say how a view index is created.
+        - { ns: test.recent_movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - client:
+          stream: m
+          method: manage
+          send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, view: { name: recent_movies, effectivePipeline: [ { $match: { $expr: { $gte: [ "$year", 2000 ] } } } ] }, userCommand: { $listSearchIndexes: { name: default } } }
+        capture: { indexId: reply.cursor.firstBatch.0.id }
+      - mongod:
+          expectReceived:
+            match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+            count: { $$gte: 1 }
+            last:
+              $$partial:
+                aggregate: movies      # the stream is on the source collection, not the view
+                pipeline:
+                  - { $changeStream: { $$type: object } }
+                  - $addFields: { "fullDocument.{{indexId}}._id": "$fullDocument._id" }
+                  # replication/mongodb/common/ViewPipeline.java:111-153
+                  - $addFields:
+                      "fullDocument.{{indexId}}.deleted":
+                        $cond:
+                          - "$fullDocument.{{indexId}}.deleted"
+                          - true
+                          - $not: { $let: { vars: { CURRENT: "$fullDocument" }, in: { $gte: [ "$year", 2000 ] } } }
+                  - { $changeStreamSplitLargeEvent: {} }
+
+  - id: steady-state.aggregate.view-addfields-wrapped-in-let
+    title: A view $addFields is prefixed with fullDocument and evaluated with CURRENT bound to $fullDocument
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ViewPipeline.java
+    tags: [protocol, replication, needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "Heat", year: 1995 } ] }
+        views:
+          - { ns: test.titled, viewOn: movies, pipeline: [ { $addFields: { label: { $concat: [ "$title", "!" ] }, n: 1 } } ] }
+      indexes:
+        - { ns: test.titled, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod:
+          expectReceived:
+            match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+            count: { $$gte: 1 }
+            last:
+              $$partial:
+                pipeline:
+                  - { $changeStream: { $$type: object } }
+                  - { $addFields: { $$type: object } }
+                  # One $addFields per view stage, fields kept grouped: ViewPipeline.java:81-108
+                  - $addFields:
+                      fullDocument.label: { $let: { vars: { CURRENT: "$fullDocument" }, in: { $concat: [ "$title", "!" ] } } }
+                      fullDocument.n: { $let: { vars: { CURRENT: "$fullDocument" }, in: 1 } }
+                  - { $changeStreamSplitLargeEvent: {} }
+
+  - id: steady-state.aggregate.view-set-treated-as-addfields
+    title: A view $set stage is emitted as $addFields with the same rewrite
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ViewPipeline.java
+    tags: [protocol, replication, needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "Heat" } ] }
+        views:
+          - { ns: test.flagged, viewOn: movies, pipeline: [ { $set: { flag: true } } ] }
+      indexes:
+        - { ns: test.flagged, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod:
+          expectReceived:
+            match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+            count: { $$gte: 1 }
+            last:
+              $$partial:
+                pipeline:
+                  - { $changeStream: { $$type: object } }
+                  - { $addFields: { $$type: object } }
+                  - $addFields: { fullDocument.flag: { $let: { vars: { CURRENT: "$fullDocument" }, in: true } } }   # ViewPipeline.java:81
+                  - { $changeStreamSplitLargeEvent: {} }
+
+  - id: steady-state.aggregate.view-empty-match-dropped
+    title: An empty $match in a view pipeline produces no change stream stage
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ViewPipeline.java
+    tags: [protocol, replication, needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "Heat" } ] }
+        views:
+          - { ns: test.everything, viewOn: movies, pipeline: [ { $match: {} } ] }
+      indexes:
+        - { ns: test.everything, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod:
+          expectReceived:
+            match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+            count: { $$gte: 1 }
+            last:
+              $$partial:
+                pipeline:      # ViewPipeline.java:114-117 skips the empty $match
+                  - { $changeStream: { $$type: object } }
+                  - { $addFields: { $$type: object } }
+                  - { $changeStreamSplitLargeEvent: {} }
+
+  - id: steady-state.aggregate.view-stages-keep-order
+    title: Several view stages keep their order and sit between the metadata $addFields and the split stage
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ViewPipeline.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamAggregateOperationBuilder.java
+    tags: [protocol, replication, needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "Heat", year: 1995 } ] }
+        views:
+          - ns: test.v
+            viewOn: movies
+            pipeline:
+              - { $addFields: { decade: { $subtract: [ "$year", { $mod: [ "$year", 10 ] } ] } } }
+              - { $match: { $expr: { $eq: [ "$decade", 1990 ] } } }
+      indexes:
+        - { ns: test.v, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - client:
+          stream: m
+          method: manage
+          send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, view: { name: v, effectivePipeline: [ { $addFields: { decade: { $subtract: [ "$year", { $mod: [ "$year", 10 ] } ] } } }, { $match: { $expr: { $eq: [ "$decade", 1990 ] } } } ] }, userCommand: { $listSearchIndexes: { name: default } } }
+        capture: { indexId: reply.cursor.firstBatch.0.id }
+      - mongod:
+          expectReceived:
+            match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+            count: { $$gte: 1 }
+            last:
+              $$partial:
+                pipeline:
+                  - { $changeStream: { $$type: object } }
+                  - $addFields: { "fullDocument.{{indexId}}._id": "$fullDocument._id" }
+                  - $addFields: { fullDocument.decade: { $let: { vars: { CURRENT: "$fullDocument" }, in: { $subtract: [ "$year", { $mod: [ "$year", 10 ] } ] } } } }
+                  - $addFields:
+                      "fullDocument.{{indexId}}.deleted":
+                        $cond: [ "$fullDocument.{{indexId}}.deleted", true, { $not: { $let: { vars: { CURRENT: "$fullDocument" }, in: { $eq: [ "$decade", 1990 ] } } } } ]
+                  - { $changeStreamSplitLargeEvent: {} }
+
+  - id: steady-state.aggregate.excluded-changestream-fields
+    title: excludedChangestreamFields adds an exclusion $project right before the split stage
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamAggregateOperationFactory.java
+      - src/main/java/com/xgen/mongot/config/provider/community/CommunityReplicationConfig.java
+      - src/main/java/com/xgen/mongot/config/provider/community/MongoDbReplicationConfigMapper.java
+    tags: [protocol, replication]
+    setup:
+      mongot:
+        config: { advancedConfigs: { replication: { mongodb: { excludedChangestreamFields: [ wallTime, collectionUUID ] } } } }
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "Heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod:
+          expectReceived:
+            match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+            count: { $$gte: 1 }
+            last:
+              $$partial:
+                pipeline:
+                  - { $changeStream: { $$type: object } }
+                  - { $addFields: { $$type: object } }
+                  - { $project: { wallTime: 0, collectionUUID: 0 } }   # ChangeStreamAggregateOperationFactory.java:78-84
+                  - { $changeStreamSplitLargeEvent: {} }
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, title: "Ronin" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "ronin", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 2, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 15000
+
+  - id: steady-state.aggregate.max-time-from-config
+    title: changeStreamMaxTimeMs from the community config reaches the aggregate
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/ChangeStreamMongoClientFactory.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamMongoCursorClient.java
+      - src/main/java/com/xgen/mongot/util/mongodb/BatchMongoClient.java
+    tags: [protocol, replication]
+    setup:
+      mongot:
+        config: { advancedConfigs: { replication: { mongodb: { changeStreamMaxTimeMs: 2500 } } } }
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "Heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod:
+          expectReceived:
+            match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+            count: { $$gte: 1 }
+            # ChangeStreamMongoClientFactory.java:161 passes the value; BatchMongoClient.java:123-125
+            # sets it on the TimeoutSettings. The integer width (int32 or int64) is chosen by the
+            # driver, and the format has no width-agnostic numeric equality, so only presence is
+            # checked.
+            last: { $$partial: { maxTimeMS: { $$any } } }
+        note: maxTimeMS should equal 2500 numerically; the format cannot say that without fixing the BSON type
+
+  - id: steady-state.aggregate.starts-after-initial-sync-token
+    title: After initial sync the steady-state stream resumes with startAfter, never startAtOperationTime
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamAggregateOperationFactory.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/ChangeStreamMongoClientFactory.java
+    tags: [protocol, replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "Heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod:
+          expectReceived:
+            match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+            count: { $$gte: 1 }
+            last:
+              $$partial:
+                pipeline:
+                  - $changeStream:
+                      $$partial:
+                        startAfter: { _data: { $$type: string } }   # ChangeStreamAggregateOperationFactory.java:91
+                        startAtOperationTime: { $$absent: true }
+                  - { $$rest: true }
+
+  - id: steady-state.aggregate.one-stream-per-index
+    title: Two indexes on the same collection open two independent change streams
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/ChangeStreamManager.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/SyncChangeStreamDispatcher.java
+    tags: [protocol, replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "Heat" } ] }
+      indexes:
+        - { ns: test.movies, name: a, type: search, definition: { mappings: { dynamic: true } } }
+        - { ns: test.movies, name: b, type: search, definition: { mappings: { dynamic: false, fields: { title: { type: string } } } } }
+    steps:
+      # Each generation gets its own client stack; nothing is shared between indexes.
+      - mongod:
+          expectReceived:
+            match: { command: aggregate, ns: test.movies, pipeline0: $changeStream, pipeline: [ { $changeStream: { $$partial: { startAfter: { $$type: object } } } }, { $$rest: true } ] }
+            count: { $$gte: 2 }
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, title: "Ronin" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: a, text: { query: "ronin", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 2, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 15000
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: b, text: { query: "ronin", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 2, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 15000
+
+  - id: steady-state.getmore.shape
+    title: Change stream getMore names the cursor and collection and sends no batchSize
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamMongoCursorClient.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/ChangeStreamMongoClientFactory.java
+    tags: [protocol, replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "Heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      # Search indexes pass no getMore batch size (ChangeStreamMongoClientFactory.java:160);
+      # only auto-embedding indexes set one (ChangeStreamMongoCursorClient.java:199).
+      # Whether the driver adds maxTimeMS to getMore depends on its maxAwaitTimeMS, which mongot
+      # never sets, so maxTimeMS is not checked (see report).
+      - mongod:
+          expectReceived:
+            match: { command: getMore, collection: movies }
+            count: { $$gte: 2 }       # an idle stream polls continuously, one getMore per 1 s server wait
+            last: { $$partial: { getMore: { $$type: long }, collection: movies, batchSize: { $$absent: true } } }
+
+  - id: steady-state.projection.indexed-fields-after-heuristic
+    title: A static index on a large collection with big documents switches to INDEXED_FIELDS and reopens with a $project
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/HeuristicChangeStreamModeSelector.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/Projection.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/ModeAwareChangeStreamClient.java
+    tags: [protocol, replication, slow, needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: false, fields: { title: { type: string } } } }
+    steps:
+      # needs-hook generatedData: 10,000 documents of about 2 KB each, title short.
+      # Threshold 10,000 docs (HeuristicChangeStreamModeSelector.java:116) and full/projected size
+      # ratio above 8 (HeuristicChangeStreamModeSelector.java:130,250).
+      - mongod: { insertGenerated: { ns: test.movies, count: 10000, doc: { title: "t", pad: { $$fill: { char: "x", bytes: 2048 } } } } }
+      # The selector re-evaluates every minute (HeuristicChangeStreamModeSelector.java:34).
+      - wait: { ms: 75000 }
+      - mongod:
+          expectReceived:
+            match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+            count: { $$gte: 2 }
+            last:
+              $$partial:
+                pipeline:
+                  - { $changeStream: { $$partial: { startAfter: { $$type: object } } } }
+                  - { $addFields: { $$type: object } }
+                  # Projection.java:50-65 default paths plus the indexed path; the extra key is
+                  # "fullDocument.<indexId>" (Projection.java:80), so this is $$partial.
+                  - $project:
+                      $$partial:
+                        fullDocument.title: 1
+                        fullDocument._id: 1
+                        operationType: 1
+                        resumeToken: 1
+                        ns: 1
+                        documentKey: 1
+                        clusterTime: 1
+                        updateDescription: 1
+                        to: 1
+                  - { $changeStreamSplitLargeEvent: {} }
+      # The old cursor is killed when the mode changes.
+      - mongod:
+          expectReceived:
+            match: { command: killCursors, ns: test.movies }
+            count: { $$gte: 1 }
+
+  - id: steady-state.projection.dynamic-never-projects
+    title: A dynamic index never gets an indexed-fields $project even on a large collection
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/Projection.java
+    tags: [protocol, replication, slow, needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { insertGenerated: { ns: test.movies, count: 10000, doc: { title: "t", pad: { $$fill: { char: "x", bytes: 2048 } } } } }
+      - wait: { ms: 75000 }
+      - mongod:
+          expectReceived:
+            match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+            count: { $$gte: 1 }
+            last:
+              $$partial:
+                pipeline:   # Projection.java:116-118: a dynamic root returns no projection
+                  - { $changeStream: { $$type: object } }
+                  - { $addFields: { $$type: object } }
+                  - { $changeStreamSplitLargeEvent: {} }
+
+  # ---------------------------------------------------------------------------------------------
+  # CRUD becomes visible to search
+  # ---------------------------------------------------------------------------------------------
+
+  - id: steady-state.crud.insert-visible
+    title: An insert after initial sync becomes searchable
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamDocumentUtils.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "Heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, title: "Heat Wave" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 15000
+
+  - id: steady-state.crud.update-indexed-field
+    title: An update to an indexed field removes the old term and adds the new one
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamDocumentUtils.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreams.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "alpha" }, { _id: 2, title: "beta" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: false, fields: { title: { type: string } } } } }
+    steps:
+      - mongod: { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { title: "gamma" } } } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "gamma", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 15000
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "alpha", path: title } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [] } } } } }
+
+  - id: steady-state.crud.replace-visible
+    title: A replace re-indexes the whole document from fullDocument
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamDocumentUtils.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "alpha", plot: "bank" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { replace: { ns: test.movies, filter: { _id: 1 }, doc: { _id: 1, title: "omega" } } }   # ChangeStreamDocumentUtils.java:746
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "omega", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 15000
+      # The replaced document has no plot, so the old plot term must be gone.
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "bank", path: plot } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [] } } } } }
+
+  - id: steady-state.crud.delete-removes
+    title: A delete removes the document from search results
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamDocumentUtils.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" }, { _id: 2, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { delete: { ns: test.movies, filter: { _id: 1 } } }   # ChangeStreamDocumentUtils.java:757
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 2, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 15000
+
+  - id: steady-state.crud.unset-indexed-field
+    title: An $unset of an indexed field (removedFields) is applied
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreams.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat", year: 1995 } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: false, fields: { title: { type: string } } } } }
+    steps:
+      - mongod: { update: { ns: test.movies, filter: { _id: 1 }, update: { $unset: { title: "" } } } }   # ChangeStreams.java:54-79 counts removedFields
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [] } } } } }
+          timeoutMs: 15000
+
+  - id: steady-state.crud.nested-field-update
+    title: An update to a dotted path under a mapped document field is applied
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreams.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, info: { genre: "drama", studio: "x" } } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: false, fields: { info: { type: document, fields: { genre: { type: string } } } } } }
+    steps:
+      - mongod: { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { info.genre: "comedy" } } } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "comedy", path: info.genre } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 15000
+
+  - id: steady-state.crud.non-indexed-update-ignored
+    title: An update touching only non-indexed fields is witnessed but not applied
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamDocumentUtils.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreams.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/SyncChangeStreamDispatcher.java
+      - src/main/java/com/xgen/mongot/metrics/ServerStatusDataExtractor.java
+      - src/main/java/com/xgen/mongot/metrics/prometheus/PrometheusServer.java
+    tags: [replication, needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat", year: 1995 } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: false, fields: { title: { type: string } } } } }
+    steps:
+      - mongod: { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { year: 1996 } } } }
+      # A later indexed change proves the earlier batch was processed: batches of one index are
+      # indexed in stream order.
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, title: "marker" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "marker", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 2, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 15000
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+      # needs-hook waitHttp. Counter names: ServerStatusDataExtractor.java:357-358, namespace
+      # indexing.steadyStateChangeStream, Prometheus prefix mongot_ (PrometheusServer.java:307-311).
+      # witnessed counts updates with a post-image (ChangeStreamDocumentUtils.java:562); applicable
+      # only those that touch an indexed or stored path (ChangeStreamDocumentUtils.java:575).
+      - wait:
+          until:
+            http: { get: /metrics, port: metrics }
+            expect:
+              status: 200
+              text: { $$regex: "mongot_indexing_steadyStateChangeStream_witnessedChangeStreamUpdates_total\\{[^}]*\\} 1(\\.0)?\\n" }
+          timeoutMs: 15000
+      - http: { get: /metrics, port: metrics }
+        expect:
+          status: 200
+          text: { $$regex: "mongot_indexing_steadyStateChangeStream_applicableChangeStreamUpdates_total\\{[^}]*\\} 0(\\.0)?\\n" }
+
+  - id: steady-state.crud.stored-field-update-applied
+    title: An update to a stored-but-not-indexed field is applied and visible in storedSource
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreams.java
+      - src/main/java/com/xgen/mongot/index/definition/StoredSourceDefinition.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat", year: 1995 } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: false, fields: { title: { type: string } } }, storedSource: { include: [ year ] } }
+    steps:
+      - mongod: { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { year: 2001 } } } }
+      # isUsed covers stored paths (ChangeStreams.java:78); _id is stored implicitly
+      # (StoredSourceDefinition.java:229-231).
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, returnStoredSource: true, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { $$partial: { storedSource: { _id: 1, year: 2001 } } } ] } } } } }
+          timeoutMs: 15000
+
+  - id: steady-state.crud.update-then-delete
+    title: An update followed by a delete leaves the document absent even when updateLookup finds nothing
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamDocumentUtils.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" }, { _id: 2, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      # If both events land in one batch the delete wins the dedupe (ChangeStreamDocumentUtils.java:460).
+      # If the update is read after the delete committed, fullDocument is null and the update is
+      # itself turned into a delete (ChangeStreamDocumentUtils.java:541-556). Both paths give the
+      # same result.
+      - mongod: { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { title: "heat two" } } } }
+      - mongod: { delete: { ns: test.movies, filter: { _id: 1 } } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 2, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 15000
+
+  - id: steady-state.crud.delete-then-reinsert
+    title: Deleting and reinserting the same _id leaves exactly the new version
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamDocumentUtils.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "alpha" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { delete: { ns: test.movies, filter: { _id: 1 } } }
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 1, title: "beta" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "beta", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 15000
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "alpha", path: title } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [] } } } } }
+
+  - id: steady-state.crud.insert-many-each-once
+    title: A multi-document insert is indexed with each _id exactly once
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamDocumentUtils.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/DefaultIndexingWorkScheduler.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod:
+          insert:
+            ns: test.movies
+            docs:
+              - { _id: 1, tag: "all" }
+              - { _id: 2, tag: "all" }
+              - { _id: 3, tag: "all" }
+              - { _id: 4, tag: "all" }
+              - { _id: 5, tag: "all" }
+              - { _id: 6, tag: "all" }
+              - { _id: 7, tag: "all" }
+              - { _id: 8, tag: "all" }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "all", path: tag } } } }
+            expect:
+              reply:
+                $$partial:
+                  cursor:
+                    $$partial:
+                      nextBatch:
+                        $$unordered:
+                          - { _id: 1, $searchScore: { $$type: double } }
+                          - { _id: 2, $searchScore: { $$type: double } }
+                          - { _id: 3, $searchScore: { $$type: double } }
+                          - { _id: 4, $searchScore: { $$type: double } }
+                          - { _id: 5, $searchScore: { $$type: double } }
+                          - { _id: 6, $searchScore: { $$type: double } }
+                          - { _id: 7, $searchScore: { $$type: double } }
+                          - { _id: 8, $searchScore: { $$type: double } }
+          timeoutMs: 15000
+
+  - id: steady-state.crud.id-types
+    title: Updates and deletes address documents by _id of any BSON type
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamDocumentUtils.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.movies
+            uuid: "c0ffee00-0000-4000-8000-000000000001"
+            docs:
+              - { _id: "s", tag: "all" }
+              - { _id: { $oid: "65a000000000000000000001" }, tag: "all" }
+              - { _id: { a: 1, b: "x" }, tag: "all" }
+              - { _id: { $numberLong: "7" }, tag: "all" }
+              - { _id: 2.5, tag: "all" }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { delete: { ns: test.movies, filter: { _id: { a: 1, b: "x" } } } }
+      - mongod: { update: { ns: test.movies, filter: { _id: { $oid: "65a000000000000000000001" } }, update: { $set: { tag: "gone" } } } }
+      - mongod: { delete: { ns: test.movies, filter: { _id: 2.5 } } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "all", path: tag } } } }
+            expect:
+              reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: "s", $searchScore: { $$type: double } }, { _id: { $numberLong: "7" }, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 15000
+
+  - id: steady-state.crud.refresh-interval-config
+    title: A configured refresh interval still makes changes searchable after it elapses
+    source:
+      - src/main/java/com/xgen/mongot/config/provider/community/CommunityIndexingConfig.java
+      - src/main/java/com/xgen/mongot/config/provider/community/LuceneConfigMapper.java
+      - src/main/java/com/xgen/mongot/index/lucene/config/LuceneConfig.java
+    tags: [replication]
+    setup:
+      mongot:
+        config: { advancedConfigs: { indexing: { lucene: { refresh: { intervalMs: 3000 } } } } }
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      # Not-yet-visible cannot be asserted: the refresh timer phase is unknown, so a refresh can
+      # fire right after the insert. LuceneConfigMapper.java:43-47 maps the value; the default is
+      # 1 s (LuceneConfig.java:200).
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, title: "heat" } ] } }
+      - wait: { ms: 3500 }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 10000
+
+  # ---------------------------------------------------------------------------------------------
+  # Transactions, dedupe and ordering
+  # ---------------------------------------------------------------------------------------------
+
+  - id: steady-state.batch.transaction-insert-update-same-id
+    title: Insert and updates of one _id inside a transaction end in the final state
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamDocumentUtils.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      # All events share one clusterTime; handleDocumentEvents keeps the newest per documentKey
+      # (ChangeStreamDocumentUtils.java:454-473).
+      - mongod:
+          transaction:
+            - { insert: { ns: test.movies, docs: [ { _id: 1, title: "one" } ] } }
+            - { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { title: "two" } } } }
+            - { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { title: "three" } } } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "three", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 15000
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "one two", path: title } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [] } } } } }
+
+  - id: steady-state.batch.transaction-insert-delete-same-id
+    title: Insert then delete of one _id inside a transaction leaves nothing
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamDocumentUtils.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod:
+          transaction:
+            - { insert: { ns: test.movies, docs: [ { _id: 1, title: "ghost" } ] } }
+            - { delete: { ns: test.movies, filter: { _id: 1 } } }
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, title: "marker" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "marker", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 2, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 15000
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "ghost", path: title } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [] } } } } }
+
+  - id: steady-state.batch.transaction-many-documents
+    title: A transaction over several documents makes all of them visible
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamDocumentUtils.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, tag: "old" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod:
+          transaction:
+            - { insert: { ns: test.movies, docs: [ { _id: 2, tag: "all" }, { _id: 3, tag: "all" } ] } }
+            - { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { tag: "all" } } } }
+            - { replace: { ns: test.movies, filter: { _id: 3 }, doc: { _id: 3, tag: "all", extra: 1 } } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "all", path: tag } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } }, { _id: 3, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 15000
+
+  - id: steady-state.batch.transaction-other-collection-ignored
+    title: Writes to another collection in the same transaction do not reach the index
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamAggregateOperationBuilder.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [] }
+          - { ns: test.other, docs: [] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod:
+          transaction:
+            - { insert: { ns: test.other, docs: [ { _id: 9, tag: "all" } ] } }
+            - { insert: { ns: test.movies, docs: [ { _id: 1, tag: "all" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "all", path: tag } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 15000
+
+  - id: steady-state.batch.rapid-updates-final-wins
+    title: Rapid updates to one _id end in the last written value
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamDocumentUtils.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "v0" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { title: "v1" } } } }
+      - mongod: { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { title: "v2" } } } }
+      - mongod: { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { title: "v3" } } } }
+      - mongod: { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { title: "v4" } } } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "v4", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 15000
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "v0 v1 v2 v3", path: title } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [] } } } } }
+
+  - id: steady-state.batch.insert-then-non-indexed-update
+    title: An insert followed by a non-indexed update of the same _id is still indexed
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamDocumentUtils.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: false, fields: { title: { type: string } } } } }
+    steps:
+      # The newest event (non-indexed update) yields nothing, so the _id is not marked processed
+      # and the older insert is used (ChangeStreamDocumentUtils.java:460-473, 575-590).
+      - mongod:
+          transaction:
+            - { insert: { ns: test.movies, docs: [ { _id: 1, title: "heat", year: 1 } ] } }
+            - { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { year: 2 } } } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 15000
+
+  - id: steady-state.batch.ordering-across-batches
+    title: Changes from separate batches are applied in stream order
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/SchedulerQueue.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/SyncChangeStreamDispatcher.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "a0" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { title: "a1" } } } }
+      - wait: { ms: 1500 }   # crosses the 1 s getMore server wait so the next write lands in a later batch
+      - mongod: { delete: { ns: test.movies, filter: { _id: 1 } } }
+      - wait: { ms: 1500 }
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 1, title: "a2" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "a2", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 15000
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "a0 a1", path: title } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [] } } } } }
+
+  - id: steady-state.batch.view-document-leaves-and-reenters
+    title: A view index deletes a document that stops matching the view and re-adds it when it matches again
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ViewPipeline.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamDocumentUtils.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreams.java
+    tags: [replication, needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat", year: 2005 } ] }
+        views:
+          - { ns: test.recent_movies, viewOn: movies, pipeline: [ { $match: { $expr: { $gte: [ "$year", 2000 ] } } } ] }
+      indexes:
+        - { ns: test.recent_movies, name: default, type: search, definition: { mappings: { dynamic: false, fields: { title: { type: string } } } } }
+    steps:
+      # The deleted flag turns the update into a DELETE (ChangeStreamDocumentUtils.java:532-533).
+      # On a view every update counts as applicable (ChangeStreams.java:50-52), so an update of a
+      # non-indexed field can bring the document back.
+      - mongod: { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { year: 1990 } } } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, viewName: recent_movies, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [] } } } } }
+          timeoutMs: 15000
+      - mongod: { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { year: 2010 } } } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, viewName: recent_movies, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 15000
+
+  - id: steady-state.batch.view-insert-not-matching
+    title: An insert that does not match the view is not searchable through the view index
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ViewPipeline.java
+    tags: [replication, needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [] }
+        views:
+          - { ns: test.recent_movies, viewOn: movies, pipeline: [ { $match: { $expr: { $gte: [ "$year", 2000 ] } } } ] }
+      indexes:
+        - { ns: test.recent_movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 1, tag: "all", year: 1980 }, { _id: 2, tag: "all", year: 2020 } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, viewName: recent_movies, query: { index: default, text: { query: "all", path: tag } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 2, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 15000
+
+  # ---------------------------------------------------------------------------------------------
+  # Large events
+  # ---------------------------------------------------------------------------------------------
+
+  - id: steady-state.large.split-event-reassembled
+    title: An update whose event exceeds 16 MB arrives in fragments and is reassembled and indexed
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/SplitEventChangeStreamClient.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/FragmentBuffer.java
+    tags: [replication, needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          # needs-hook generatedData: a 7 MiB string. The $set below adds another 7 MiB field, so
+          # the event holds fullDocument (about 14 MiB) plus updateDescription (about 7 MiB) and the
+          # server must split it.
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "small", a: { $$fill: { char: "a", bytes: 7340032 } } } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: false, fields: { title: { type: string } } } } }
+    steps:
+      - mongod: { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { title: "large", b: { $$fill: { char: "b", bytes: 7340032 } } } } } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "large", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 30000
+      # Reassembly keeps the stream alive: the index never goes to a resync state.
+      - wait: { index: { ns: test.movies, name: default, status: READY }, timeoutMs: 5000 }
+
+  - id: steady-state.large.split-events-back-to-back
+    title: Several consecutive large updates, each split, are all applied in order
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/SplitEventChangeStreamClient.java
+    tags: [replication, needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "s0", a: { $$fill: { char: "a", bytes: 7340032 } } }, { _id: 2, title: "t0", a: { $$fill: { char: "a", bytes: 7340032 } } } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: false, fields: { title: { type: string } } } } }
+    steps:
+      # A fragment can only be the first event of a batch (while buffering) or the last one
+      # (SplitEventChangeStreamClient.java:90-115); the resume token while a fragment is buffered
+      # is the last complete event's _id (SplitEventChangeStreamClient.java:128-140).
+      - mongod: { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { title: "s1", b: { $$fill: { char: "b", bytes: 7340032 } } } } } }
+      - mongod: { update: { ns: test.movies, filter: { _id: 2 }, update: { $set: { title: "t1", b: { $$fill: { char: "b", bytes: 7340032 } } } } } }
+      - mongod: { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { title: "s2", b: { $$fill: { char: "c", bytes: 7340032 } } } } } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "s2 t1", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 45000
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "s0 s1 t0", path: title } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [] } } } } }
+
+  - id: steady-state.large.bson-too-large-rebuilds-while-queryable
+    title: BSONObjectTooLarge on getMore schedules a rebuild while the old index stays queryable
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/SteadyStateException.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java
+      - src/main/java/com/xgen/mongot/config/manager/IndexRecoveryStager.java
+      - src/main/java/com/xgen/mongot/server/command/management/util/IndexMapper.java
+    tags: [replication, fault, error]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod:
+          fault:
+            match: { command: getMore, collection: movies }
+            times: 1
+            reply: { ok: 0, code: 10334, codeName: BSONObjectTooLarge, errmsg: "BSONObj size: 17000000 (0x1036640) is invalid. Size must be between 0 and 16793600(16MB)" }
+      # 10334 -> NON_INVALIDATING_RESYNC (SteadyStateException.java:168-171) ->
+      # RECOVERING_NON_TRANSIENT (ReplicationIndexManager.java:1229), shown as STALE, or BUILDING once
+      # the rebuild is staged (IndexMapper.java:153-158, 238). Queries keep working throughout.
+      - wait:
+          until:
+            client: { stream: m, method: manage, send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: { name: default } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { status: { $$regex: "^(STALE|BUILDING)$" }, queryable: true } } ] } } } } }
+          timeoutMs: 20000
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+      - wait: { index: { ns: test.movies, name: default, status: READY }, timeoutMs: 60000 }
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, title: "heat" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 15000
+
+  # ---------------------------------------------------------------------------------------------
+  # Drop, rename, dropDatabase, invalidate
+  # ---------------------------------------------------------------------------------------------
+
+  - id: steady-state.lifecycle.drop-collection
+    title: Dropping the indexed collection makes the index DOES_NOT_EXIST
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/DecodingExecutorChangeStreamIndexManager.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java
+    tags: [replication]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { dropCollection: { ns: test.movies } }
+      # [drop, invalidate] -> DROPPED (DecodingExecutorChangeStreamIndexManager.java:483-506) ->
+      # handleCollectionDropped sets DOES_NOT_EXIST/INDEX_DROPPED (ReplicationIndexManager.java:1652-1673).
+      # The community DroppedCollectionIndexCleaner may later delete the catalog entry, so the
+      # runner must poll quickly enough to see this state before the 2 s metadata cycle removes it.
+      - wait: { index: { ns: test.movies, name: default, status: DOES_NOT_EXIST }, timeoutMs: 20000 }
+
+  - id: steady-state.lifecycle.drop-database
+    title: dropDatabase of the indexed collection's database makes the index DOES_NOT_EXIST
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/DecodingExecutorChangeStreamIndexManager.java
+    tags: [replication]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      # A collection stream sees drop then invalidate; a dropDatabase event would map the same
+      # way (DecodingExecutorChangeStreamIndexManager.java:504).
+      - mongod: { dropDatabase: { db: test } }
+      - wait: { index: { ns: test.movies, name: default, status: DOES_NOT_EXIST }, timeoutMs: 20000 }
+
+  - id: steady-state.lifecycle.drop-unrelated-collection
+    title: Dropping another collection or database does not affect the index
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamAggregateOperationBuilder.java
+    tags: [replication]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+          - { ns: test.other, docs: [ { _id: 1 } ] }
+          - { ns: other.things, docs: [ { _id: 1 } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { dropCollection: { ns: test.other } }
+      - mongod: { dropDatabase: { db: other } }
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, title: "heat" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 15000
+      - wait: { index: { ns: test.movies, name: default, status: READY }, timeoutMs: 5000 }
+
+  - id: steady-state.lifecycle.rename-follows-collection
+    title: Renaming the collection reopens the stream on the new name after the invalidate and keeps indexing
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/DecodingExecutorChangeStreamIndexManager.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/ChangeStreamIndexManager.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java
+    tags: [replication, needs-hook]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { renameCollection: { from: test.movies, to: test.films } }
+      # [rename, invalidate] -> RENAMED with the invalidate token
+      # (ChangeStreamIndexManager.java:362-374) -> resume on the new namespace
+      # (ReplicationIndexManager.java:1151-1174).
+      - wait:
+          until:
+            mongod:
+              expectReceived:
+                match: { command: aggregate, ns: test.films, pipeline0: $changeStream }
+                count: { $$gte: 1 }
+                last: { $$partial: { aggregate: films, pipeline: [ { $changeStream: { $$partial: { startAfter: { _data: { $$type: string } } } } }, { $$rest: true } ] } }
+          timeoutMs: 15000
+      - mongod: { insert: { ns: test.films, docs: [ { _id: 2, title: "heat" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: films, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 15000
+      - wait: { index: { ns: test.films, name: default, status: READY }, timeoutMs: 10000 }
+
+  - id: steady-state.lifecycle.rename-then-restart
+    title: After a rename and a restart mongot streams from the new namespace
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/ChangeStreamManager.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/ChangeStreamIndexManager.java
+    tags: [replication, restart, needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { renameCollection: { from: test.movies, to: test.films } }
+      - mongod: { insert: { ns: test.films, docs: [ { _id: 2, title: "heat" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: films, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 15000
+      - mongot: restart
+      # If the commit predates the rename, the token before the RENAME is replayed and the rename
+      # is seen again (ChangeStreamIndexManager.java:316-327); otherwise the committed namespace is
+      # films. Both end on test.films.
+      - mongod: { mark: afterRestart }        # needs-hook recordingMark
+      - wait:
+          until:
+            mongod:
+              expectReceived:
+                since: afterRestart
+                match: { command: aggregate, ns: test.films, pipeline0: $changeStream }
+                count: { $$gte: 1 }
+          timeoutMs: 60000
+      - mongod: { insert: { ns: test.films, docs: [ { _id: 3, title: "heat" } ] } }
+      - wait:
+          until:
+            client: { stream: q2, method: search, send: { search: films, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } }, { _id: 3, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 15000
+
+  - id: steady-state.lifecycle.rename-old-name-reused
+    title: A new collection created under the old name after a rename is not indexed
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java
+    tags: [replication, needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { renameCollection: { from: test.movies, to: test.films } }
+      - wait:
+          until:
+            mongod:
+              expectReceived: { match: { command: aggregate, ns: test.films, pipeline0: $changeStream }, count: { $$gte: 1 } }
+          timeoutMs: 15000
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 9, title: "heat" } ] } }   # creates a new test.movies with a new UUID
+      - mongod: { insert: { ns: test.films, docs: [ { _id: 2, title: "heat" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: films, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 15000
+
+  - id: steady-state.lifecycle.rename-over-indexed-collection
+    title: Renaming another collection over the indexed one with dropTarget drops the index
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/DecodingExecutorChangeStreamIndexManager.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreams.java
+    tags: [replication, needs-hook]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+          - { ns: test.incoming, docs: [ { _id: 5, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      # The format's renameCollection step needs a dropTarget option for this case.
+      # A rename whose destination is this index's namespace is DROPPED "collection overwritten"
+      # (DecodingExecutorChangeStreamIndexManager.java:516-526); if the server reports a plain drop
+      # instead, the result is the same.
+      - mongod: { renameCollection: { from: test.incoming, to: test.movies, dropTarget: true } }
+      - wait: { index: { ns: test.movies, name: default, status: DOES_NOT_EXIST }, timeoutMs: 20000 }
+
+  - id: steady-state.lifecycle.drop-while-stopped
+    title: A drop that happens while mongot is down is detected on start
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java
+    tags: [replication, restart]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongot: stop
+      - mongod: { dropCollection: { ns: test.movies } }
+      - mongot: start
+      # Either the replayed [drop, invalidate] gives DROPPED, or the startup UUID lookup gives
+      # COLLECTION_NOT_FOUND (ReplicationIndexManager.java:678). Both are DOES_NOT_EXIST.
+      - wait: { index: { ns: test.movies, name: default, status: DOES_NOT_EXIST }, timeoutMs: 60000 }
+
+  - id: steady-state.lifecycle.rename-while-stopped
+    title: A rename that happens while mongot is down is followed after start
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/ChangeStreamIndexManager.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/ChangeStreamManager.java
+    tags: [replication, restart]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongot: stop
+      - mongod: { renameCollection: { from: test.movies, to: test.films } }
+      - mongot: start
+      - mongod: { insert: { ns: test.films, docs: [ { _id: 2, title: "heat" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: films, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 60000
+
+  - id: steady-state.lifecycle.recreated-collection-not-adopted
+    title: Dropping and recreating a collection under the same name does not revive the index
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java
+    tags: [replication, needs-hook]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { dropCollection: { ns: test.movies } }
+      - wait: { index: { ns: test.movies, name: default, status: DOES_NOT_EXIST }, timeoutMs: 20000 }
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, title: "heat" } ] } }
+      # handleCollectionDropped moves the manager to SHUT_DOWN (ReplicationIndexManager.java:1671),
+      # so no new change stream is opened on the recreated collection.
+      - mongod: { mark: afterRecreate }   # needs-hook recordingMark
+      - wait: { ms: 3000 }
+      - mongod:
+          expectReceived:
+            since: afterRecreate
+            match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+            count: 0
+  # ---------------------------------------------------------------------------------------------
+  # Change stream errors
+  # ---------------------------------------------------------------------------------------------
+
+  - id: steady-state.errors.history-lost-real
+    title: Resuming from a token that fell off the oplog fails with 286 and the index is rebuilt while queryable
+    source:
+      - src/main/java/com/xgen/mongot/util/mongodb/Errors.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/SteadyStateException.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java
+    tags: [replication, restart, error, slow]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongot: stop
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, title: "heat" } ] } }
+      - mongod: { truncateOplogBefore: now }
+      - mongot: start
+      # 286 is in NON_INVALIDATING_ERROR_CODES (Errors.java:140-145) -> NON_INVALIDATING_RESYNC
+      # (SteadyStateException.java:173-175) -> rebuild while the old data answers queries.
+      - wait:
+          until:
+            client: { stream: m, method: manage, send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: { name: default } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { status: { $$regex: "^(STALE|BUILDING)$" }, queryable: true } } ] } } } } }
+          timeoutMs: 60000
+      - wait: { index: { ns: test.movies, name: default, status: READY }, timeoutMs: 120000 }
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+
+  - id: steady-state.errors.non-invalidating-codes
+    title: getMore errors 286, 280 and 136 each trigger a rebuild without losing queryability
+    source:
+      - src/main/java/com/xgen/mongot/util/mongodb/Errors.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/SteadyStateException.java
+    tags: [replication, fault, error]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { fault: { match: { command: getMore, collection: movies }, times: 1, reply: { ok: 0, code: 286, codeName: ChangeStreamHistoryLost, errmsg: "Resume of change stream was not possible, as the resume point may no longer be in the oplog." } } }
+      - wait:
+          until:
+            client: { stream: m, method: manage, send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: { name: default } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { status: { $$regex: "^(STALE|BUILDING)$" }, queryable: true } } ] } } } } }
+          timeoutMs: 20000
+      - wait: { index: { ns: test.movies, name: default, status: READY }, timeoutMs: 60000 }
+      - mongod: { fault: { match: { command: getMore, collection: movies }, times: 1, reply: { ok: 0, code: 280, codeName: ChangeStreamFatalError, errmsg: "fatal" } } }
+      - wait:
+          until:
+            client: { stream: m, method: manage, send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: { name: default } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { status: { $$regex: "^(STALE|BUILDING)$" }, queryable: true } } ] } } } } }
+          timeoutMs: 20000
+      - wait: { index: { ns: test.movies, name: default, status: READY }, timeoutMs: 60000 }
+      - mongod: { fault: { match: { command: getMore, collection: movies }, times: 1, reply: { ok: 0, code: 136, codeName: CappedPositionLost, errmsg: "capped position lost" } } }
+      - wait:
+          until:
+            client: { stream: m, method: manage, send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: { name: default } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { status: { $$regex: "^(STALE|BUILDING)$" }, queryable: true } } ] } } } } }
+          timeoutMs: 20000
+      - wait: { index: { ns: test.movies, name: default, status: READY }, timeoutMs: 60000 }
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+
+  - id: steady-state.errors.transient-getmore-resumes-same-token
+    title: An unclassified getMore error keeps the index READY and resumes after the 30 s backoff
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/SteadyStateException.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java
+    tags: [replication, fault, error, slow, needs-hook]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { mark: beforeFault }    # needs-hook recordingMark
+      - mongod: { fault: { match: { command: getMore, collection: movies }, times: 1, reply: { ok: 0, code: 2, codeName: BadValue, errmsg: "injected" } } }
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, title: "heat" } ] } }
+      # Other MongoExceptions are TRANSIENT (SteadyStateException.java:177); the status is not
+      # changed (ReplicationIndexManager.java:1094-1142) and steady state resumes from the
+      # in-memory resume info after DEFAULT_TRANSIENT_BACKOFF = 30 s (ReplicationIndexManager.java:81).
+      - wait: { ms: 5000 }
+      - wait: { index: { ns: test.movies, name: default, status: READY }, timeoutMs: 5000 }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 60000
+      - mongod:
+          expectReceived:
+            since: beforeFault
+            match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+            count: { $$gte: 1 }
+            last: { $$partial: { pipeline: [ { $changeStream: { $$partial: { startAfter: { _data: { $$type: string } } } } }, { $$rest: true } ] } }
+
+  - id: steady-state.errors.connection-closed-on-getmore
+    title: A dropped connection during getMore is a transient error and replication resumes
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/SteadyStateException.java
+    tags: [replication, fault, error, slow]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { fault: { match: { command: getMore, collection: movies }, times: 1, closeConnection: true } }
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, title: "heat" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 60000
+
+  - id: steady-state.errors.cursor-not-found
+    title: CursorNotFound on getMore reopens the stream from the last resume token
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/SteadyStateException.java
+    tags: [replication, fault, error, slow]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { fault: { match: { command: getMore, collection: movies }, times: 1, reply: { ok: 0, code: 43, codeName: CursorNotFound, errmsg: "cursor id 1 not found" } } }
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, title: "heat" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 60000
+
+  - id: steady-state.errors.aggregate-open-fails-transient
+    title: A failing change stream aggregate is retried after the transient backoff
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamMongoCursorClient.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java
+    tags: [replication, fault, error, slow]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      # Kill the current cursor first so the next action is an aggregate.
+      - mongod: { fault: { match: { command: getMore, collection: movies }, times: 1, reply: { ok: 0, code: 43, codeName: CursorNotFound, errmsg: "gone" } } }
+      - mongod: { fault: { match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }, times: 1, reply: { ok: 0, code: 11600, codeName: InterruptedAtShutdown, errmsg: "interrupted" } } }
+      # The open is not retried on the same client (ChangeStreamMongoCursorClient.java:160-164);
+      # the error becomes TRANSIENT and steady state resumes after the backoff.
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, title: "heat" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 100000
+
+  - id: steady-state.errors.match-uuid-unsupported-fallback
+    title: If mongod rejects matchCollectionUUIDForUpdateLookup, the next aggregate omits it
+    source:
+      - src/main/java/com/xgen/mongot/util/mongodb/Errors.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/ChangeStreamMongoClientFactory.java
+    tags: [replication, fault, error, slow, needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { fault: { match: { command: getMore, collection: movies }, times: 1, reply: { ok: 0, code: 43, codeName: CursorNotFound, errmsg: "gone" } } }
+      - mongod:
+          fault:
+            match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+            times: 1
+            # Errors.java:155-161 needs code 40415 and this exact text
+            reply: { ok: 0, code: 40415, codeName: IDLUnknownField, errmsg: "BSON field '$changeStream.matchCollectionUUIDForUpdateLookup' is an unknown field." }
+      - mongod: { mark: afterFault }     # needs-hook recordingMark
+      # ReplicationIndexManager.java:1136-1139 sets removeMatchCollectionUuid; the factory then
+      # builds without the option (ChangeStreamMongoClientFactory.java:227-231).
+      - wait:
+          until:
+            mongod:
+              expectReceived:
+                since: afterFault
+                match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+                count: { $$gte: 1 }
+                last:
+                  $$partial:
+                    pipeline:
+                      - $changeStream:
+                          startAfter: { _data: { $$type: string } }
+                          fullDocument: updateLookup
+                          showMigrationEvents: true
+                          matchCollectionUUIDForUpdateLookup: { $$absent: true }
+                      - { $$rest: true }
+          timeoutMs: 60000
+
+  - id: steady-state.errors.step-down
+    title: A primary step-down does not lose changes
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/SteadyStateException.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java
+    tags: [replication, slow]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, tag: "all" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, tag: "all" } ] } }
+      - mongod: { stepDown: {} }
+      # The cursor either keeps working on the old primary (now a secondary) or fails with a
+      # MongoException, which is TRANSIENT and resumes from the in-memory token after 30 s.
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 3, tag: "all" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "all", path: tag } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } }, { _id: 3, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 90000
+
+  - id: steady-state.errors.step-down-during-getmore
+    title: A step-down while a getMore is waiting does not lose or duplicate changes
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/SteadyStateException.java
+    tags: [replication, fault, slow]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, tag: "all" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { fault: { match: { command: getMore, collection: movies }, times: 1, delayMs: 3000 } }
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, tag: "all" } ] } }
+      - mongod: { stepDown: {} }
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 3, tag: "all" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "all", path: tag } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } }, { _id: 3, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 90000
+
+  - id: steady-state.errors.throttled-getmore-retried-on-same-cursor
+    title: With same-cursor retry on, a getMore shed with 462 is retried on the same cursor without reopening
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamThrottlingRetry.java
+      - src/main/java/com/xgen/mongot/util/mongodb/Errors.java
+      - src/main/java/com/xgen/mongot/featureflag/Feature.java
+    tags: [replication, fault, needs-hook]
+    setup:
+      mongot:
+        featureFlags: { retryThrottledGetMoreOnSameCursor: true }   # needs-hook featureFlags, Feature.java:104
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { mark: beforeShed }   # needs-hook recordingMark
+      # 462 is in THROTTLING_ERROR_CODES (Errors.java:115-116); up to 5 retries.
+      - mongod: { fault: { match: { command: getMore, collection: movies }, times: 2, reply: { ok: 0, code: 462, codeName: IngressRequestRateLimitExceeded, errmsg: "rate limited" } } }
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, title: "heat" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 10000      # well under the 30 s transient backoff, so no reopen happened
+      - mongod:
+          expectReceived:
+            since: beforeShed
+            match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+            count: 0
+
+  # ---------------------------------------------------------------------------------------------
+  # TTL restart, restart and resume
+  # ---------------------------------------------------------------------------------------------
+
+  - id: steady-state.resume.ttl-restart
+    title: changeStreamCursorMaxTimeSec makes mongot kill and reopen the cursor with startAfter
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/TimedChangeStreamClient.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/ChangeStreamMongoClientFactory.java
+      - src/main/java/com/xgen/mongot/config/provider/community/CommunityReplicationConfig.java
+    tags: [replication, protocol]
+    setup:
+      mongot:
+        config: { advancedConfigs: { replication: { mongodb: { changeStreamCursorMaxTimeSec: 2 } } } }
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      # TTL is jittered by 10% (ChangeStreamMongoClientFactory.java:272-274) and checked after each
+      # batch (TimedChangeStreamClient.java:50-51); the old cursor is closed first (line 78).
+      - wait: { ms: 10000 }
+      - mongod:
+          expectReceived:
+            match: { command: killCursors, ns: test.movies }
+            count: { $$gte: 2 }
+            last: { $$partial: { killCursors: movies, cursors: [ { $$type: long } ] } }
+      - mongod:
+          expectReceived:
+            match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+            count: { $$gte: 3 }
+            last: { $$partial: { pipeline: [ { $changeStream: { $$partial: { startAfter: { _data: { $$type: string } } } } }, { $$rest: true } ] } }
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, title: "heat" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 15000
+
+  - id: steady-state.resume.ttl-restart-under-write-load
+    title: Writes made across many TTL reopenings are each indexed once
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/TimedChangeStreamClient.java
+    tags: [replication]
+    setup:
+      mongot:
+        config: { advancedConfigs: { replication: { mongodb: { changeStreamCursorMaxTimeSec: 1 } } } }
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 1, tag: "all" } ] } }
+      - wait: { ms: 1200 }
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, tag: "all" } ] } }
+      - wait: { ms: 1200 }
+      - mongod: { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { tag: "all again" } } } }
+      - wait: { ms: 1200 }
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 3, tag: "all" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "all", path: tag } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } }, { _id: 3, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 15000
+
+  - id: steady-state.resume.graceful-restart-no-rescan
+    title: A graceful restart resumes the change stream with startAfter and does not run a collection scan
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/IndexCommitUserData.java
+    tags: [replication, restart, needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongot: restart
+      - mongod: { mark: afterRestart }   # needs-hook recordingMark
+      - wait: { index: { ns: test.movies, name: default, status: READY }, timeoutMs: 60000 }
+      - wait:
+          until:
+            mongod:
+              expectReceived:
+                since: afterRestart
+                match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+                count: { $$gte: 1 }
+                last: { $$partial: { pipeline: [ { $changeStream: { $$partial: { startAfter: { _data: { $$type: string } }, startAtOperationTime: { $$absent: true } } } }, { $$rest: true } ] } }
+          timeoutMs: 30000
+      # A resumed STEADY index goes straight to RESUME_STEADY_STATE (ReplicationIndexManager.java:503).
+      - mongod:
+          expectReceived:
+            since: afterRestart
+            match: { command: find, ns: test.movies }
+            count: 0
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+
+  - id: steady-state.resume.kill-replays-idempotently
+    title: After SIGKILL, replay from the last committed token reproduces the exact document set with no duplicates
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/PeriodicIndexCommitter.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/DefaultIndexingWorkScheduler.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/DurabilityConfig.java
+    tags: [replication, restart]
+    setup:
+      mongot:
+        # A long commit interval keeps the committed token at the end of initial sync, so the
+        # kill loses every steady-state change and all of them are replayed.
+        config: { durability: { commitIntervalMs: 600000 } }
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, tag: "all" }, { _id: 2, tag: "all" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 3, tag: "all" }, { _id: 4, tag: "all" } ] } }
+      - mongod: { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { tag: "all", n: 1 } } } }
+      - mongod: { delete: { ns: test.movies, filter: { _id: 2 } } }
+      - mongod: { replace: { ns: test.movies, filter: { _id: 3 }, doc: { _id: 3, tag: "all", r: true } } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "all", path: tag } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 3, $searchScore: { $$type: double } }, { _id: 4, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 15000
+      - mongot: kill
+      - wait: { index: { ns: test.movies, name: default, status: READY }, timeoutMs: 60000 }
+      - wait:
+          until:
+            client: { stream: q2, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "all", path: tag } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 3, $searchScore: { $$type: double } }, { _id: 4, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 30000
+
+  - id: steady-state.resume.kill-after-commit
+    title: After a commit and SIGKILL, mongot resumes from the committed token and keeps the committed data
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/PeriodicIndexCommitter.java
+      - src/main/java/com/xgen/mongot/config/provider/community/CommunityDurabilityConfig.java
+    tags: [replication, restart]
+    setup:
+      mongot:
+        config: { durability: { commitIntervalMs: 1000 } }
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, tag: "all" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, tag: "all" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "all", path: tag } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 15000
+      - wait: { ms: 3000 }   # crosses commitIntervalMs
+      - mongot: kill
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 3, tag: "all" } ] } }
+      - wait: { index: { ns: test.movies, name: default, status: READY }, timeoutMs: 60000 }
+      - wait:
+          until:
+            client: { stream: q2, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "all", path: tag } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } }, { _id: 3, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 30000
+
+  - id: steady-state.resume.idle-token-advances
+    title: An idle stream still advances the committed resume token through postBatchResumeToken
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/ChangeStreamIndexManager.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamMongoCursorClient.java
+    tags: [replication, restart, slow, needs-hook]
+    setup:
+      mongot:
+        config: { durability: { commitIntervalMs: 1000 } }
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod:
+          expectReceived: { match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }, count: { $$gte: 1 } }
+        capture: { firstToken: last.pipeline.0.$changeStream.startAfter }   # needs-hook captureReceived
+      # The replica set's periodic no-op writes move the oplog forward. An empty batch stores
+      # postBatchResumeToken (ChangeStreamIndexManager.java:308-311).
+      - wait: { ms: 25000 }
+      - mongot: restart
+      - mongod: { mark: afterRestart }   # needs-hook recordingMark
+      - wait:
+          until:
+            mongod:
+              expectReceived:
+                since: afterRestart
+                match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+                count: { $$gte: 1 }
+                last: { $$partial: { pipeline: [ { $changeStream: { $$partial: { startAfter: { $$ne: { $$ref: firstToken } } } } }, { $$rest: true } ] } }
+          timeoutMs: 60000
+
+  - id: steady-state.resume.token-before-rename-kept
+    title: A batch ending in RENAME commits the token of the last non-invalidating event
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/ChangeStreamIndexManager.java
+    tags: [replication, restart, needs-hook]
+    setup:
+      mongot:
+        config: { durability: { commitIntervalMs: 600000 } }
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, title: "heat" } ] } }
+      - mongod: { renameCollection: { from: test.movies, to: test.films } }
+      - wait:
+          until:
+            mongod:
+              expectReceived: { match: { command: aggregate, ns: test.films, pipeline0: $changeStream }, count: { $$gte: 1 } }
+          timeoutMs: 15000
+      # Nothing was committed after the rename, so the kill replays the rename on test.movies and
+      # the index ends on test.films again (ChangeStreamIndexManager.java:316-327).
+      - mongot: kill
+      - mongod: { mark: afterKill }   # needs-hook recordingMark
+      - wait:
+          until:
+            mongod:
+              expectReceived: { since: afterKill, match: { command: aggregate, ns: test.films, pipeline0: $changeStream }, count: { $$gte: 1 } }
+          timeoutMs: 60000
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: films, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 30000
+
+  # ---------------------------------------------------------------------------------------------
+  # Concurrency and scheduling config
+  # ---------------------------------------------------------------------------------------------
+
+  - id: steady-state.scheduling.single-dispatcher-thread-many-indexes
+    title: With numConcurrentChangeStreams 1, every index still makes progress
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/FifoExecutor.java
+      - src/main/java/com/xgen/mongot/config/provider/community/CommunityReplicationConfig.java
+    tags: [replication]
+    setup:
+      mongot:
+        config: { advancedConfigs: { replication: { mongodb: { numConcurrentChangeStreams: 1 } } } }
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [] }
+      indexes:
+        - { ns: test.movies, name: a, type: search, definition: { mappings: { dynamic: true } } }
+        - { ns: test.movies, name: b, type: search, definition: { mappings: { dynamic: true } } }
+        - { ns: test.movies, name: c, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 1, title: "heat" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: a, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 20000
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: b, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 20000
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: c, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 20000
+
+  - id: steady-state.scheduling.priority-scheduling-progress
+    title: With priority scheduling on, all indexes keep replicating
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/ChangeStreamDualQueueExecutor.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/TopKWorstLagPriorityStrategy.java
+      - src/main/java/com/xgen/mongot/featureflag/Feature.java
+    tags: [replication, needs-hook]
+    setup:
+      mongot:
+        featureFlags: { enableChangeStreamPriorityScheduling: true }   # needs-hook featureFlags, Feature.java:100
+        config: { advancedConfigs: { replication: { mongodb: { numConcurrentChangeStreams: 1 } } } }
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [] }
+          - { ns: test.other, uuid: "c0ffee00-0000-4000-8000-000000000003", docs: [] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+        - { ns: test.other, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 1, title: "heat" } ] } }
+      - mongod: { insert: { ns: test.other, docs: [ { _id: 1, title: "heat" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 20000
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: other, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000003" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 20000
+
+  # ---------------------------------------------------------------------------------------------
+  # Parallel change stream readers (feature flag; not reachable from community config)
+  # ---------------------------------------------------------------------------------------------
+
+  - id: steady-state.parallel.partition-pipelines
+    title: Parallel readers open one stream per partition with a hash $match and startAtOperationTime
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamAggregateOperationBuilder.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/ChangeStreamMongoClientFactory.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/MongoDbReplicationConfig.java
+    tags: [protocol, replication, needs-hook]
+    setup:
+      mongot:
+        featureFlags: { enableParallelChangeStreamReaders: true }   # needs-hook featureFlags, Feature.java:102
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      # Default 3 readers (MongoDbReplicationConfig.java:69). Partition stage:
+      # ChangeStreamAggregateOperationBuilder.java:157-189, placed right after $changeStream
+      # (line 214). Readers start at the shared token's timestamp unless it is fromInvalidate
+      # (ChangeStreamMongoClientFactory.java:300-316).
+      - mongod:
+          expectReceived:
+            match:
+              command: aggregate
+              ns: test.movies
+              pipeline0: $changeStream
+              pipeline:
+                - { $changeStream: { $$type: object } }
+                - $match:
+                    $expr:
+                      $cond:
+                        - { $in: [ "$operationType", [ insert, update, replace, delete ] ] }
+                        - { $eq: [ { $abs: { $mod: [ { $toHashedIndexKey: { $_internalKeyStringValue: { input: "$documentKey._id" } } }, 3 ] } }, 0 ] }
+                        - true
+                - { $$rest: true }
+            count: { $$gte: 1 }
+            last:
+              $$partial:
+                pipeline:
+                  - $changeStream:
+                      startAtOperationTime: { $$type: timestamp }
+                      startAfter: { $$absent: true }
+                      fullDocument: updateLookup
+                      showMigrationEvents: true
+                      matchCollectionUUIDForUpdateLookup: true
+                  - { $match: { $$type: object } }
+                  - { $addFields: { $$type: object } }
+                  - { $changeStreamSplitLargeEvent: {} }
+      - mongod:
+          expectReceived:
+            match:
+              command: aggregate
+              ns: test.movies
+              pipeline:
+                - { $changeStream: { $$type: object } }
+                - { $match: { $expr: { $cond: [ { $$type: object }, { $eq: [ { $$type: object }, 1 ] }, true ] } } }
+                - { $$rest: true }
+            count: { $$gte: 1 }
+      - mongod:
+          expectReceived:
+            match:
+              command: aggregate
+              ns: test.movies
+              pipeline:
+                - { $changeStream: { $$type: object } }
+                - { $match: { $expr: { $cond: [ { $$type: object }, { $eq: [ { $$type: object }, 2 ] }, true ] } } }
+                - { $$rest: true }
+            count: { $$gte: 1 }
+
+  - id: steady-state.parallel.all-documents-indexed
+    title: With parallel readers every document lands in the index exactly once
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/PartitionedChangeStreamClient.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/PartitionedChangeStreamProgressTracker.java
+    tags: [replication, needs-hook]
+    setup:
+      mongot:
+        featureFlags: { enableParallelChangeStreamReaders: true }
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod:
+          insert:
+            ns: test.movies
+            docs:
+              - { _id: 1, tag: "all" }
+              - { _id: "two", tag: "all" }
+              - { _id: 3.5, tag: "all" }
+              - { _id: { $oid: "65a000000000000000000004" }, tag: "all" }
+              - { _id: { k: 5 }, tag: "all" }
+              - { _id: 6, tag: "all" }
+      - mongod: { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { n: 1 } } } }
+      - mongod: { delete: { ns: test.movies, filter: { _id: 6 } } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "all", path: tag } } } }
+            expect:
+              reply:
+                $$partial:
+                  cursor:
+                    $$partial:
+                      nextBatch:
+                        $$unordered:
+                          - { _id: 1, $searchScore: { $$type: double } }
+                          - { _id: "two", $searchScore: { $$type: double } }
+                          - { _id: 3.5, $searchScore: { $$type: double } }
+                          - { _id: { $oid: "65a000000000000000000004" }, $searchScore: { $$type: double } }
+                          - { _id: { k: 5 }, $searchScore: { $$type: double } }
+          timeoutMs: 20000
+
+  - id: steady-state.parallel.drop-reaches-all-readers
+    title: With parallel readers a drop is delivered once and the index becomes DOES_NOT_EXIST
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/PartitionedChangeStreamClient.java
+    tags: [replication, needs-hook]
+    setup:
+      mongot:
+        featureFlags: { enableParallelChangeStreamReaders: true }
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { dropCollection: { ns: test.movies } }
+      - wait: { index: { ns: test.movies, name: default, status: DOES_NOT_EXIST }, timeoutMs: 20000 }
+
+  - id: steady-state.parallel.rename-reopens-with-start-after
+    title: After a rename, partition readers reopen on the new namespace with startAfter the invalidate token
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/ChangeStreamMongoClientFactory.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/ResumeTokenUtils.java
+    tags: [protocol, replication, needs-hook]
+    setup:
+      mongot:
+        featureFlags: { enableParallelChangeStreamReaders: true }
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "heat" } ] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { renameCollection: { from: test.movies, to: test.films } }
+      # fromInvalidate token -> startAfter (ChangeStreamMongoClientFactory.java:300-309, 363-389)
+      - wait:
+          until:
+            mongod:
+              expectReceived:
+                match: { command: aggregate, ns: test.films, pipeline0: $changeStream }
+                count: { $$gte: 3 }
+                last:
+                  $$partial:
+                    pipeline:
+                      - $changeStream: { $$partial: { startAfter: { _data: { $$type: string } }, startAtOperationTime: { $$absent: true } } }
+                      - { $match: { $$type: object } }
+                      - { $$rest: true }
+          timeoutMs: 20000
+      - mongod: { insert: { ns: test.films, docs: [ { _id: 2, title: "heat" } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: films, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 20000
+
+  - id: steady-state.parallel.kill-replay
+    title: With parallel readers a kill and restart replays from the low-water mark without loss or duplicates
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/PartitionedChangeStreamProgressTracker.java
+    tags: [replication, restart, needs-hook]
+    setup:
+      mongot:
+        featureFlags: { enableParallelChangeStreamReaders: true }
+        config: { durability: { commitIntervalMs: 1000 } }
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [] }
+      indexes:
+        - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 1, tag: "all" }, { _id: 2, tag: "all" }, { _id: 3, tag: "all" } ] } }
+      - wait: { ms: 3000 }
+      - mongot: kill
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 4, tag: "all" } ] } }
+      - mongod: { delete: { ns: test.movies, filter: { _id: 2 } } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "all", path: tag } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 3, $searchScore: { $$type: double } }, { _id: 4, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 60000
+
+  # ---------------------------------------------------------------------------------------------
+  # Synonyms
+  # ---------------------------------------------------------------------------------------------
+
+  - id: steady-state.synonyms.scan-find-shape
+    title: The synonym source collection is scanned with find, noCursorTimeout and majority read concern
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymSyncMongoClient.java
+      - src/main/java/com/xgen/mongot/util/mongodb/serialization/FindCommandProxy.java
+    tags: [protocol, replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" } ] }
+          - { ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000002", docs: [ { _id: "s1", mappingType: "equivalent", synonyms: [ "car", "automobile" ] } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      - mongod:
+          expectReceived:
+            match: { command: find, ns: test.synonyms }
+            count: { $$gte: 1 }
+            # SynonymSyncMongoClient.java:47-51; FindCommandProxy.java:95-120 emits only set fields
+            last:
+              $$partial:
+                find: synonyms
+                noCursorTimeout: true
+                readConcern: { level: majority }
+                filter: { $$absent: true }
+                sort: { $$absent: true }
+                hint: { $$absent: true }
+                projection: { $$absent: true }
+                batchSize: { $$absent: true }
+                limit: { $$absent: true }
+
+  - id: steady-state.synonyms.change-stream-shape
+    title: After the scan, synonym polling opens a $changeStream with batchSize 1.0 at the scan's operationTime
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymSyncMongoClient.java
+      - src/main/java/com/xgen/mongot/util/mongodb/ChangeStreamAggregateCommand.java
+      - src/main/java/com/xgen/mongot/util/mongodb/serialization/AggregateCommandProxy.java
+      - src/main/java/com/xgen/mongot/util/mongodb/serialization/ChangeStreamPipelineStageOptionsProxy.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymMappingManager.java
+    tags: [protocol, replication, slow, needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" } ] }
+          - { ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000002", docs: [ { _id: "s1", mappingType: "equivalent", synonyms: [ "car", "automobile" ] } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      # First poll is 10 s after the scan (SynonymMappingManager.java:38, 335).
+      - wait:
+          until:
+            mongod:
+              expectReceived:
+                match: { command: aggregate, ns: test.synonyms, pipeline0: $changeStream, pipeline: [ { $changeStream: { startAtOperationTime: { $$type: timestamp } } } ] }
+                count: { $$gte: 1 }
+                # batchSize is encoded as a double (AggregateCommandProxy.java:81). No fullDocument,
+                # no showMigrationEvents and no other stages, because the synonym client sets none of
+                # the optional stages (ChangeStreamAggregateCommand.java:263-274) and no maxTimeMS
+                # (ChangeStreamAggregateCommand.java:276-285). The first open after a scan uses the
+                # scan's operation time; the match below selects those opens.
+                last:
+                  $$partial:
+                    aggregate: synonyms
+                    cursor: { batchSize: 1.0 }        # SynonymSyncMongoClient.java:62
+                    pipeline: [ { $changeStream: { startAtOperationTime: { $$type: timestamp } } } ]   # SynonymSyncMongoClient.java:66
+                    maxTimeMS: { $$absent: true }
+          timeoutMs: 20000
+
+  - id: steady-state.synonyms.poll-reopens-after-empty-batch
+    title: After an empty poll the next poll reopens the stream with startAfter the postBatchResumeToken and kills the old cursor
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/ResettableChangeStreamClient.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymChangeStreamRequest.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/DefaultChangeStreamMongoClient.java
+    tags: [protocol, replication, slow, needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" } ] }
+          - { ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000002", docs: [ { _id: "s1", mappingType: "equivalent", synonyms: [ "car", "automobile" ] } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      # An empty poll stores postBatchResumeToken as the new high-water mark
+      # (SynonymChangeStreamRequest.java:75). The next enqueue resets the client because the mark
+      # changed (ResettableChangeStreamClient.java:99-112), which kills the cursor
+      # (DefaultChangeStreamMongoClient.java:273-277) and opens a new one with startAfter
+      # (SynonymSyncMongoClient.java:70).
+      - wait:
+          until:
+            mongod:
+              expectReceived:
+                match: { command: aggregate, ns: test.synonyms, pipeline0: $changeStream, pipeline: [ { $changeStream: { startAfter: { $$type: object } } } ] }
+                count: { $$gte: 1 }
+                last: { $$partial: { aggregate: synonyms, cursor: { batchSize: 1.0 }, pipeline: [ { $changeStream: { startAfter: { _data: { $$type: string } } } } ] } }
+          timeoutMs: 40000
+      - mongod:
+          expectReceived:
+            match: { command: killCursors, ns: test.synonyms }
+            count: { $$gte: 1 }
+            last: { $$partial: { killCursors: synonyms, cursors: [ { $$type: long } ] } }
+
+  - id: steady-state.synonyms.getmore-shape
+    title: Synonym getMore carries only the cursor id and collection
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/DefaultChangeStreamMongoClient.java
+      - src/main/java/com/xgen/mongot/util/mongodb/serialization/GetMoreCommandProxy.java
+    tags: [protocol, replication, slow]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" } ] }
+          - { ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000002", docs: [] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      # A getMore happens only when the high-water mark did not change between two polls, which
+      # depends on the oplog not moving. With an idle replica set the no-op writer moves it every
+      # 10 s, so this scenario only checks the shape of any getMore that was sent.
+      - wait: { ms: 45000 }
+      - mongod:
+          expectReceived:
+            match: { command: getMore, collection: synonyms }
+            count: { $$gte: 0 }
+            last: { $$partial: { getMore: { $$type: long }, collection: synonyms, batchSize: { $$absent: true }, maxTimeMS: { $$absent: true } } }   # DefaultChangeStreamMongoClient.java:234-238
+
+  - id: steady-state.synonyms.equivalent-mapping
+    title: An equivalent synonym document expands queries in both directions
+    source:
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymDocumentIndexer.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" }, { _id: 2, title: "automobile" }, { _id: 3, title: "bicycle" } ] }
+          - { ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000002", docs: [ { _id: "s1", mappingType: "equivalent", synonyms: [ "car", "automobile" ] } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title, synonyms: syn } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 20000
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "automobile", path: title, synonyms: syn } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+
+  - id: steady-state.synonyms.explicit-mapping
+    title: An explicit synonym document expands only its input terms
+    source:
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" }, { _id: 2, title: "automobile" } ] }
+          - { ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000002", docs: [ { _id: "s1", mappingType: "explicit", input: [ "car" ], synonyms: [ "car", "automobile" ] } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title, synonyms: syn } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 20000
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "automobile", path: title, synonyms: syn } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 2, $searchScore: { $$type: double } } ] } } } } }
+
+  - id: steady-state.synonyms.insert-triggers-rescan
+    title: Inserting a synonym document is picked up by the poll and a full rescan
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymChangeStreamRequest.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymMappingManager.java
+    tags: [replication, slow]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" }, { _id: 2, title: "automobile" } ] }
+          - { ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000002", docs: [] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title, synonyms: syn } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 20000
+      - mongod: { insert: { ns: test.synonyms, docs: [ { _id: "s1", mappingType: "equivalent", synonyms: [ "car", "automobile" ] } ] } }
+      # Any event -> observeChange and an empty mark (SynonymChangeStreamRequest.java:67-73) ->
+      # full rescan (SynonymMappingManager.java:352). Polls run every 10 s.
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title, synonyms: syn } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 40000
+      - mongod:
+          expectReceived: { match: { command: find, ns: test.synonyms }, count: { $$gte: 2 } }
+
+  - id: steady-state.synonyms.delete-removes-expansion
+    title: Deleting a synonym document removes its expansion after the rescan
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymChangeStreamRequest.java
+    tags: [replication, slow]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" }, { _id: 2, title: "automobile" } ] }
+          - { ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000002", docs: [ { _id: "s1", mappingType: "equivalent", synonyms: [ "car", "automobile" ] } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title, synonyms: syn } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$len: 2 } } } } } }
+          timeoutMs: 20000
+      - mongod: { delete: { ns: test.synonyms, filter: { _id: "s1" } } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title, synonyms: syn } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 40000
+
+  - id: steady-state.synonyms.update-changes-expansion
+    title: Updating a synonym document replaces its expansion after the rescan
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymDocumentIndexer.java
+    tags: [replication, slow]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" }, { _id: 2, title: "automobile" }, { _id: 3, title: "vehicle" } ] }
+          - { ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000002", docs: [ { _id: "s1", mappingType: "equivalent", synonyms: [ "car", "automobile" ] } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title, synonyms: syn } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$len: 2 } } } } } }
+          timeoutMs: 20000
+      - mongod: { update: { ns: test.synonyms, filter: { _id: "s1" }, update: { $set: { synonyms: [ "car", "vehicle" ] } } } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title, synonyms: syn } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 3, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 40000
+
+  - id: steady-state.synonyms.status-ready
+    title: A valid synonym collection reports synonymMappingStatus READY
+    source:
+      - src/main/java/com/xgen/mongot/index/status/SynonymStatus.java
+      - src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java
+      - src/main/java/com/xgen/mongot/server/command/management/definition/ListSearchIndexesResponseDefinition.java
+    tags: [replication]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" } ] }
+          - { ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000002", docs: [ { _id: "s1", mappingType: "equivalent", synonyms: [ "car", "automobile" ] } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      # READY -> external READY, queryable true, no message (SynonymStatus.java:28-32,
+      # IndexEntryMapper.java:375-378, ListSearchIndexesResponseDefinition.java:281-288).
+      - wait:
+          until:
+            client: { stream: m, method: manage, send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: { name: default } } } }
+            expect:
+              reply:
+                $$partial:
+                  cursor:
+                    $$partial:
+                      firstBatch:
+                        - $$partial:
+                            synonymMappingStatus: READY
+                            synonymMappingStatusDetail: [ { status: READY, queryable: true } ]
+          timeoutMs: 20000
+
+  - id: steady-state.synonyms.invalid-missing-mapping-type
+    title: A synonym document without mappingType makes the mapping FAILED and synonym queries fail
+    source:
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/SynonymSyncException.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymDocumentIndexer.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymRegistry.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+    tags: [replication, error]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" } ] }
+          - { ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000002", docs: [ { _id: "bad", synonyms: [ "car", "automobile" ] } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      # INVALID_DOCUMENT -> SynonymSyncException INVALID (SynonymSyncException.java:189-191) ->
+      # registry.invalidate (SynonymDocumentIndexer.java:164-167) -> external FAILED, not
+      # queryable (SynonymStatus.java:30). The message prefix comes from
+      # SynonymMappingException.java:55 or :59 depending on whether the _id is loggable.
+      - wait:
+          until:
+            client: { stream: m, method: manage, send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: { name: default } } } }
+            expect:
+              reply:
+                $$partial:
+                  cursor:
+                    $$partial:
+                      firstBatch:
+                        - $$partial:
+                            status: READY       # synonyms never change the index status (SynonymStatus.java:7-9)
+                            synonymMappingStatus: FAILED
+                            synonymMappingStatusDetail: [ { status: FAILED, queryable: false, message: { $$contains: "failed to analyze string in synonym document" } } ]
+          timeoutMs: 20000
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title, synonyms: syn } } } }
+        # LuceneSynonymRegistry.java:158-161 -> SynonymMappingException.java:77; the error envelope
+        # belongs to the query area.
+        expect: { reply: { $$partial: { errmsg: { $$contains: "synonym mapping \"syn\" is in state INVALID and is not ready to service queries" } } } }
+      # Queries without synonyms still work.
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+
+  - id: steady-state.synonyms.invalid-explicit-without-input
+    title: An explicit synonym document without input is invalid
+    source:
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+    tags: [replication, error]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" } ] }
+          - { ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000002", docs: [ { _id: "bad", mappingType: "explicit", synonyms: [ "car" ] } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      - wait:   # REQUIRED_INPUT for EXPLICIT, SynonymDocument.java (fromBson EXPLICIT branch)
+          until:
+            client: { stream: m, method: manage, send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: { name: default } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { synonymMappingStatus: FAILED, synonymMappingStatusDetail: [ { status: FAILED, queryable: false, message: { $$contains: "failed to analyze string in synonym document" } } ] } } ] } } } } }
+          timeoutMs: 20000
+
+  - id: steady-state.synonyms.invalid-empty-synonyms
+    title: A synonym document with an empty synonyms array or a blank entry is invalid
+    source:
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+    tags: [replication, error]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" } ] }
+          - { ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000002", docs: [ { _id: "bad", mappingType: "equivalent", synonyms: [] } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      # synonyms: mustNotBeBlank, mustNotBeEmpty (SynonymDocument.java SYNONYMS field)
+      - wait:
+          until:
+            client: { stream: m, method: manage, send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: { name: default } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { synonymMappingStatus: FAILED } } ] } } } } }
+          timeoutMs: 20000
+      - mongod: { replace: { ns: test.synonyms, filter: { _id: "bad" }, doc: { _id: "bad", mappingType: "equivalent", synonyms: [ "car", "  " ] } } }
+      - wait: { ms: 25000 }
+      - client: { stream: m, method: manage, send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: { name: default } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { synonymMappingStatus: FAILED } } ] } } } } }
+
+  - id: steady-state.synonyms.invalid-then-fixed
+    title: Fixing the invalid synonym document returns the mapping to READY
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymMappingManager.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymRegistry.java
+    tags: [replication, slow]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" }, { _id: 2, title: "automobile" } ] }
+          - { ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000002", docs: [ { _id: "s1", synonyms: [ "car", "automobile" ] } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      - wait:
+          until:
+            client: { stream: m, method: manage, send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: { name: default } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { synonymMappingStatus: FAILED } } ] } } } } }
+          timeoutMs: 20000
+      # INVALID with a high-water mark watches the change stream (SynonymMappingManager.java:404-411);
+      # an event moves INVALID to SYNC_ENQUEUED (LuceneSynonymRegistry.java:207) and a rescan
+      # succeeds.
+      - mongod: { update: { ns: test.synonyms, filter: { _id: "s1" }, update: { $set: { mappingType: "equivalent" } } } }
+      - wait:
+          until:
+            client: { stream: m, method: manage, send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: { name: default } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { synonymMappingStatus: READY, synonymMappingStatusDetail: [ { status: READY, queryable: true } ] } } ] } } } } }
+          timeoutMs: 45000
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title, synonyms: syn } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
+
+  - id: steady-state.synonyms.source-collection-missing
+    title: A synonym source collection that does not exist gives an empty, READY mapping
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymMappingManager.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymRegistry.java
+    tags: [replication]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" }, { _id: 2, title: "automobile" } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      # A find on a missing collection returns no documents; NamespaceNotFound would instead be
+      # DROPPED, which also ends READY with an empty mapping (SynonymMappingManager.java:418-434).
+      - wait:
+          until:
+            client: { stream: m, method: manage, send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: { name: default } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { synonymMappingStatus: READY } } ] } } } } }
+          timeoutMs: 20000
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title, synonyms: syn } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+
+  - id: steady-state.synonyms.source-created-later
+    title: Creating the synonym source collection after the index exists is picked up
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymChangeStreamRequest.java
+    tags: [replication, slow]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" }, { _id: 2, title: "automobile" } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title, synonyms: syn } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 20000
+      - mongod: { insert: { ns: test.synonyms, docs: [ { _id: "s1", mappingType: "equivalent", synonyms: [ "car", "automobile" ] } ] } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title, synonyms: syn } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$len: 2 } } } } } }
+          timeoutMs: 45000
+
+  - id: steady-state.synonyms.source-dropped
+    title: Dropping the synonym source collection clears the mapping and leaves it READY
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymMappingManager.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymDocumentIndexer.java
+    tags: [replication, slow]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" }, { _id: 2, title: "automobile" } ] }
+          - { ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000002", docs: [ { _id: "s1", mappingType: "equivalent", synonyms: [ "car", "automobile" ] } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title, synonyms: syn } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$len: 2 } } } } } }
+          timeoutMs: 20000
+      - mongod: { dropCollection: { ns: test.synonyms } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title, synonyms: syn } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: [ { _id: 1, $searchScore: { $$type: double } } ] } } } } }
+          timeoutMs: 45000
+      - wait:
+          until:
+            client: { stream: m, method: manage, send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: { name: default } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { status: READY, synonymMappingStatus: READY } } ] } } } } }
+          timeoutMs: 20000
+
+  - id: steady-state.synonyms.unknown-mapping-name
+    title: A query naming a synonym mapping the index does not define fails with unknown synonym mapping name
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymRegistry.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java
+    tags: [error]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" } ] }
+          - { ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000002", docs: [] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title, synonyms: nope } } } }
+        expect: { reply: { $$partial: { errmsg: { $$contains: "unknown synonym mapping name \"nope\"" } } } }   # SynonymMappingException.java:70
+
+  - id: steady-state.synonyms.rescan-after-restart
+    title: Synonym mappings are rebuilt from a fresh scan after a restart
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymMappingManager.java
+    tags: [replication, restart]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" }, { _id: 2, title: "automobile" } ] }
+          - { ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000002", docs: [ { _id: "s1", mappingType: "equivalent", synonyms: [ "car", "automobile" ] } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      - mongot: stop
+      - mongod: { replace: { ns: test.synonyms, filter: { _id: "s1" }, doc: { _id: "s1", mappingType: "equivalent", synonyms: [ "car", "bicycle" ] } } }
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 3, title: "bicycle" } ] } }
+      - mongot: start
+      # Synonym mappings keep no durable state (SynonymMappingManager.java:264-267), so start
+      # always begins with a scan.
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title, synonyms: syn } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 3, $searchScore: { $$type: double } } ] } } } } } }
+          timeoutMs: 60000
+
+  - id: steady-state.synonyms.poll-error-transient-rescan
+    title: A failed synonym poll leaves the mapping usable and rescans after 30 s
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/common/SynonymSyncException.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymMappingManager.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymDocumentIndexer.java
+    tags: [replication, fault, error, slow]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" }, { _id: 2, title: "automobile" } ] }
+          - { ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000002", docs: [ { _id: "s1", mappingType: "equivalent", synonyms: [ "car", "automobile" ] } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      # 286 on the synonym stream is TRANSIENT (SynonymSyncException.java:40-49, 175-177); TRANSIENT keeps
+      # the registry (SynonymDocumentIndexer.java:181-185) and rescans after 30 s
+      # (SynonymMappingManager.java:39, 444-447).
+      - mongod: { fault: { match: { command: aggregate, ns: test.synonyms, pipeline0: $changeStream }, times: always, reply: { ok: 0, code: 286, codeName: ChangeStreamHistoryLost, errmsg: "lost" } } }
+      - wait: { ms: 15000 }
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title, synonyms: syn } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$len: 2 } } } } } }
+      - wait: { ms: 35000 }
+      - mongod:
+          expectReceived: { match: { command: find, ns: test.synonyms }, count: { $$gte: 2 } }
+      - client: { stream: m, method: manage, send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: { name: default } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { synonymMappingStatus: { $$regex: "^(READY|BUILDING)$" } } } ] } } } } }
+
+  - id: steady-state.synonyms.two-mappings-independent
+    title: Two synonym mappings track their own collections and statuses independently
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymMappingManager.java
+      - src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java
+    tags: [replication]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" }, { _id: 2, title: "automobile" } ] }
+          - { ns: test.good, docs: [ { _id: "s1", mappingType: "equivalent", synonyms: [ "car", "automobile" ] } ] }
+          - { ns: test.bad, docs: [ { _id: "s1", synonyms: [ "car" ] } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition:
+            mappings: { dynamic: true }
+            synonyms:
+              - { name: a, analyzer: lucene.standard, source: { collection: good } }
+              - { name: b, analyzer: lucene.standard, source: { collection: bad } }
+    steps:
+      # The consolidated status is the highest-priority one, FAILED (IndexEntryMapper.java:305-309);
+      # details are sorted by mapping name (IndexEntryMapper.java:343-347).
+      - wait:
+          until:
+            client: { stream: m, method: manage, send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: { name: default } } } }
+            expect:
+              reply:
+                $$partial:
+                  cursor:
+                    $$partial:
+                      firstBatch:
+                        - $$partial:
+                            synonymMappingStatus: FAILED
+                            synonymMappingStatusDetail:
+                              - { status: READY, queryable: true }
+                              - { status: FAILED, queryable: false, message: { $$contains: "failed to analyze string in synonym document" } }
+          timeoutMs: 20000
+      - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title, synonyms: a } } } }
+        expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$len: 2 } } } } } }
+
+  - id: steady-state.synonyms.max-documents-limit
+    title: A synonym collection above the per-collection document limit is marked FAILED
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymDocumentIndexer.java
+    tags: [replication, error, needs-hook]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+        # needs-hook synonymDocLimit: set the per-collection synonym document limit to 2.
+        synonymDocLimit: 2
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" } ] }
+          - ns: test.synonyms
+            uuid: "c0ffee00-0000-4000-8000-000000000002"
+            docs:
+              - { _id: "s1", mappingType: "equivalent", synonyms: [ "a", "b" ] }
+              - { _id: "s2", mappingType: "equivalent", synonyms: [ "c", "d" ] }
+              - { _id: "s3", mappingType: "equivalent", synonyms: [ "e", "f" ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      - wait:
+          until:
+            client: { stream: m, method: manage, send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: { name: default } } } }
+            # SynonymDocumentIndexer.java:58-65. The count is the running total of scanned documents,
+            # so the first number depends on the find batch size; only the prefix is fixed.
+            expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { synonymMappingStatus: FAILED, synonymMappingStatusDetail: [ { status: FAILED, queryable: false, message: { $$regex: "Synonym document field limit exceeded: [0-9]+ > 2" } } ] } } ] } } } } }
+          timeoutMs: 20000
+
+  - id: steady-state.synonyms.independent-of-main-stream
+    title: Changes to the indexed collection do not trigger a synonym rescan
+    source:
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymSyncMongoClient.java
+    tags: [replication, slow, needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" } ] }
+          - { ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000002", docs: [ { _id: "s1", mappingType: "equivalent", synonyms: [ "car", "automobile" ] } ] }
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
+    steps:
+      - wait: { ms: 12000 }    # let the first scan and the first poll happen
+      - mongod: { mark: beforeWrites }   # needs-hook recordingMark
+      - mongod: { insert: { ns: test.movies, docs: [ { _id: 2, title: "automobile" } ] } }
+      - mongod: { update: { ns: test.movies, filter: { _id: 1 }, update: { $set: { x: 1 } } } }
+      - wait:
+          until:
+            client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title, synonyms: syn } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$len: 2 } } } } } }
+          timeoutMs: 15000
+      - wait: { ms: 25000 }
+      # The synonym stream is on test.synonyms only (SynonymSyncMongoClient.java:63), so no rescan.
+      - mongod:
+          expectReceived: { since: beforeWrites, match: { command: find, ns: test.synonyms }, count: 0 }

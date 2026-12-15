@@ -1,0 +1,121 @@
+# Text search workloads on text-wikipedia. Index definition shared through an anchor.
+# Fields added by the dataset generator: title (string), body (string), category (one of 50
+# values), year (int), published (date), rating (double).
+x-textIndex: &textIndex
+  ns: bench.passages
+  name: default
+  type: search
+  from: fixture          # built once per binary with `runner fixture`, so query rounds do not rebuild
+  definition:
+    mappings:
+      dynamic: false
+      fields:
+        title: [ { type: string, analyzer: lucene.standard }, { type: autocomplete, tokenization: edgeGram, minGrams: 2, maxGrams: 15 } ]
+        body: { type: string, analyzer: lucene.english }
+        category: [ { type: token }, { type: string } ]
+        year: { type: number }
+        published: { type: date }
+        rating: { type: number }
+    storedSource: { include: [ title ] }
+
+x-textMix: &textMix
+  - { weight: 30, class: text-term,      query: { text: { query: { $gen: term }, path: body } } }
+  - { weight: 10, class: text-rare-term, query: { text: { query: { $gen: { term: { rare: true } } }, path: body } } }
+  - { weight: 15, class: text-multi,     query: { text: { query: { $gen: { phrase: { words: 3 } } }, path: [ title, body ] } } }
+  - { weight: 10, class: phrase,         query: { phrase: { query: { $gen: { phrase: { words: 2 } } }, path: body, slop: 1 } } }
+  - { weight: 10, class: compound,       query: { compound: { must: [ { text: { query: { $gen: term }, path: body } } ], filter: [ { range: { path: year, gte: { $gen: { number: { field: year, quantile: [0.2, 0.5] } } } } } ], should: [ { equals: { path: category, value: { $gen: { choice: [ c01, c02, c03 ] } } } } ] } } }
+  - { weight: 10, class: autocomplete,   query: { autocomplete: { query: { $gen: { prefix: { len: 3 } } }, path: title } } }
+  - { weight: 5,  class: fuzzy,          query: { text: { query: { $gen: term }, path: body, fuzzy: { maxEdits: 1 } } } }
+  - { weight: 5,  class: wildcard,       query: { wildcard: { query: { $gen: { prefix: { len: 4 } } }, path: title, allowAnalyzedField: true } } }
+  - { weight: 5,  class: range-date,     query: { range: { path: published, gte: { $gen: { date: { field: published, quantile: [0.9, 1.0] } } } } } }
+
+workloads:
+  - id: text-latency-mix
+    title: Latency of a realistic text query mix at fixed arrival rates
+    dataset: text-wikipedia
+    index: *textIndex
+    rounds: 5
+    warmup: { durationSec: 300, rate: 200 }
+    phases:
+      - { name: rate-100,  durationSec: 600, load: { queries: { mix: textMix, rate: 100 } } }
+      - { name: rate-500,  durationSec: 600, load: { queries: { mix: textMix, rate: 500 } } }
+      - { name: rate-1000, durationSec: 600, load: { queries: { mix: textMix, rate: 1000 } } }
+    mixes: { textMix: *textMix }
+    measure: [ latency, resources, shedding ]
+    correctnessSample: 0.01
+
+  - id: text-throughput-ramp
+    title: Highest query rate that keeps p99 under 50 ms, and where load shedding starts
+    dataset: text-wikipedia
+    index: *textIndex
+    rounds: 5
+    warmup: { durationSec: 300, rate: 200 }
+    phases:
+      - { name: ramp, ramp: { from: 100, to: 10000, step: 100, stepSec: 60, budgetMs: 50 }, load: { queries: { mix: textMix } } }
+    mixes: { textMix: *textMix }
+    measure: [ throughput, latency, shedding, resources ]
+    correctnessSample: 0.001
+
+  - id: text-features
+    title: Latency added by each query feature, against the same base query
+    dataset: text-wikipedia
+    index: *textIndex
+    rounds: 5
+    warmup: { durationSec: 300, rate: 200 }
+    phases:
+      - { name: features, durationSec: 900, load: { queries: { mix: features, rate: 300 } } }
+    mixes:
+      features:
+        - { weight: 1, class: base,          query: { text: { query: { $gen: term }, path: body } } }
+        - { weight: 1, class: count-total,   query: { text: { query: { $gen: term }, path: body }, count: { type: total } } }
+        - { weight: 1, class: sort-date,     query: { text: { query: { $gen: term }, path: body }, sort: { published: -1 } } }
+        - { weight: 1, class: highlight,     query: { text: { query: { $gen: term }, path: body }, highlight: { path: body } } }
+        - { weight: 1, class: stored-source, query: { text: { query: { $gen: term }, path: body }, returnStoredSource: true } }
+        - { weight: 1, class: score-details, query: { text: { query: { $gen: term }, path: body }, scoreDetails: true } }
+        - { weight: 1, class: facet,         query: { facet: { operator: { text: { query: { $gen: term }, path: body } }, facets: { cat: { type: string, path: category }, yr: { type: number, path: year, boundaries: [ 1990, 2000, 2010, 2020, 2030 ] } } } } }
+    measure: [ latency, resources ]
+    correctnessSample: 0.01
+
+  - id: pagination
+    title: getMore batch latency and searchAfter at deep pages
+    dataset: text-wikipedia
+    index: *textIndex
+    rounds: 5
+    warmup: { durationSec: 120, rate: 50 }
+    phases:
+      - { name: getmore, durationSec: 600, load: { queries: { mix: drain, rate: 20, drainCursor: true } } }
+      - { name: search-after, durationSec: 600, load: { queries: { mix: pages, rate: 100 } } }
+    mixes:
+      drain:
+        - { weight: 1, class: drain, query: { text: { query: { $gen: { term: { hits: [1000, 10000] } } }, path: body } } }
+      pages:
+        - { weight: 1, class: page-1,   query: { text: { query: { $gen: term }, path: body }, sort: { published: -1 } } }
+        - { weight: 1, class: page-10,  query: { text: { query: { $gen: term }, path: body }, sort: { published: -1 }, searchAfter: { $gen: { searchAfter: { page: 10 } } } } }
+        - { weight: 1, class: page-100, query: { text: { query: { $gen: term }, path: body }, sort: { published: -1 }, searchAfter: { $gen: { searchAfter: { page: 100 } } } } }
+    measure: [ latency ]
+    correctnessSample: 0.01
+
+  - id: analysis-heavy
+    title: Index time and size with expensive analyzers
+    dataset: text-multilingual
+    index:
+      ns: bench.abstracts
+      name: heavy
+      type: search
+      from: build
+      definition:
+        analyzers:
+          - name: icuFold
+            tokenizer: { type: icuTokenizer }
+            tokenFilters: [ { type: icuFolding }, { type: shingle, minShingleSize: 2, maxShingleSize: 3 } ]
+        mappings:
+          dynamic: false
+          fields:
+            en: [ { type: string, analyzer: lucene.english }, { type: autocomplete, tokenization: nGram, minGrams: 2, maxGrams: 10 } ]
+            de: { type: string, analyzer: lucene.german }
+            ja: { type: string, analyzer: lucene.japanese }
+            zh: { type: string, analyzer: lucene.chinese }
+            ko: { type: string, analyzer: icuFold }
+    rounds: 5
+    phases: []
+    measure: [ syncTime, resources ]

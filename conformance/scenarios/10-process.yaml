@@ -1,0 +1,2708 @@
+area: process
+description: >-
+  mongot as a whole process: config parsing and CLI flags, startup order, health and readiness,
+  graceful shutdown, restart and crash recovery, data directory compatibility, sync source loss,
+  disk monitor, metrics, FTDC, logging, auth to mongod and TLS on the gRPC server.
+
+# Conventions used in this file
+#
+# Exit codes. A config or bootstrap error goes through Crash.now(), which logs one ERROR JSON line
+# to stdout and halts the JVM with exit code 1 (src/main/java/com/xgen/mongot/util/Crash.java:28,
+# :324-345). Shutdown hooks do not run. A picocli usage error is printed to stderr, and main()
+# ignores picocli's return code, so the process exits 0 (MongotCommunity.java main). SIGTERM runs
+# the shutdown hook (util/Shutdown.java:22-30) and the JVM exits with 143 (128 + 15).
+#
+# Log lines. Production logging is one JSON object per line on stdout
+# (conf/mongot/production/logback.xml): t, s (level), svc "MONGOT", serverId, serverName, ctx
+# (thread), n (logger), msg, attr (key-value pairs plus stack_trace). Crash lines carry the full
+# crash report in attr.crashLog, which contains the exception message.
+#
+# Paths. <dataDir> is the storage.dataPath placeholder from base-config.yaml. <fixtures> is the
+# runner's fixture directory (certificates, password files, prepared data directories).
+#
+# Hooks this file needs that scenario-format.md does not define yet. Each scenario that uses one
+# is tagged `needs-hook` and names the hook in a comment.
+#   logs.expectLine     Assert that a stdout JSON log line matching the document appears (polls
+#                       until timeoutMs, default 30000). `logs.expectNoLine` asserts the opposite
+#                       over the whole run so far. `source: <path>` reads a log file instead.
+#   startExpectFailure.log   Like logs.expectLine, but over the output of the failed start.
+#   mongot.run          Run the binary once with raw argv and no generated config, wait for exit,
+#                       and match {exitCode, stdout, stderr}.
+#   mongot.startArgs    `mongot: {start: {extraArgs: [...]}}` appends CLI flags for one start.
+#   mongot.signal       `mongot: {signal: SIGTERM}` without restarting, then
+#                       `mongot: {expectExit: {exitCode, timeoutMs}}`.
+#   mongod.users        `setup.mongod.users`: users created on the replica set before mongot
+#                       starts (SCRAM users in admin, x509 users in $external).
+#   mongod.member       `mongod: {stopMember: primary|secondary|all}`, `startMember`, and
+#                       `restartMember`. Stops real mongod processes, not just the proxy.
+#   mongod.find         `mongod: {find: {ns, filter}}` with `expect: {docs: [...]}`, read on the
+#                       primary with readConcern majority.
+#   mongod.tls          The replica set and proxy accept TLS, so x509 and scramAuth.tls work.
+#   files.write         `files: {write: {path, content | fixture, mode}}`.
+#   files.expectAbsent, files.expectMatch {dir, regex}, files.expectJson {path, json}.
+#   http.method         `http: {method: POST, path: ...}` for verbs other than GET.
+#   http.tls            `http: {..., tls: {caFile, certificateKeyFile}}` for the metrics port.
+#   client.tls          gRPC client channel options `tls: {caFile, certificateKeyFile}` and
+#                       `expectConnectFailure: true` for a refused TLS handshake.
+#   client.health       `method: health` calls grpc.health.v1.Health/Check with service "".
+#   wait.untilHttp      `wait.until` with an `http` step instead of a `client` step.
+#   setup.mongot.noStart  Do not start mongot during setup, so the first step can be a start.
+
+scenarios:
+
+  # ---------------------------------------------------------------------------------------------
+  # Config parsing: valid files and every section
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.config.base-config-starts
+  title: base-config.yaml as written starts, becomes healthy and logs no unknown-field warning
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  tags: [needs-hook]     # logs.expectNoLine, wait.untilHttp
+  steps:
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - logs:
+      expectNoLine: {$$partial: {msg: {$$contains: "Ignoring unrecognized field(s)"}}}             # OnPremMongotBootstrapper.java:1219
+
+- id: process.config.full-community-config
+  title: Every community section set to a valid non-default value starts cleanly
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/AdvancedConfigs.java
+  - src/main/java/com/xgen/mongot/config/provider/community/DiskMonitorConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/FtdcCommunityConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/TracingConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityDurabilityConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityCursorConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/SearchQueryAdmissionControlConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityReplicationConfig.java
+  tags: [needs-hook]     # logs.expectNoLine, wait.untilHttp
+  setup:
+    mongot:
+      config:
+        server: {name: "mongot-a_1.test"}
+        syncSource:
+          replicationReader: {readPreference: secondaryPreferred}
+        logging: {verbosity: DEBUG}
+        tracing: {enabled: false, searchSamplingStrategy: head, vectorSamplingStrategy: tail, searchTracingSamplerRate: 0.5, vectorTracingSamplerRate: 0.0}
+        durability: {commitIntervalMs: 2000}
+        advancedConfigs:
+          cursor: {idleCursorHandlingRateMs: 1000, cursorIdleTimeMs: 60000}
+          searchQueryAdmissionControl: {threadPoolSizeMultiplier: 1.0, queueCapacityMultiplier: 0.0}
+          replication:
+            mongodb: {numConcurrentInitialSyncs: 1, numConcurrentChangeStreams: 2, numIndexingThreads: 2}
+          diskMonitor:
+            pauseReplicationThreshold: 0.97
+            resumeReplicationThreshold: 0.96
+            crashThreshold: 0.99
+            pauseInitialSyncThreshold: 0.95
+            resumeInitialSyncThreshold: 0.94
+          ftdc: {enabled: true, directorySizeMb: 20, fileSizeMb: 2, collectionPeriodMillis: 500}
+  steps:
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - logs:
+      expectNoLine: {$$partial: {msg: {$$contains: "Ignoring unrecognized field(s)"}}}
+
+- id: process.config.server-name-in-logs
+  title: server.name is added to every log line after bootstrap as serverName
+  source:
+  - src/main/java/com/xgen/mongot/logging/Logging.java
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityServerInfo.java
+  - conf/mongot/production/logback.xml
+  tags: [needs-hook]     # logs.expectLine
+  setup:
+    mongot:
+      config:
+        server: {name: "search-1"}
+  steps:
+  - logs:
+          # Logging.java:43-44 puts the server id and name into the logback context.
+      expectLine: {$$partial: {svc: MONGOT, serverId: {$$regex: "^[0-9a-f]{24}$"}, serverName: "search-1", msg: "Starting server with server info"}}             # OnPremMongotBootstrapper.java:246
+
+  # ---------------------------------------------------------------------------------------------
+  # Config parsing: unknown keys
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.config.unknown-root-key-warns
+  title: An unknown top-level key is ignored with a WARN line that lists the expected keys
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfig.java
+  - src/main/java/com/xgen/mongot/util/bson/parser/BsonParseContext.java
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  tags: [needs-hook]     # logs.expectLine, wait.untilHttp
+  setup:
+    mongot:
+      config:
+        colour: blue
+  steps:
+  - logs:
+          # Root-level errors have no path prefix (BsonParseContext.java:108-111). Expected keys are
+          # sorted (BsonParseContext.java:82-86).
+      expectLine:
+        $$partial:
+          s: WARN
+          msg: 'Ignoring unrecognized field(s) in mongot config file: unrecognized field "colour". Expected fields are: advancedConfigs, durability, embedding, healthCheck, logging, metrics, server, storage, syncSource, tracing'       # OnPremMongotBootstrapper.java:1219
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+
+- id: process.config.unknown-nested-key-warns
+  title: readPreference under syncSource.replicaSet is unknown and only warns
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ReplicaSetConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  tags: [needs-hook]     # logs.expectLine
+  setup:
+    mongot:
+      config:
+        syncSource:
+          replicaSet: {readPreference: primary}
+  steps:
+  - logs:
+      expectLine:
+        $$partial:
+          s: WARN
+          msg: 'Ignoring unrecognized field(s) in mongot config file: "syncSource.replicaSet" unrecognized field "readPreference". Expected fields are: hostAndPort, oidc, scramAuth, srvHost, x509'
+
+- id: process.config.several-unknown-keys-joined
+  title: Unknown keys in different sections are reported in one WARN line joined by "; "
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  tags: [needs-hook]     # logs.expectLine
+  setup:
+    mongot:
+      config:
+        storage: {compress: true}
+        healthCheck: {port: 1}
+  steps:
+  - logs:
+          # OnPremMongotBootstrapper.java:1215-1218 joins each exception message with "; ". The order
+          # of the two parts follows parse order, which is storage before healthCheck
+          # (CommunityConfig.java fromBson).
+      expectLine:
+        $$partial:
+          s: WARN
+          msg: 'Ignoring unrecognized field(s) in mongot config file: "storage" unrecognized field "compress". Expected fields are: dataPath; "healthCheck" unrecognized field "port". Expected fields are: address'
+
+- id: process.config.unknown-key-in-tracing-otlp-is-fatal
+  title: tracing.otlp is parsed strictly, so an unknown key there crashes bootstrap
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/TracingConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/OtlpTracingConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log
+  setup:
+    mongot:
+      noStart: true     # needs-hook: setup.mongot.noStart
+      config:
+        tracing: {enabled: true, otlp: {endpoint: "https://127.0.0.1:4317", caFile: "/tmp/ca.pem"}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log:
+              # The strict pass parses from the root, so the message has no path prefix
+              # (CommunityConfig.java:241-245).
+          $$partial:
+            s: ERROR
+            msg: "failed to parse config file"       # OnPremMongotBootstrapper.java:206
+            attr: {$$partial: {crashLog: {$$contains: 'unrecognized field "caFile". Expected fields are: caCertificateFile, endpoint'}}}
+
+- id: process.config.unknown-key-in-logging-otlp-is-fatal
+  title: logging.otlp is parsed strictly, so an unknown key there crashes bootstrap
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/OtlpTracingConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        logging: {otlp: {endpoint: "https://127.0.0.1:4317", insecure: true}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log:
+          $$partial:
+            s: ERROR
+            msg: "failed to parse config file"
+            attr: {$$partial: {crashLog: {$$contains: 'unrecognized field "insecure"'}}}
+
+- id: process.config.oidc-is-enterprise-only
+  title: syncSource.replicaSet.oidc is rejected in the community edition
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ReplicaSetConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/OidcConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        syncSource:
+          replicaSet: {oidc: {}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log:
+              # The exact text after the path depends on which oidc check fires first (strict
+              # pass in OidcConfig.validateStrict or the edition check), so only the path and the
+              # word "oidc" are fixed.
+          $$partial:
+            s: ERROR
+            msg: "failed to parse config file"
+            attr: {$$partial: {crashLog: {$$contains: "oidc"}}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Config parsing: invalid values, each fatal with exit code 1
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.config.missing-storage
+  title: storage is required
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfig.java
+  - src/main/java/com/xgen/mongot/util/bson/parser/BsonParseContext.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart, files.write
+  setup:
+    mongot: {noStart: true}
+  steps:
+  - files:
+          # The generated config is written without the storage section. The runner removes keys
+          # whose value is the YAML null from the merged config.
+      write: {path: "<configFile>", fromBaseConfig: true, remove: [storage]}
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"storage" is required'}}}}}
+
+- id: process.config.missing-grpc-address
+  title: server.grpc.address is required
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ServerConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart, files.write
+  setup:
+    mongot: {noStart: true}
+  steps:
+  - files: {write: {path: "<configFile>", fromBaseConfig: true, remove: [server.grpc.address]}}
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"server.grpc.address" is required'}}}}}
+
+- id: process.config.null-is-required
+  title: An explicit null for a required field reads as missing
+  source:
+  - src/main/java/com/xgen/mongot/util/bson/parser/BsonParseContext.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        storage: {dataPath: null}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"storage.dataPath" is required'}}}}}                 # BsonParseContext.java:67-68
+
+- id: process.config.wrong-type
+  title: metrics.enabled must be a boolean
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/MetricsConfig.java
+  - src/main/java/com/xgen/mongot/util/bson/parser/BsonParseContext.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        metrics: {enabled: "yes"}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"metrics.enabled" must be a boolean'}}}}}                 # BsonParseContext.java:71
+
+- id: process.config.bad-tls-mode
+  title: server.grpc.tls.mode must be one of the TlsMode values
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ServerConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        server: {grpc: {tls: {mode: "ssl"}}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"server.grpc.tls.mode" must be one of [DISABLED, MTLS, TLS]'}}}}}
+
+- id: process.config.tls-mode-is-case-insensitive
+  title: server.grpc.tls.mode accepts any case
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ServerConfig.java
+  tags: [needs-hook]     # wait.untilHttp
+  setup:
+    mongot:
+      config:
+        server: {grpc: {tls: {mode: "DiSaBlEd"}}}
+  steps:
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+
+- id: process.config.bad-read-preference
+  title: replicationReader.readPreference must be a camel-case read preference name
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ReadPreferenceConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/MongoReadPreferenceName.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        syncSource: {replicationReader: {readPreference: "SECONDARY"}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log:
+              # The enum is parsed as camel case, so "SECONDARY" does not match "secondary". The
+              # listed values are the five read preference names; only the prefix is fixed because
+              # the rendering of the allowed list follows the enum parser's formatting.
+          $$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"syncSource.replicationReader.readPreference" must be one of'}}}}
+
+- id: process.config.tag-sets-with-primary
+  title: tagSets with readPreference primary is a semantic error
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ReadPreferenceConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        syncSource:
+          replicationReader:
+            readPreference: primary
+            tagSets: [[{name: dc, value: east}]]
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: "tagSets must be empty or null when readPreference is PRIMARY"}}}}}
+
+- id: process.config.no-auth
+  title: A sync source without scramAuth or x509 is rejected
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/MongoConnectionConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart, files.write
+  setup:
+    mongot: {noStart: true}
+  steps:
+  - files: {write: {path: "<configFile>", fromBaseConfig: true, remove: [syncSource.replicaSet.scramAuth]}}
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"syncSource" Exactly one authentication mechanism must be used (x509 or scram)'}}}}}
+
+- id: process.config.both-auth
+  title: A sync source with both scramAuth and x509 is rejected
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/MongoConnectionConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        syncSource:
+          replicaSet:
+            x509: {tlsCertificateKeyFile: "<fixtures>/certs/mongot-client.pem", caFile: "<fixtures>/certs/ca.pem"}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: "Exactly one authentication mechanism must be used (x509 or scram)"}}}}}
+
+- id: process.config.host-and-srv-exclusive
+  title: hostAndPort and srvHost cannot both be set
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/MongoConnectionConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        syncSource: {replicaSet: {srvHost: "cluster.example.invalid"}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: "HostAndPorts and SrvHost are mutually exclusive"}}}}}
+
+- id: process.config.host-or-srv-required
+  title: Either hostAndPort or srvHost is required
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/MongoConnectionConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart, files.write
+  setup:
+    mongot: {noStart: true}
+  steps:
+  - files: {write: {path: "<configFile>", fromBaseConfig: true, remove: [syncSource.replicaSet.hostAndPort]}}
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: "HostAndPorts or SrvHost must be specified"}}}}}
+
+- id: process.config.scram-tls-cert-without-tls
+  title: A scramAuth TLS certificate with tls disabled is rejected
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/TlsConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        syncSource:
+          replicaSet:
+            scramAuth: {tls: {enabled: false, tlsCertificateKeyFile: "<fixtures>/certs/mongot-client.pem"}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: "tls must be enabled when tlsCertificateKeyFile is configured"}}}}}
+
+- id: process.config.x509-without-ca
+  title: x509 auth requires caFile
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/X509Config.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart, files.write
+  setup:
+    mongot: {noStart: true}
+  steps:
+  - files:
+      write:
+        path: "<configFile>"
+        fromBaseConfig: true
+        remove: [syncSource.replicaSet.scramAuth]
+        merge: {syncSource: {replicaSet: {x509: {tlsCertificateKeyFile: "<fixtures>/certs/mongot-client.pem"}}}}
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: "caFile must be set within x509 config"}}}}}
+
+- id: process.config.grpc-tls-without-cert
+  title: TLS mode on the gRPC server needs certificateKeyFile
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ServerConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        server: {grpc: {tls: {mode: tls}}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: "certificateKeyFile is required when tls is enabled"}}}}}
+
+- id: process.config.grpc-mtls-without-ca
+  title: mTLS mode on the gRPC server needs caFile
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ServerConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        server: {grpc: {tls: {mode: mtls, certificateKeyFile: "<fixtures>/certs/mongot-server.pem"}}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: "caFile is required when mtls is enabled"}}}}}
+
+- id: process.config.server-name-invalid-chars
+  title: server.name only allows alphanumerics, periods, hyphens and underscores
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ServerConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        server: {name: "mongot one"}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: "server name must only contain alphanumeric characters, periods, hyphens and underscores"}}}}}
+
+- id: process.config.server-name-too-long
+  title: server.name is at most 253 characters
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ServerConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+          # 254 characters.
+        server: {name: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: "server name must be at most 253 characters"}}}}}
+
+- id: process.config.server-name-blank
+  title: A blank server.name is rejected
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ServerConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        server: {name: "   "}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: "server name must not be blank"}}}}}
+
+- id: process.config.disk-threshold-out-of-bounds
+  title: Disk monitor thresholds must be within [0.0..1.0]
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/DiskMonitorConfig.java
+  - src/main/java/com/xgen/mongot/util/bson/parser/NumericField.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        advancedConfigs: {diskMonitor: {crashThreshold: 1.5}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+            # NumericField.java:75 renders the commons-lang3 Range as [0.0..1.0].
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"advancedConfigs.diskMonitor.crashThreshold" must be within bounds [0.0..1.0]'}}}}}
+
+- id: process.config.disk-pause-below-resume
+  title: pauseReplicationThreshold must not be below resumeReplicationThreshold
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/DiskMonitorConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        advancedConfigs: {diskMonitor: {pauseReplicationThreshold: 0.80, resumeReplicationThreshold: 0.85, resumeInitialSyncThreshold: 0.70, pauseInitialSyncThreshold: 0.75}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: "pauseReplicationThreshold must be greater than or equal to resumeReplicationThreshold"}}}}}                 # DiskMonitorConfig.java:52
+
+- id: process.config.disk-initial-sync-resume-order
+  title: resumeInitialSyncThreshold must be below resumeReplicationThreshold
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/DiskMonitorConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        advancedConfigs: {diskMonitor: {resumeInitialSyncThreshold: 0.85, pauseInitialSyncThreshold: 0.88}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: "resumeInitialSyncThreshold must be less than resumeReplicationThreshold"}}}}}                 # DiskMonitorConfig.java:68
+
+- id: process.config.ftdc-limits
+  title: FTDC directory must be larger than one file, with the misspelled message from the code
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/FtdcCommunityConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        advancedConfigs: {ftdc: {directorySizeMb: 10, fileSizeMb: 10}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+            # "directorSizeMb" is spelled this way in FtdcCommunityConfig.java:113.
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: "directorSizeMb must be greater than fileSizeMb"}}}}}
+
+- id: process.config.ftdc-period-too-short
+  title: FTDC collection period is at least 100 ms
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/FtdcCommunityConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        advancedConfigs: {ftdc: {collectionPeriodMillis: 99}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: "collectionPeriodMillis must be greater than or equal to 100ms"}}}}}                 # FtdcCommunityConfig.java:119
+
+- id: process.config.durability-not-positive
+  title: durability.commitIntervalMs must be positive
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityDurabilityConfig.java
+  - src/main/java/com/xgen/mongot/util/bson/parser/NumericField.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        durability: {commitIntervalMs: 0}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"durability.commitIntervalMs" must be positive'}}}}}                 # NumericField.java:67
+
+- id: process.config.admission-control-negative
+  title: searchQueryAdmissionControl multipliers cannot be negative
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/SearchQueryAdmissionControlConfig.java
+  - src/main/java/com/xgen/mongot/util/bson/parser/NumericField.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        advancedConfigs: {searchQueryAdmissionControl: {threadPoolSizeMultiplier: -1.0}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"advancedConfigs.searchQueryAdmissionControl.threadPoolSizeMultiplier" cannot be negative'}}}}}                 # NumericField.java:62
+
+- id: process.config.tracing-sampler-rate-bounds
+  title: Tracing sampler rates must be within [0.0..1.0]
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/TracingConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        tracing: {searchTracingSamplerRate: 2.0}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"tracing.searchTracingSamplerRate" must be within bounds [0.0..1.0]'}}}}}
+
+- id: process.config.yaml-root-not-a-map
+  title: A config file whose root is a scalar is rejected
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart, files.write
+  setup:
+    mongot: {noStart: true}
+  steps:
+  - files: {write: {path: "<configFile>", content: "just-a-string\n"}}
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: "no document at root level"}}}}}
+
+- id: process.config.invalid-verbosity-falls-back-to-info
+  title: An unknown logging.verbosity is accepted and treated as INFO
+  source:
+  - src/main/java/com/xgen/mongot/logging/Logging.java
+  - src/main/java/com/xgen/mongot/config/provider/community/LoggingConfig.java
+  tags: [needs-hook]     # logs.expectLine, logs.expectNoLine
+  setup:
+    mongot:
+      config:
+        logging: {verbosity: LOUD}
+  steps:
+      # Logging.setRootLevel uses Level.toLevel(levelString, Level.INFO) (Logging.java:47-55).
+  - logs: {expectLine: {$$partial: {s: INFO, msg: "Starting server with server info"}}}
+  - logs: {expectNoLine: {$$partial: {s: DEBUG}}}
+
+- id: process.config.verbosity-warn-hides-info
+  title: verbosity WARN suppresses INFO lines written after the level is set
+  source:
+  - src/main/java/com/xgen/mongot/logging/Logging.java
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  tags: [needs-hook]     # logs.expectNoLine, wait.untilHttp
+  setup:
+    mongot:
+      config:
+        logging: {verbosity: WARN}
+  steps:
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+      # "[Starting Mongot]" is logged before the config is read (MongotCommunity.java:58), so it
+      # still appears. "Starting server with server info" is logged after setRootLevel
+      # (OnPremMongotBootstrapper.java:212-246), so it does not.
+  - logs: {expectLine: {$$partial: {s: INFO, msg: "[Starting Mongot]"}}}
+  - logs: {expectNoLine: {$$partial: {msg: "Starting server with server info"}}}
+
+- id: process.config.log-path
+  title: logging.logPath sends log lines to that file instead of stdout
+  source:
+  - src/main/java/com/xgen/mongot/logging/Logging.java
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  tags: [needs-hook]     # logs.expectLine with source, logs.expectNoLine
+  setup:
+    mongot:
+      config:
+        logging: {logPath: "<dataDir>/../mongot.log"}
+  steps:
+  - logs:
+      source: "<dataDir>/../mongot.log"
+      expectLine: {$$partial: {s: INFO, msg: "Starting server with server info"}}
+      # The file appender replaces the console appender (Logging.java:96-101), so the line does
+      # not reach stdout. "Configuring logging to file" is logged to stdout just before the switch.
+  - logs: {expectLine: {$$partial: {msg: "Configuring logging to file"}}}             # OnPremMongotBootstrapper.java:223
+  - logs: {expectNoLine: {$$partial: {msg: "Starting server with server info"}}}
+
+  # ---------------------------------------------------------------------------------------------
+  # CLI flags and --config
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.cli.help
+  title: --help prints usage for mongot_community and exits 0
+  source:
+  - src/main/java/com/xgen/mongot/community/MongotCommunity.java
+  tags: [needs-hook]     # mongot.run
+  steps:
+  - mongot:
+      run: {args: ["--help"]}
+    expect:
+      exitCode: 0
+      stdout: {$$contains: "mongot_community"}
+
+- id: process.cli.version
+  title: --version prints a version and exits 0
+  source:
+  - src/main/java/com/xgen/mongot/community/MongotCommunity.java
+  tags: [needs-hook]     # mongot.run
+  steps:
+  - mongot:
+      run: {args: ["--version"]}
+    expect:
+      exitCode: 0
+      stdout: {$$regex: "\\S"}
+
+- id: process.cli.unknown-option
+  title: An unknown CLI option prints a picocli error to stderr and exits 0 without starting
+  source:
+  - src/main/java/com/xgen/mongot/community/MongotCommunity.java
+  tags: [error, needs-hook]     # mongot.run
+  steps:
+  - mongot:
+      run: {args: ["--config", "<configFile>", "--no-such-flag"]}
+    expect:
+          # main() calls new CommandLine(...).execute(args) and ignores the return code, so the
+          # JVM exits normally with 0 once main returns.
+      exitCode: 0
+      stderr: {$$contains: "Unknown option: '--no-such-flag'"}
+  - http: {get: /health, port: healthCheck}
+    expect: {connectionRefused: true}         # needs-hook: http connection failure expectation
+
+- id: process.cli.no-config-and-no-flags
+  title: Without --config and without flags the empty config fails on the first required field
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfig.java
+  - src/main/java/com/xgen/mongot/community/MongotCommunity.java
+  tags: [error, needs-hook]     # mongot.run
+  steps:
+  - mongot:
+      run: {args: []}
+    expect:
+      exitCode: 1
+          # CommunityConfig.readFromFile uses an empty document when --config is absent. syncSource
+          # is the first field parsed.
+      stdout: {$$contains: "failed to parse config file"}
+
+- id: process.cli.config-file-missing
+  title: --config pointing at a missing file crashes with the parse failure
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  tags: [error, needs-hook]     # mongot.run
+  steps:
+  - mongot:
+      run: {args: ["--config", "<dataDir>/../does-not-exist.yaml"]}
+    expect:
+      exitCode: 1
+      stdout: {$$contains: "failed to parse config file"}
+
+- id: process.cli.flags-only
+  title: A config built only from CLI flags starts
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ConfigSpliceUtil.java
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfig.java
+  tags: [needs-hook]     # mongot.startArgs with noConfig, wait.untilHttp
+  setup:
+    mongot: {noStart: true}
+  steps:
+  - mongot:
+      start:
+        noConfig: true
+        extraArgs:
+        - "--replicaSetHostPorts=<proxySeedList>"
+        - "--replicaSetScramAuthUsername=mongotUser"
+        - "--replicaSetScramAuthPasswordFile=<passwordFile>"
+        - "--replicationReaderReadPreference=primary"
+        - "--storageDataPath=<dataDir>"
+        - "--serverGrpcAddress=127.0.0.1:<grpcPort>"
+        - "--serverGrpcTlsMode=disabled"
+        - "--enableMetrics=true"
+        - "--metricsAddress=127.0.0.1:<metricsPort>"
+        - "--healthCheckAddress=127.0.0.1:<healthPort>"
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+
+- id: process.cli.flag-fills-missing-key
+  title: A CLI flag can supply a key the file leaves out
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ConfigSpliceUtil.java
+  tags: [needs-hook]     # files.write, mongot.startArgs, logs.expectLine
+  setup:
+    mongot: {noStart: true}
+  steps:
+  - files: {write: {path: "<configFile>", fromBaseConfig: true, remove: [server.name]}}
+  - mongot: {start: {extraArgs: ["--serverName=from-cli"]}}
+  - logs: {expectLine: {$$partial: {serverName: "from-cli", msg: "Starting server with server info"}}}
+
+- id: process.cli.flag-conflicts-with-file
+  title: Setting the same key in the file and on the command line is an error, not an override
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ConfigSpliceUtil.java
+  - src/main/java/com/xgen/mongot/community/MongotCommunity.java
+  tags: [error, needs-hook]     # mongot.startArgs, startExpectFailure.log
+  setup:
+    mongot: {noStart: true}
+  steps:
+  - mongot:
+      startExpectFailure:
+        extraArgs: ["--healthCheckAddress=127.0.0.1:1"]
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"healthCheck.address" cannot be set both in the config file and on the command line'}}}}}
+
+- id: process.cli.flag-into-scalar-section
+  title: A CLI flag under a key that the file sets to a scalar cannot be merged
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ConfigSpliceUtil.java
+  tags: [error, needs-hook]     # mongot.startArgs, startExpectFailure.log
+  setup:
+    mongot:
+      noStart: true
+      config:
+        healthCheck: "localhost"
+  steps:
+  - mongot:
+      startExpectFailure:
+        extraArgs: ["--healthCheckAddress=127.0.0.1:1"]
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: "is set by the config file and is not an object, so the CLI value for"}}}}}
+
+- id: process.cli.no-ftdc
+  title: --noFtdc disables FTDC, so no diagnostic.data directory is created
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  tags: [needs-hook]     # mongot.startArgs, files.expectAbsent, logs.expectLine
+  setup:
+    mongot: {noStart: true}
+  steps:
+  - mongot: {start: {extraArgs: ["--noFtdc"]}}
+  - logs: {expectLine: {$$partial: {msg: "FTDC reporter not enabled"}}}             # OnPremMongotBootstrapper.java:677
+  - files: {expectAbsent: "<dataDir>/diagnostic.data"}
+
+- id: process.cli.tag-sets-json
+  title: --replicationReaderTagSets takes a JSON array
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ReadPreferenceConfig.java
+  tags: [needs-hook]     # mongot.startArgs, files.write, wait.untilHttp
+  setup:
+    mongot: {noStart: true}
+  steps:
+  - files: {write: {path: "<configFile>", fromBaseConfig: true, remove: [syncSource.replicationReader]}}
+  - mongot:
+      start:
+        extraArgs:
+        - "--replicationReaderReadPreference=secondaryPreferred"
+        - '--replicationReaderTagSets=[{"name":"nodeType","value":"search"}]'
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+
+  # ---------------------------------------------------------------------------------------------
+  # Bootstrap failures outside the parser
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.bootstrap.password-file-too-open
+  title: A password file readable by group or other crashes bootstrap
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ConnectionInfoFactory.java
+  - src/main/java/com/xgen/mongot/util/SecretsParser.java
+  tags: [error, needs-hook]     # files.write, startExpectFailure.log
+  setup:
+    mongot: {noStart: true}
+  steps:
+  - files: {write: {path: "<passwordFile>", content: "<mongotUserPassword>", mode: "0644"}}
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to read password file", attr: {$$partial: {crashLog: {$$contains: "permissions are too permissive (must only be readable by owner)"}}}}}
+
+- id: process.bootstrap.password-file-missing
+  title: A missing password file crashes bootstrap
+  source:
+  - src/main/java/com/xgen/mongot/util/SecretsParser.java
+  tags: [error, needs-hook]     # startExpectFailure.log
+  setup:
+    mongot:
+      noStart: true
+      config:
+        syncSource: {replicaSet: {scramAuth: {passwordFile: "<dataDir>/../no-such-password"}}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to read password file", attr: {$$partial: {crashLog: {$$contains: "does not exist"}}}}}
+
+- id: process.bootstrap.password-file-trailing-newline
+  title: Whitespace around the password is trimmed, so a trailing newline still authenticates
+  source:
+  - src/main/java/com/xgen/mongot/util/SecretsParser.java
+  tags: [needs-hook]                 # files.write, wait.untilHttp
+  setup:
+    mongot: {noStart: true}
+  steps:
+  - files: {write: {path: "<passwordFile>", content: "<mongotUserPassword>\n", mode: "0600"}}
+  - mongot: start
+  - wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+
+- id: process.bootstrap.data-dir-not-creatable
+  title: A dataPath that cannot be created crashes with "failed to create data directory"
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  tags: [error, needs-hook]     # files.write, startExpectFailure.log
+  setup:
+    mongot:
+      noStart: true
+      config:
+        storage: {dataPath: "<dataDir>/../plainfile/data"}
+  steps:
+  - files: {write: {path: "<dataDir>/../plainfile", content: "x"}}
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to create data directory"}}           # OnPremMongotBootstrapper.java:240
+
+- id: process.bootstrap.corrupt-server-id
+  title: A serverId.txt that is not a hex ObjectId fails bootstrap
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityServerIdProvider.java
+  - src/main/java/com/xgen/mongot/community/MongotCommunity.java
+  tags: [error, restart, needs-hook]     # files.write, startExpectFailure.log
+  steps:
+  - mongot: stop
+  - files: {write: {path: "<dataDir>/serverId.txt", content: "not-an-object-id"}}
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to bootstrap"}}           # MongotCommunity.java:83
+
+- id: process.bootstrap.health-port-in-use
+  title: A health check address that stays in use crashes after the bind retries run out
+  source:
+  - src/main/java/com/xgen/mongot/server/http/HealthCheckServer.java
+  - src/main/java/com/xgen/mongot/util/http/HttpServers.java
+  tags: [error, slow, needs-hook]     # startExpectFailure.log
+  setup:
+    mongot:
+      noStart: true
+      config:
+        healthCheck: {address: "127.0.0.1:<grpcPort>"}       # same port as gRPC, which binds first
+  steps:
+  - mongot:
+      startExpectFailure:
+            # HttpServers retries the bind every 1 s for 1 minute (HttpServers.java BIND_RETRY_*).
+        timeoutMs: 120000
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to start health check server"}}
+
+- id: process.bootstrap.unresolvable-address
+  title: An unresolvable metrics address fails bootstrap
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  tags: [error, needs-hook]     # startExpectFailure.log
+  setup:
+    mongot:
+      noStart: true
+      config:
+        metrics: {address: "no-such-host.invalid:9946"}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, attr: {$$partial: {crashLog: {$$contains: "could not resolve address: no-such-host.invalid:9946"}}}}}                 # OnPremMongotBootstrapper.java:756-765
+
+- id: process.bootstrap.router-on-replica-set
+  title: syncSource.router against a plain replica set fails the bootstrap topology check
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  - src/main/java/com/xgen/mongot/catalogservice/MongodTopologyMonitor.java
+  tags: [error, needs-hook]                 # startExpectFailure.log
+  setup:
+    mongot:
+      noStart: true
+      config:
+        syncSource:
+          router:
+            hostAndPort: <proxySeedList>
+            scramAuth: {username: "mongotUser", passwordFile: "<passwordFile>"}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+            # getCmdLineOpts on the replica set has no parsed.sharding, so the cluster is not
+            # sharded while a router is configured.
+        log: {$$partial: {s: ERROR, msg: "Bootstrap topology check failed: syncSource.router does not match the actual cluster topology; update the mongot config and restart."}}           # OnPremMongotBootstrapper.java:784-799
+
+  # ---------------------------------------------------------------------------------------------
+  # Startup order, health and readiness
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.startup.metrics-before-health
+  title: /metrics answers before /health exists, because Prometheus starts first and health last
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  tags: [needs-hook]                 # mongod.member, wait.untilHttp
+  setup:
+    mongot: {noStart: true}
+  steps:
+      # With the replica set down, bootstrap waits in topology discovery and server info, so the
+      # window between the two servers is wide. Prometheus starts at
+      # OnPremMongotBootstrapper.java:279-284, the health server at :478.
+  - mongod: {stopMember: all}
+  - mongot: start
+  - wait:
+      until:
+        http: {get: /metrics, port: metrics}
+        expect: {status: 200, text: {$$contains: "mongot_build_version"}}
+      timeoutMs: 30000
+      # After Prometheus starts, bootstrap still waits at least the 2 s topology probe
+      # (MongodTopologyMonitor probeWait) before the health server starts, so /health is not
+      # listening yet.
+  - http: {get: /health, port: healthCheck}
+    expect: {connectionRefused: true}         # needs-hook: http connection failure expectation
+  - mongod: {startMember: all}
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 90000
+
+- id: process.health.ok
+  title: /health returns 200 SERVING as JSON once replication is initialized
+  source:
+  - src/main/java/com/xgen/mongot/server/http/HealthCheckRequestHandler.java
+  - src/main/java/com/xgen/mongot/server/http/HttpRequestHelper.java
+  - src/main/java/com/xgen/mongot/server/grpc/HealthManager.java
+  tags: [needs-hook]     # wait.untilHttp
+  steps:
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - http: {get: /health, port: healthCheck}
+    expect:
+      status: 200
+      headers: {Content-Type: "application/json"}         # HttpRequestHelper.java:54
+      json: {status: SERVING}
+
+- id: process.health.query-param-rejected
+  title: /health with any query parameter is a 400
+  source:
+  - src/main/java/com/xgen/mongot/server/http/HealthCheckRequestHandler.java
+  - src/main/java/com/xgen/mongot/server/http/HttpRequestHelper.java
+  tags: [error]
+  steps:
+  - http: {get: "/health?verbose=true", port: healthCheck}
+    expect: {status: 400, json: {error: BAD_REQUEST}}           # HttpRequestHelper.java:27
+
+- id: process.health.post-rejected
+  title: /health only accepts GET
+  source:
+  - src/main/java/com/xgen/mongot/server/http/HttpRequestHelper.java
+  tags: [error, needs-hook]     # http.method
+  steps:
+  - http: {method: POST, path: /health, port: healthCheck}
+    expect: {status: 400, json: {error: BAD_REQUEST}}           # HttpRequestHelper.java:63
+
+- id: process.health.unknown-path
+  title: An unknown path on the health port is a 404 from the HTTP server itself
+  source:
+  - src/main/java/com/xgen/mongot/server/http/HealthCheckServer.java
+  tags: [error]
+  steps:
+      # Only /health and /ready have contexts (HealthCheckServer.java:45-46). The JDK HttpServer
+      # answers other paths with 404 and its own body, so only the status is fixed.
+  - http: {get: /status, port: healthCheck}
+    expect: {status: 404}
+
+- id: process.health.not-serving-until-index-initialized
+  title: /health is NOT_SERVING while an existing index has an unknown status at startup
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/HealthManager.java
+  - src/main/java/com/xgen/mongot/config/manager/DefaultConfigManager.java
+  tags: [restart, needs-hook]                 # mongod.member, wait.untilHttp
+  setup:
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+      # After a restart with the replica set down, the journal index cannot leave UNKNOWN, so
+      # isReplicationInitialized stays false (DefaultConfigManager.java:601-613).
+  - mongot: stop
+  - mongod: {stopMember: all}
+  - mongot: start
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 503, json: {status: NOT_SERVING}}
+      timeoutMs: 120000
+  - client: {stream: s1, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "heat", path: title}}}}
+    expect: {grpcStatus: UNAVAILABLE}         # GrpcStreamingServer.java:232-233
+  - mongod: {startMember: all}
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 120000
+
+- id: process.health.grpc-health-service
+  title: The gRPC health service reports SERVING once healthy
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/HealthManager.java
+  - src/main/java/com/xgen/mongot/server/grpc/GrpcStreamingServer.java
+  tags: [protocol, needs-hook]     # client.health
+  steps:
+  - wait:
+      until:
+        client: {stream: h, method: health, send: {service: ""}}
+        expect: {reply: {status: SERVING}}
+      timeoutMs: 60000
+
+- id: process.ready.fresh-server-no-indexes
+  title: A fresh mongot with no indexes becomes ready and marks itself ready in serverState
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityReadinessChecker.java
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityMetadataUpdater.java
+  tags: [needs-hook]                 # wait.untilHttp, mongod.find
+  setup:
+    mongot:
+      flags: ["--internalListAllIndexesForTesting"]       # 2 s metadata updater period
+  steps:
+  - wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - mongod: {find: {ns: __mdb_internal_search.serverState, filter: {}}}
+    expect:
+      docs:
+      - _id: {$$type: objectId}
+        serverName: {$$regex: "^[0-9a-f]{24}$"}           # no server.name, so the external name is the id hex
+        lastHeartbeatTs: {$$type: date}
+        ready: true                                         # CommunityReadinessChecker.java:151 marks ready
+        shutdown: false
+
+- id: process.ready.query-params
+  title: /ready accepts only allowFailedIndexes and allowQuarantinedIndexes with boolean values
+  source:
+  - src/main/java/com/xgen/mongot/server/http/ReadinessCheckRequestHandler.java
+  tags: [error, needs-hook]     # wait.untilHttp
+  steps:
+  - wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - http: {get: "/ready?allowFailedIndexes=TRUE&allowQuarantinedIndexes=false", port: healthCheck}
+    expect: {status: 200, json: {status: SERVING}}           # ReadinessCheckRequestHandler.java:92-95
+  - http: {get: "/ready?allowFailedIndexes=yes", port: healthCheck}
+    expect: {status: 400, json: {error: BAD_REQUEST}}
+  - http: {get: "/ready?other=true", port: healthCheck}
+    expect: {status: 400, json: {error: BAD_REQUEST}}
+
+- id: process.ready.waits-for-index-build
+  title: A fresh mongot with an index in the catalog is not ready until that index is built
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityReadinessChecker.java
+  tags: [replication, needs-hook]                 # wait.untilHttp, mongod.find
+  setup:
+    mongot:
+      flags: ["--internalListAllIndexesForTesting"]
+    mongod:
+      collections:
+      - ns: test.big
+        uuid: "c0ffee00-0000-4000-8000-000000000003"
+        docs: [{_id: 1, t: "a"}, {_id: 2, t: "b"}]
+  steps:
+  - mongod:
+      fault:
+            # Hold the initial sync scan so the index stays in INITIAL_SYNC for a while.
+        match: {command: aggregate, ns: test.big}
+        times: 1
+        delayMs: 8000
+  - client:
+      stream: m
+      method: manage
+      send: {manageSearchIndex: big, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000003"}, userCommand: {createSearchIndexes: big, indexes: [{name: default, definition: {mappings: {dynamic: true}}}]}}
+    expect: {reply: {$$partial: {ok: 1}}}
+  - http: {get: /ready, port: healthCheck}
+    expect: {status: 503, json: {status: NOT_SERVING}}           # CommunityReadinessChecker.java:156
+  - wait: {index: {ns: test.big, name: default, status: READY}, timeoutMs: 60000}
+  - wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 30000
+
+- id: process.ready.sticky-for-process-life
+  title: Once ready, /ready stays 200 even when the replica set goes away
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityReadinessChecker.java
+  tags: [fault, needs-hook]                 # mongod.member, wait.untilHttp
+  steps:
+  - wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - mongod: {stopMember: all}
+  - wait: {ms: 5000}         # crosses the 1 s config monitor and the 2 s metadata updater
+  - http: {get: /ready, port: healthCheck}
+    expect: {status: 200, json: {status: SERVING}}           # isReady is memoized once true
+  - mongod: {startMember: all}
+
+- id: process.ready.restart-skips-index-wait
+  title: After a restart within 15 minutes, readiness comes back from serverState.ready
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityReadinessChecker.java
+  - src/main/java/com/xgen/mongot/catalogservice/schema/ServerStateEntry.java
+  tags: [restart, needs-hook]                 # logs.expectLine, wait.untilHttp
+  setup:
+    mongot:
+      flags: ["--internalListAllIndexesForTesting"]
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - mongot: restart
+  - wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - logs: {expectLine: {$$partial: {msg: "Server was already marked as ready"}}}             # CommunityReadinessChecker.java:137
+
+- id: process.ready.wrong-password-not-ready
+  title: With a wrong SCRAM password mongot stays up and healthy but never ready
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityReadinessChecker.java
+  - src/main/java/com/xgen/mongot/catalogservice/MongodTopologyMonitor.java
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  tags: [error, needs-hook]                 # files.write, logs.expectLine, wait.untilHttp
+  setup:
+    mongot: {noStart: true}
+  steps:
+  - files: {write: {path: "<passwordFile>", content: "wrong-password", mode: "0600"}}
+  - mongot: start
+      # getCmdLineOpts fails with a MongoException, so bootstrap only logs and continues
+      # (OnPremMongotBootstrapper.java:784-799).
+  - logs: {expectLine: {$$partial: {msg: "Bootstrap topology check skipped. mongod might not be available yet.Continuing bootstrap."}}}
+      # No indexes means replication is trivially initialized, so /health is SERVING.
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - http: {get: /ready, port: healthCheck}
+    expect: {status: 503, json: {status: NOT_SERVING}}
+  - logs:
+          # The driver reports the real server error. The exact exception text is the Java
+          # driver's, so only the server's code name is fixed.
+      expectLine: {$$partial: {attr: {$$partial: {stack_trace: {$$contains: "AuthenticationFailed"}}}}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Auth to mongod (real replica set)
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.auth.scram-sha-256
+  title: SCRAM authenticates with SCRAM-SHA-256 against admin and carries the mongot appName
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ConnectionInfoFactory.java
+  - src/main/java/com/xgen/mongot/util/mongodb/MongoClientBuilder.java
+  tags: [protocol, needs-hook]                 # operators inside the `command` matcher
+  steps:
+      # The connection handshake and the SASL exchange are written by the MongoDB driver, not by
+      # mongot code. The Java driver sends the handshake as isMaster with helloOk (hello only with
+      # a Stable API or load balancing) and starts SCRAM inside it as speculativeAuthenticate, so
+      # the command name is matched with a regex and saslStart may never appear on its own.
+      # needs-hook: operators inside the `command` matcher.
+  - mongod:
+      expectReceived:
+        match:
+          command: {$$regex: "^(hello|isMaster)$"}
+          client: {$$partial: {application: {name: "mongot server info resolver"}}}
+        count: {$$gte: 1}
+        last: {$$partial: {speculativeAuthenticate: {$$partial: {mechanism: "SCRAM-SHA-256", db: admin}}}}
+  - mongod:
+      expectReceived:
+        match: {command: saslContinue, ns: admin}
+        count: {$$gte: 1}
+
+- id: process.auth.scram-custom-auth-source
+  title: authSource selects the database the user is authenticated against
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ScramConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/ConnectionInfoFactory.java
+  tags: [needs-hook]                 # mongod.users, wait.untilHttp, operators inside `command`
+  setup:
+    mongod:
+      users:
+      - {user: searchUser, pwd: "<searchUserPassword>", db: search, roles: [{role: searchCoordinator, db: admin}]}
+    mongot:
+      config:
+        syncSource:
+          replicaSet:
+            scramAuth: {username: searchUser, passwordFile: "<searchUserPasswordFile>", authSource: search}
+  steps:
+  - mongod:
+      expectReceived:
+        match: {command: {$$regex: "^(hello|isMaster)$"}, speculativeAuthenticate: {$$partial: {mechanism: "SCRAM-SHA-256"}}}
+        count: {$$gte: 1}
+        last: {$$partial: {speculativeAuthenticate: {$$partial: {db: search}}}}
+  - wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+
+- id: process.auth.scram-wrong-auth-source
+  title: The right password against the wrong authSource is a real AuthenticationFailed
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ScramConfig.java
+  tags: [error, needs-hook]                 # logs.expectLine, wait.untilHttp
+  setup:
+    mongot:
+      config:
+        syncSource: {replicaSet: {scramAuth: {authSource: test}}}
+  steps:
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - http: {get: /ready, port: healthCheck}
+    expect: {status: 503, json: {status: NOT_SERVING}}
+  - logs: {expectLine: {$$partial: {attr: {$$partial: {stack_trace: {$$contains: "AuthenticationFailed"}}}}}}
+
+- id: process.auth.user-without-privileges
+  title: A user that authenticates but lacks searchCoordinator cannot reach the catalog
+  source:
+  - src/main/java/com/xgen/mongot/catalogservice/MongodTopologyMonitor.java
+  - src/main/java/com/xgen/mongot/server/command/management/aic/AicCreateSearchIndexesCommand.java
+  tags: [error, needs-hook]                 # mongod.users, wait.untilHttp
+  setup:
+    mongod:
+      users:
+      - {user: weakUser, pwd: "<weakUserPassword>", db: admin, roles: [{role: read, db: test}]}
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [_id: 1]
+    mongot:
+      config:
+        syncSource: {replicaSet: {scramAuth: {username: weakUser, passwordFile: "<weakUserPasswordFile>"}}}
+  steps:
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+      # getCmdLineOpts needs a cluster privilege, so the topology cache never fills and the
+      # create path rejects the command (AicCreateSearchIndexesCommand.java:108-112).
+  - client:
+      stream: m
+      method: manage
+      send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {createSearchIndexes: movies, indexes: [{name: default, definition: {mappings: {dynamic: true}}}]}}
+    expect:
+      reply:
+        ok: 0
+        code: 125
+        codeName: CommandFailed
+            # CheckedMongoException wraps the MongoException, so getMessage() is the cause's
+            # toString() (CheckedMongoException.java, MongodTopologyMonitor cacheUnavailableException).
+        errmsg: "com.mongodb.MongoException: Topology cache is unavailable."
+  - http: {get: /ready, port: healthCheck}
+    expect: {status: 503, json: {status: NOT_SERVING}}
+
+- id: process.auth.x509
+  title: x509 authenticates with MONGODB-X509 on $external over TLS
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/X509Config.java
+  - src/main/java/com/xgen/mongot/config/provider/community/ConnectionInfoFactory.java
+  tags: [needs-hook]                 # mongod.tls, mongod.users, files.write, operators inside `command`
+  setup:
+    mongod:
+      tls: {mode: requireTLS, caFile: "<fixtures>/certs/ca.pem", certificateKeyFile: "<fixtures>/certs/mongod.pem"}
+      users:
+      - {user: "CN=mongot,OU=search,O=conformance", db: "$external", roles: [{role: searchCoordinator, db: admin}]}
+  steps:
+  - mongot: stop
+  - files:
+      write:
+        path: "<configFile>"
+        fromBaseConfig: true
+        remove: [syncSource.replicaSet.scramAuth]
+        merge: {syncSource: {replicaSet: {x509: {tlsCertificateKeyFile: "<fixtures>/certs/mongot-client.pem", caFile: "<fixtures>/certs/ca.pem"}}}}
+  - mongot: start
+  - mongod:
+          # Sent inside the handshake as speculativeAuthenticate by the driver (see
+          # process.auth.scram-sha-256 for why the command name is a regex).
+      expectReceived:
+        match: {command: {$$regex: "^(hello|isMaster)$"}, speculativeAuthenticate: {$$partial: {mechanism: "MONGODB-X509"}}}
+        count: {$$gte: 1}
+        last: {$$partial: {speculativeAuthenticate: {$$partial: {authenticate: 1, mechanism: "MONGODB-X509", db: "$external"}}}}
+  - wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+
+- id: process.auth.x509-unknown-subject
+  title: An x509 certificate with no matching $external user fails auth for real
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/X509Config.java
+  tags: [error, needs-hook]                 # mongod.tls, files.write, logs.expectLine, wait.untilHttp
+  setup:
+    mongod:
+      tls: {mode: requireTLS, caFile: "<fixtures>/certs/ca.pem", certificateKeyFile: "<fixtures>/certs/mongod.pem"}
+  steps:
+  - mongot: stop
+  - files:
+      write:
+        path: "<configFile>"
+        fromBaseConfig: true
+        remove: [syncSource.replicaSet.scramAuth]
+        merge: {syncSource: {replicaSet: {x509: {tlsCertificateKeyFile: "<fixtures>/certs/stranger-client.pem", caFile: "<fixtures>/certs/ca.pem"}}}}
+  - mongot: start
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - http: {get: /ready, port: healthCheck}
+    expect: {status: 503, json: {status: NOT_SERVING}}
+  - logs: {expectLine: {$$partial: {attr: {$$partial: {stack_trace: {$$contains: "AuthenticationFailed"}}}}}}
+
+- id: process.auth.scram-over-tls
+  title: scramAuth.tls.enabled true connects with TLS and still uses SCRAM-SHA-256
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ScramConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/TlsConfig.java
+  tags: [needs-hook]                 # mongod.tls, wait.untilHttp, operators inside `command`
+  setup:
+    mongod:
+      tls: {mode: requireTLS, caFile: "<fixtures>/certs/ca.pem", certificateKeyFile: "<fixtures>/certs/mongod.pem"}
+    mongot:
+      config:
+        syncSource: {replicaSet: {scramAuth: {tls: {enabled: true, caFile: "<fixtures>/certs/ca.pem"}}}}
+  steps:
+  - wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - mongod: {expectReceived: {match: {command: {$$regex: "^(hello|isMaster)$"}, speculativeAuthenticate: {$$partial: {mechanism: "SCRAM-SHA-256"}}}, count: {$$gte: 1}}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Sync source unreachable, restarts and failover (real replica set)
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.syncsource.down-at-startup
+  title: mongot starts with the whole replica set down and catches up when it comes back
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/InitialSyncHostProvider.java
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityMetadataUpdater.java
+  tags: [fault, slow, needs-hook]                 # mongod.member, logs.expectLine, wait.untilHttp
+  setup:
+    mongot: {noStart: true, flags: ["--internalListAllIndexesForTesting"]}
+  steps:
+  - mongod: {stopMember: all}
+  - mongot: start
+      # Discovery waits up to 10 s for a full topology view before it gives up.
+  - logs: {expectLine: {$$partial: {msg: "Timed out waiting for full topology discovery; proceeding with partial view"}}}
+  - logs: {expectLine: {$$partial: {msg: "Bootstrap topology check skipped. mongod might not be available yet.Continuing bootstrap."}}}
+  - logs: {expectLine: {$$partial: {msg: "Waiting for database to startup to initialize indexes..."}}}             # CommunityMetadataUpdater.java:145
+  - mongod: {startMember: all}
+  - logs: {expectLine: {$$partial: {msg: "Indexes built and cache initialized, starting update thread"}}, timeoutMs: 120000}
+  - wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 120000
+
+- id: process.syncsource.proxy-refuses-at-startup
+  title: Connections that close during the handshake look like an unreachable sync source
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/InitialSyncHostProvider.java
+  tags: [fault, needs-hook]     # logs.expectLine, mongod.clearFaults, operators inside `command`
+  setup:
+    mongot: {noStart: true}
+  steps:
+  - mongod: {fault: {match: {command: {$$regex: "^(hello|isMaster)$"}}, times: always, closeConnection: true}}
+  - mongot: start
+  - logs: {expectLine: {$$partial: {msg: "Timed out waiting for full topology discovery; proceeding with partial view"}}}
+  - mongod: {clearFaults: true}         # needs-hook: mongod.clearFaults
+  - logs: {expectLine: {$$partial: {msg: "Indexes built and cache initialized, starting update thread"}}, timeoutMs: 120000}
+
+- id: process.syncsource.primary-failover
+  title: Replication and serverState heartbeats survive a primary stepDown
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityMetadataUpdater.java
+  - src/main/java/com/xgen/mongot/catalogservice/MetadataClient.java
+  tags: [replication, needs-hook]                 # mongod.find
+  setup:
+    mongot:
+      flags: ["--internalListAllIndexesForTesting"]
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - mongod: {stepDown: {}}
+  - mongod: {insert: {ns: test.movies, docs: [{_id: 2, title: "Ronin"}]}}
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "ronin", path: title}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {nextBatch: {$$len: 1}}}}}}
+      timeoutMs: 60000
+      # Heartbeats are majority writes to the primary; after the election they go to the new one.
+  - wait: {ms: 4500}         # two 2 s metadata updater periods
+  - mongod: {find: {ns: __mdb_internal_search.serverState, filter: {}}}
+    expect:
+      docs:
+      - {_id: {$$type: objectId}, serverName: {$$type: string}, lastHeartbeatTs: {$$type: date}, ready: true, shutdown: false}
+
+- id: process.syncsource.secondary-restart
+  title: Restarting a secondary does not disturb search or replication
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfigUpdater.java
+  tags: [replication, needs-hook]                 # mongod.member
+  setup:
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - mongod: {restartMember: secondary}
+  - mongod: {insert: {ns: test.movies, docs: [{_id: 2, title: "Ronin"}]}}
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "ronin", path: title}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {nextBatch: {$$len: 1}}}}}}
+      timeoutMs: 60000
+  - http: {get: /health, port: healthCheck}
+    expect: {status: 200, json: {status: SERVING}}
+
+- id: process.syncsource.all-down-later
+  title: Losing the whole replica set after startup keeps the process alive and serving queries
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityMetadataUpdater.java
+  - src/main/java/com/xgen/mongot/server/grpc/HealthManager.java
+  tags: [fault, slow, needs-hook]                 # mongod.member, logs.expectLine
+  setup:
+    mongot:
+      flags: ["--internalListAllIndexesForTesting"]
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - mongod: {stopMember: all}
+  - wait: {ms: 15000}         # past serverSelectionTimeout (10 s) and several updater ticks
+      # Health is sticky once replication initialized, and queries are served from the local index.
+  - http: {get: /health, port: healthCheck}
+    expect: {status: 200, json: {status: SERVING}}
+  - client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "heat", path: title}}}}
+    expect: {reply: {$$partial: {ok: 1}}}
+  - logs: {expectLine: {$$partial: {s: WARN, msg: "error updating server status"}}}             # CommunityMetadataUpdater.java:297
+  - mongod: {startMember: all}
+  - mongod: {insert: {ns: test.movies, docs: [{_id: 2, title: "Ronin"}]}}
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "ronin", path: title}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {nextBatch: {$$len: 1}}}}}}
+      timeoutMs: 120000
+
+- id: process.syncsource.read-preference-secondary
+  title: readPreference secondary sends initial sync reads to a secondary
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/InitialSyncHostProvider.java
+  - src/main/java/com/xgen/mongot/config/provider/community/ConnectionInfoFactory.java
+  tags: [replication, needs-hook]                 # logs.expectLine
+  setup:
+    mongot:
+      config:
+        syncSource: {replicationReader: {readPreference: secondary}}
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+      # The proxy has one port per member; the selected host is a secondary's proxy port.
+  - logs: {expectLine: {$$partial: {msg: "Selected initial sync host", attr: {$$partial: {host: {$$regex: "<secondaryProxyPorts>"}}}}}}                   # needs-hook: placeholder for the secondaries' proxy ports
+  - mongod:
+      expectReceived:
+        match: {command: aggregate, ns: test.movies, member: secondary}         # needs-hook: match by member
+        count: {$$gte: 1}
+
+  # ---------------------------------------------------------------------------------------------
+  # Graceful shutdown
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.shutdown.sigterm-exit-code
+  title: SIGTERM runs the shutdown hook, logs it and exits 143
+  source:
+  - src/main/java/com/xgen/mongot/util/Shutdown.java
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  tags: [restart, needs-hook]     # mongot.signal, logs.expectLine
+  steps:
+  - mongot: {signal: SIGTERM}
+  - mongot: {expectExit: {exitCode: 143, timeoutMs: 90000}}
+  - logs: {expectLine: {$$partial: {msg: "Received shutdown signal. Shutting down."}}}             # Shutdown.java:22
+  - logs: {expectLine: {$$partial: {msg: "Shutting down gRPC server."}}}             # GrpcStreamingServer.java:412
+  - logs: {expectLine: {$$partial: {msg: "Stopping periodic disk monitoring."}}}
+
+- id: process.shutdown.server-state-flag
+  title: Graceful shutdown sets shutdown true in this server's serverState entry
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityMetadataUpdater.java
+  tags: [restart, needs-hook]                 # mongod.find
+  setup:
+    mongot:
+      flags: ["--internalListAllIndexesForTesting"]
+  steps:
+  - wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - mongot: stop
+  - mongod:
+      expectReceived:
+        match: {command: update, ns: __mdb_internal_search.serverState}
+        last: {$$partial: {updates: [$$partial: {u: {$set: {shutdown: true}}}]}}
+  - mongod: {find: {ns: __mdb_internal_search.serverState, filter: {}}}
+    expect:
+      docs: [{_id: {$$type: objectId}, serverName: {$$type: string}, lastHeartbeatTs: {$$type: date}, ready: true, shutdown: true}]
+  - mongot: start
+      # The first updater run after start upserts the entry with shutdown false again.
+  - wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - mongod: {find: {ns: __mdb_internal_search.serverState, filter: {}}}
+    expect:
+      docs: [{_id: {$$type: objectId}, serverName: {$$type: string}, lastHeartbeatTs: {$$type: date}, ready: true, shutdown: false}]
+
+- id: process.shutdown.health-goes-terminal
+  title: During shutdown /health answers NOT_SERVING until the health server stops
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/HealthManager.java
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  tags: [restart, needs-hook]     # mongot.signal, wait.untilHttp
+  setup:
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+      # Keep a stream open so the gRPC server waits (up to 60 s, GrpcStreamingServer.java:418)
+      # and the health server, stopped later in the hook order, is still up.
+  - client: {stream: s1, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "heat", path: title}}, cursorOptions: {batchSize: 1}}}
+  - mongot: {signal: SIGTERM}
+      # Hook order: healthManager.enterTerminalState first (OnPremMongotBootstrapper.java:447),
+      # healthCheckServer.stop later.
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 503, json: {status: NOT_SERVING}}
+      timeoutMs: 10000
+  - client: {stream: s1, halfClose: true}
+  - mongot: {expectExit: {exitCode: 143, timeoutMs: 90000}}
+
+- id: process.shutdown.new-stream-unavailable
+  title: A new stream opened after SIGTERM is rejected with UNAVAILABLE
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/GrpcStreamingServer.java
+  - src/main/java/com/xgen/mongot/server/grpc/HealthManager.java
+  tags: [restart, error, needs-hook]     # mongot.signal
+  setup:
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - client: {stream: s1, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "heat", path: title}}}}
+    expect: {reply: {$$partial: {ok: 1}}}
+  - mongot: {signal: SIGTERM}
+      # A new call on an existing channel is either refused by the health check in the call
+      # handler (UNAVAILABLE, GrpcStreamingServer.java:232-233) or by the server after
+      # shutdown() (UNAVAILABLE from grpc-java). Both are UNAVAILABLE.
+  - client: {stream: s2, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "heat", path: title}}}}
+    expect: {grpcStatus: UNAVAILABLE}
+  - client: {stream: s1, halfClose: true}
+  - mongot: {expectExit: {exitCode: 143, timeoutMs: 90000}}
+
+- id: process.shutdown.in-flight-stream-completes
+  title: An open stream can still getMore after SIGTERM until it half-closes
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/GrpcStreamingServer.java
+  tags: [restart, needs-hook]     # mongot.signal
+  setup:
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}, {_id: 2, title: "Heat 2"}, {_id: 3, title: "Heat 3"}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - client: {stream: s1, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "heat", path: title}}, cursorOptions: {batchSize: 1}}}
+    expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {id: {$$ne: {$numberLong: "0"}}}}}}}
+    capture: {cid: reply.cursor.id}
+  - mongot: {signal: SIGTERM}
+      # server.shutdown() lets existing calls finish (GrpcStreamingServer.java:418), so messages
+      # on the open stream are still served.
+  - client: {stream: s1, method: search, send: {getMore: {$$ref: cid}, collection: movies, $db: test}}
+    expect: {reply: {$$partial: {ok: 1}}}
+  - client: {stream: s1, halfClose: true}
+  - client: {stream: s1, expectClosed: {grpcStatus: OK}}
+  - mongot: {expectExit: {exitCode: 143, timeoutMs: 90000}}
+
+- id: process.shutdown.idle-stream-delays-exit-up-to-60s
+  title: A stream that never half-closes delays exit by at most the 60 s gRPC drain
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/GrpcStreamingServer.java
+  tags: [restart, slow, needs-hook]     # mongot.signal
+  setup:
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - client: {stream: s1, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "heat", path: title}}}}
+  - mongot: {signal: SIGTERM}
+      # awaitTermination(60, SECONDS) returns after 60 s even if the call is still open.
+  - mongot: {expectExit: {exitCode: 143, timeoutMs: 120000}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Restart persistence and crash recovery
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.restart.files-on-disk
+  title: The data directory holds serverId.txt, both journals and diagnostic.data
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityServerIdProvider.java
+  - src/main/java/com/xgen/mongot/config/manager/DefaultConfigManager.java
+  - src/main/java/com/xgen/mongot/featureflag/dynamic/DynamicFeatureFlagRegistry.java
+  - src/main/java/com/xgen/mongot/metrics/ftdc/FtdcFileManager.java
+  tags: [needs-hook]     # files.expectMatch, files.expectJson
+  setup:
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - files: {expectExists: "<dataDir>/serverId.txt"}
+  - files: {expectExists: "<dataDir>/configJournal.json"}         # written once an index exists
+      # The community registry is built from configs, so isInitializedByInitialConfCall is true
+      # and the journal is written on every start (DefaultConfigManager.java:300-304).
+  - files: {expectExists: "<dataDir>/dynamicFeatureFlagsJournal.json"}
+  - files: {expectJson: {path: "<dataDir>/configJournal.json", json: {$$partial: {version: 1, indexes: {$$len: 1}}}}}                 # ConfigJournalV1.java:60-78
+  - files: {expectMatch: {dir: "<dataDir>/diagnostic.data", regex: "^metrics\\.[^-]+-[0-9]{5}$"}}           # FtdcFileManager.java:202
+
+- id: process.restart.server-id-stable
+  title: serverId.txt survives a restart and log lines keep the same serverId
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityServerIdProvider.java
+  tags: [restart, needs-hook]     # logs.expectLine with capture
+  steps:
+  - logs: {expectLine: {$$partial: {msg: "Starting server with server info", serverId: {$$type: string}}}}
+    capture: {sid: line.serverId}
+  - mongot: restart
+  - logs: {expectLine: {$$partial: {msg: "Starting server with server info", serverId: {$$ref: sid}}}, occurrence: 2}
+
+- id: process.restart.index-survives-without-resync
+  title: After a graceful restart the index is queryable without a new initial sync
+  source:
+  - src/main/java/com/xgen/mongot/config/manager/DefaultConfigManager.java
+  - src/main/java/com/xgen/mongot/config/backup/ConfigJournalV1.java
+  tags: [restart, replication]
+  setup:
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - mongot: restart
+  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 60000}
+      # Steady state opens a new change stream after the restart, so there are at least two
+      # $changeStream aggregates in the recording. That a resume token is used, not a new scan,
+      # is asserted by the replication area.
+  - mongod:
+      expectReceived:
+        match: {command: aggregate, ns: test.movies, pipeline0: $changeStream}
+        count: {$$gte: 2}
+  - client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "heat", path: title}}}}
+    expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 1}}}}}}
+
+- id: process.restart.catches-up-writes-while-down
+  title: Writes made while mongot is stopped are picked up from the resume point after restart
+  source:
+  - src/main/java/com/xgen/mongot/config/manager/DefaultConfigManager.java
+  tags: [restart, replication]
+  setup:
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - mongot: stop
+  - mongod: {insert: {ns: test.movies, docs: [{_id: 2, title: "Ronin"}]}}
+  - mongod: {delete: {ns: test.movies, filter: {_id: 1}}}
+  - mongot: start
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "ronin heat", path: title}}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: [$$partial: {_id: 2}]}}}}}
+      timeoutMs: 60000
+
+- id: process.restart.oplog-rolled-over-while-down
+  title: If the resume point fell off the oplog while stopped, the index resyncs instead of failing
+  source:
+  - src/main/java/com/xgen/mongot/config/manager/DefaultConfigManager.java
+  tags: [restart, replication, slow]
+  setup:
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - mongot: stop
+  - mongod: {insert: {ns: test.movies, docs: [{_id: 2, title: "Ronin"}]}}
+  - mongod: {truncateOplogBefore: now}
+  - mongot: start
+      # Resuming fails with ChangeStreamHistoryLost (286), which leads to a fresh initial sync.
+      # The exact status sequence belongs to the replication area; here the index must end
+      # STEADY with the document written while mongot was down.
+  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 120000}
+  - client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "ronin", path: title}}}}
+    expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 1}}}}}}
+
+- id: process.crash.kill-during-initial-sync
+  title: SIGKILL during an initial sync restarts the build and still reaches STEADY
+  source:
+  - src/main/java/com/xgen/mongot/config/manager/DefaultConfigManager.java
+  - src/main/java/com/xgen/mongot/config/backup/ConfigJournalV1.java
+  tags: [restart, replication, fault]
+  setup:
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}, {_id: 2, title: "Ronin"}]
+  steps:
+  - mongod: {fault: {match: {command: aggregate, ns: test.movies}, times: 1, delayMs: 10000}}
+  - client:
+      stream: m
+      method: manage
+      send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {createSearchIndexes: movies, indexes: [{name: default, definition: {mappings: {dynamic: true}}}]}}
+    expect: {reply: {$$partial: {ok: 1}}}
+  - mongot: kill
+  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 120000}
+  - client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "heat ronin", path: title}}}}
+    expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}}}}
+
+- id: process.crash.kill-right-after-create
+  title: SIGKILL right after createSearchIndexes still ends with the index built
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfigUpdater.java
+  tags: [restart]
+  setup:
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+  steps:
+      # The definition lives in __mdb_internal_search.indexCatalog on mongod, so it is not lost
+      # even if no journal was written before the kill.
+  - client:
+      stream: m
+      method: manage
+      send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {createSearchIndexes: movies, indexes: [{name: default, definition: {mappings: {dynamic: true}}}]}}
+    expect: {reply: {$$partial: {ok: 1}}}
+  - mongot: kill
+  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 120000}
+
+- id: process.crash.kill-during-drop
+  title: SIGKILL right after dropSearchIndex leaves no index after restart
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfigUpdater.java
+  - src/main/java/com/xgen/mongot/config/manager/DefaultConfigManager.java
+  tags: [restart]
+  setup:
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - client: {stream: m, method: manage, send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {dropSearchIndex: movies, name: default}}}
+    expect: {reply: {$$partial: {ok: 1}}}
+  - mongot: kill
+  - wait:
+      until:
+        client: {stream: m2, method: manage, send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {$listSearchIndexes: {}}}}           # shape owned by the management area
+        expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: []}}}}}
+      timeoutMs: 60000
+
+- id: process.crash.corrupt-config-journal
+  title: An unreadable configJournal.json crashes startup with the journal category
+  source:
+  - src/main/java/com/xgen/mongot/config/manager/DefaultConfigManager.java
+  tags: [restart, error, needs-hook]     # files.write, startExpectFailure.log
+  steps:
+  - mongot: stop
+  - files: {write: {path: "<dataDir>/configJournal.json", content: "{ this is not json"}}
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to read config journal"}}           # DefaultConfigManager.java:353-356
+
+- id: process.crash.journal-wrong-version
+  title: A configJournal.json with another format version crashes startup
+  source:
+  - src/main/java/com/xgen/mongot/config/backup/ConfigJournalV1.java
+  - src/main/java/com/xgen/mongot/config/manager/DefaultConfigManager.java
+  tags: [restart, error, needs-hook]     # files.write, startExpectFailure.log
+  steps:
+  - mongot: stop
+  - files: {write: {path: "<dataDir>/configJournal.json", content: '{"version": 2, "stagedIndexes": [], "indexes": [], "deletedIndexes": []}'}}
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to read config journal", attr: {$$partial: {crashLog: {$$contains: '"version" must be set to 1 for this config format.'}}}}}                 # ConfigJournalV1.java:66-71
+
+- id: process.crash.quarantined-journal-entry
+  title: One unparseable index in the journal is quarantined and holds readiness unless allowed
+  source:
+  - src/main/java/com/xgen/mongot/config/backup/ConfigJournalV1.java
+  - src/main/java/com/xgen/mongot/featureflag/FeatureFlags.java
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityReadinessChecker.java
+  tags: [restart, needs-hook]     # files.write, wait.untilHttp
+  setup:
+    mongot: {noStart: true}
+  steps:
+      # QUARANTINE_UNPARSEABLE_INDEX is on in communityDefaults (FeatureFlags.java:306), so the
+      # reader uses the quarantine policy instead of failing fast.
+  - mongot: {replaceDataDir: process/journal-one-unparseable-index}
+  - mongot: start
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - http: {get: /ready, port: healthCheck}
+    expect: {status: 503, json: {status: NOT_SERVING}}
+  - http: {get: "/ready?allowQuarantinedIndexes=true", port: healthCheck}
+    expect: {status: 200, json: {status: SERVING}}
+
+- id: process.crash.dff-journal-unreadable
+  title: An unreadable dynamicFeatureFlagsJournal.json is logged and does not stop startup
+  source:
+  - src/main/java/com/xgen/mongot/config/manager/DefaultConfigManager.java
+  tags: [restart, needs-hook]     # files.write, logs.expectLine, wait.untilHttp
+  steps:
+  - mongot: stop
+  - files: {write: {path: "<dataDir>/dynamicFeatureFlagsJournal.json", content: "garbage"}}
+  - mongot: start
+  - logs: {expectLine: {$$partial: {s: ERROR, msg: "failed to initialize feature flags from config journal"}}}             # DefaultConfigManager.java:246
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+
+- id: process.datadir.old-format-version-rebuilds
+  title: A data directory from an older supported index format stages an upgrade, not a crash
+  source:
+  - src/main/java/com/xgen/mongot/config/manager/IndexFormatVersionUpgrader.java
+  - src/main/java/com/xgen/mongot/index/version/IndexFormatVersion.java
+  tags: [restart, replication, needs-hook]                 # logs.expectLine
+  setup:
+    mongot: {noStart: true}
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+  steps:
+      # Fixture: an index journaled with format version 5 (MIN_SUPPORTED_VERSION) while CURRENT is 6.
+  - mongot: {replaceDataDir: process/index-format-v5}
+  - mongot: start
+  - logs: {expectLine: {$$partial: {msg: "Going to upgrade index format version for non-current index"}}}
+  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 120000}
+
+- id: process.datadir.unsupported-format-version-rebuilds
+  title: A data directory from an unsupported index format drops it and rebuilds from scratch
+  source:
+  - src/main/java/com/xgen/mongot/config/manager/IndexFormatVersionUpgrader.java
+  - src/main/java/com/xgen/mongot/index/version/IndexFormatVersion.java
+  tags: [restart, replication, needs-hook]                 # logs.expectLine
+  setup:
+    mongot: {noStart: true}
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+  steps:
+      # Fixture: an index journaled with format version 4, below MIN_SUPPORTED_VERSION (5).
+  - mongot: {replaceDataDir: process/index-format-v4}
+  - mongot: start
+  - logs: {expectLine: {$$partial: {msg: "Going to upgrade index format version for non-current index"}}}
+  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 120000}
+  - client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "heat", path: title}}}}
+    expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 1}}}}}}
+
+- id: process.upgrade.java-data-volume
+  title: An image started on a data volume written by the reference Java image comes up and serves the existing index
+  source:
+  - src/main/java/com/xgen/mongot/config/backup/ConfigJournalV1.java
+  - src/main/java/com/xgen/mongot/config/manager/IndexFormatVersionUpgrader.java
+  # The drop-in upgrade contract. The fixture is made by the reference Java image from
+  # conformance/reference.yaml, so on Java this is a plain restart. On the Rust image it is the
+  # switch from Java to Rust. Only the outcome is asserted, not whether the index was reused or
+  # rebuilt, so the same expectations hold for both.
+  tags: [restart, replication, upgrade, needs-hook]
+  setup:
+    mongot: {noStart: true}
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}, {_id: 2, title: "Ronin"}]
+  steps:
+  - mongot: {replaceDataDir: upgrade/java-reference-default-on-test-movies}
+  - mongot: start
+  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 120000}
+  - client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "heat", path: title}}}}
+    expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: [{$$partial: {_id: 1}}]}}}}}
+  - mongod: {insert: {ns: test.movies, docs: [{_id: 3, title: "Heat wave"}]}}
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "heat", path: title}}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}}}}
+      timeoutMs: 30000
+
+- id: process.datadir.foreign-server-id
+  title: Reusing another server's data directory keeps its serverId and serverState entry
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityServerIdProvider.java
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityMetadataUpdater.java
+  tags: [restart, needs-hook]                 # logs.expectLine, mongod.find
+  setup:
+    mongot: {noStart: true, flags: ["--internalListAllIndexesForTesting"]}
+  steps:
+  - mongot: {replaceDataDir: process/server-id-5f0000000000000000000001}
+  - mongot: start
+  - logs: {expectLine: {$$partial: {msg: "Starting server with server info", serverId: "5f0000000000000000000001"}}}
+  - wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - mongod: {find: {ns: __mdb_internal_search.serverState, filter: {_id: {$oid: "5f0000000000000000000001"}}}}
+    expect:
+      docs: [{_id: {$oid: "5f0000000000000000000001"}, serverName: "5f0000000000000000000001", lastHeartbeatTs: {$$type: date}, ready: true, shutdown: false}]
+
+  # ---------------------------------------------------------------------------------------------
+  # Disk monitor
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.disk.pause-replication
+  title: Utilization above pauseReplicationThreshold pauses replication at initialization
+  source:
+  - src/main/java/com/xgen/mongot/monitor/PeriodicDiskMonitor.java
+  - src/main/java/com/xgen/mongot/monitor/HysteresisGate.java
+  - src/main/java/com/xgen/mongot/config/provider/CommonUtils.java
+  tags: [replication, needs-hook]     # logs.expectLine
+  setup:
+    mongot:
+      config:
+          # Any real disk has utilization above 0.000002, so both gates close as soon as they
+          # are registered (PeriodicDiskMonitor.java:150-155, HysteresisGate.java update).
+          # resumeInitialSync < resumeReplication and pause >= resume hold (DiskMonitorConfig.java:50-68).
+        advancedConfigs:
+          diskMonitor:
+            pauseReplicationThreshold: 0.000002
+            resumeReplicationThreshold: 0.000002
+            pauseInitialSyncThreshold: 0.000001
+            resumeInitialSyncThreshold: 0.000001
+            crashThreshold: 1.0
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+  steps:
+  - logs: {expectLine: {$$partial: {s: WARN, msg: "Disk usage exceeded pause threshold, pausing replication on initialization."}}}             # CommonUtils.java:82-85
+  - client:
+      stream: m
+      method: manage
+      send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {createSearchIndexes: movies, indexes: [{name: default, definition: {mappings: {dynamic: true}}}]}}
+    expect: {reply: {$$partial: {ok: 1}}}
+  - wait: {ms: 10000}         # two disk monitor periods
+      # The exact external status of an index whose replication never started is defined by the
+      # management area; here it only must not be queryable.
+  - client: {stream: m2, method: manage, send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {$listSearchIndexes: {name: default}}}}
+    expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [$$partial: {queryable: false}]}}}}}
+  - mongod: {expectReceived: {match: {command: aggregate, ns: test.movies}, count: 0}}
+
+- id: process.disk.crash-threshold
+  title: Utilization at or above crashThreshold crashes with exit code 1 after the first check
+  source:
+  - src/main/java/com/xgen/mongot/monitor/PeriodicDiskMonitor.java
+  tags: [error, needs-hook]     # mongot.expectExit, logs.expectLine
+  setup:
+    mongot:
+      config:
+          # Defaults keep the gates open on a disk below 85% full, so anyGateWasOpened becomes
+          # true at registration, and the first scheduled update (after 5 s) crashes.
+        advancedConfigs: {diskMonitor: {crashThreshold: 0.0}}
+  steps:
+  - mongot: {expectExit: {exitCode: 1, timeoutMs: 30000}}
+      # The message lacks a space between "abort" and "pending" in the code.
+  - logs: {expectLine: {$$partial: {s: ERROR, msg: "disk utilization has reached critical threshold, crashing to abortpending merges and writes"}}}             # PeriodicDiskMonitor.java:129-136
+
+- id: process.disk.gauge
+  title: The disk monitor exposes its gauge on /metrics
+  source:
+  - src/main/java/com/xgen/mongot/monitor/PeriodicDiskMonitor.java
+  - src/main/java/com/xgen/mongot/metrics/prometheus/PrometheusServer.java
+  tags: []
+  steps:
+  - http: {get: /metrics, port: metrics}
+    expect: {status: 200, text: {$$regex: "(?m)^mongot_system_disk_monitor(\\{[^}]*\\})? 1(\\.0)?$"}}           # PeriodicDiskMonitor.java:59-60
+
+  # ---------------------------------------------------------------------------------------------
+  # Metrics endpoint
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.metrics.startup-families
+  title: /metrics after startup exposes build, mongod version and JVM families with the mongot_ prefix
+  source:
+  - src/main/java/com/xgen/mongot/metrics/prometheus/PrometheusServer.java
+  - src/main/java/com/xgen/mongot/metrics/BuildInfoMetrics.java
+  - src/main/java/com/xgen/mongot/util/mongodb/MongoDbMetadataClient.java
+  tags: []
+  steps:
+  - http: {get: /metrics, port: metrics}
+    expect:
+      status: 200
+          # Each family is checked by its TYPE line, which Prometheus text format always writes.
+      text: {$$regex: "(?ms)^# TYPE mongot_build_version gauge$.*^mongot_build_version\\{[^}]*version=\"[^\"]+\""}
+  - http: {get: /metrics, port: metrics}
+    expect: {status: 200, text: {$$regex: "(?m)^mongot_mongodb_version\\{[^}]*version=\"[0-9]+\\.[0-9]+\\.[0-9]+[^\"]*\"[^}]*\\} 1(\\.0)?$"}}           # MongoDbMetadataClient.java:174
+  - http: {get: /metrics, port: metrics}
+    expect: {status: 200, text: {$$regex: "(?m)^# TYPE mongot_cursorManager_trackedCursors gauge$"}}
+  - http: {get: /metrics, port: metrics}
+        # A timer is exposed as a summary, or as a histogram when histogram buckets are
+        # published, which depends on the meter registry config rather than on this meter.
+    expect: {status: 200, text: {$$regex: "(?m)^# TYPE mongot_metadataService_operationLatency_seconds (summary|histogram)$"}}
+
+- id: process.metrics.after-search
+  title: One search adds the command counters and the search latency timer
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  - src/main/java/com/xgen/mongot/server/command/registry/CommandRegistry.java
+  - src/main/java/com/xgen/mongot/metrics/ServerStatusDataExtractor.java
+  tags: []
+  setup:
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "heat", path: title}}}}
+    expect: {reply: {$$partial: {ok: 1}}}
+  - http: {get: /metrics, port: metrics}
+    expect:
+      status: 200
+          # command.totalRequests with tag retry=false (ServerCallHandler.java:115-123).
+          # The setup's index wait sends manageSearchIndex calls too, so the count is a lower bound.
+      text: {$$regex: "(?m)^mongot_command_totalRequests_total\\{[^}]*retry=\"false\"[^}]*\\} [1-9][0-9]*(\\.0)?$"}
+  - http: {get: /metrics, port: metrics}
+    expect: {status: 200, text: {$$regex: "(?m)^mongot_command_searchCommandTotalLatency_seconds_count(\\{[^}]*\\})? 1(\\.0)?$"}}           # CommandRegistry.java:99
+  - http: {get: /metrics, port: metrics}
+    expect: {status: 200, text: {$$regex: "(?m)^mongot_command_searchCommandTotalLatency_seconds_sum(\\{[^}]*\\})? "}}
+
+- id: process.metrics.unknown-command-counter
+  title: An unknown command increments command.unknownCommands
+  source:
+  - src/main/java/com/xgen/mongot/server/command/registry/CommandRegistry.java
+  tags: [error]
+  steps:
+  - client: {stream: c, method: command, send: {noSuchCommand: 1, $db: admin}}
+  - http: {get: /metrics, port: metrics}
+    expect: {status: 200, text: {$$regex: "(?m)^mongot_command_unknownCommands_total(\\{[^}]*\\})? 1(\\.0)?$"}}           # CommandRegistry.java:31
+
+- id: process.metrics.after-replication
+  title: Steady-state replication exposes change stream counters with Scope=replication
+  source:
+  - src/main/java/com/xgen/mongot/replication/mongodb/steadystate/changestream/SyncChangeStreamDispatcher.java
+  - src/main/java/com/xgen/mongot/replication/mongodb/MongoDbReplicationManager.java
+  tags: [replication]
+  setup:
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - mongod: {insert: {ns: test.movies, docs: [{_id: 2, title: "Ronin"}]}}
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "ronin", path: title}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {nextBatch: {$$len: 1}}}}}}
+      timeoutMs: 60000
+  - http: {get: /metrics, port: metrics}
+    expect: {status: 200, text: {$$regex: "(?m)^mongot_indexing_steadyStateChangeStream_witnessedChangeStreamUpdates_total\\{[^}]*Scope=\"replication\"[^}]*\\} [1-9]"}}           # SyncChangeStreamDispatcher.java:157-161
+  - http: {get: /metrics, port: metrics}
+    expect: {status: 200, text: {$$regex: "(?m)^mongot_indexing_steadyStateChangeStream_applicableChangeStreamUpdates_total\\{[^}]*Scope=\"replication\"[^}]*\\} [1-9]"}}
+  - http: {get: /metrics, port: metrics}
+    expect: {status: 200, text: {$$regex: "(?m)^mongot_replication_mongodb_manager\\{[^}]*type=\"normal\"[^}]*\\} 1(\\.0)?$"}}           # MongoDbReplicationManager.java:214-216
+
+- id: process.metrics.disabled
+  title: metrics.enabled false starts no Prometheus endpoint
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  tags: [needs-hook]     # logs.expectLine, http connection failure expectation
+  setup:
+    mongot:
+      config:
+        metrics: {enabled: false}
+  steps:
+  - logs: {expectLine: {$$partial: {msg: "Not starting Prometheus endpoint since it was explicitly disabled"}}}             # OnPremMongotBootstrapper.java:530
+  - http: {get: /metrics, port: metrics}
+    expect: {connectionRefused: true}
+
+- id: process.metrics.mtls
+  title: metrics.tls serves /metrics over mTLS and refuses clients without a certificate
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/MetricsConfig.java
+  - src/main/java/com/xgen/mongot/metrics/prometheus/PrometheusServer.java
+  tags: [needs-hook]     # http.tls, logs.expectLine
+  setup:
+    mongot:
+      config:
+        metrics:
+          tls: {certificateKeyFile: "<fixtures>/certs/mongot-server.pem", caFile: "<fixtures>/certs/ca.pem"}
+  steps:
+  - logs: {expectLine: {$$partial: {msg: "Starting Prometheus endpoint over mTLS"}}}             # OnPremMongotBootstrapper.java:547-553
+  - http: {get: /metrics, port: metrics, tls: {caFile: "<fixtures>/certs/ca.pem", certificateKeyFile: "<fixtures>/certs/client.pem"}}
+    expect: {status: 200, text: {$$regex: "(?m)^mongot_metrics_tls_enabled(\\{[^}]*\\})? 1(\\.0)?$"}}
+  - http: {get: /metrics, port: metrics, tls: {caFile: "<fixtures>/certs/ca.pem"}}
+    expect: {tlsHandshakeFailure: true}
+
+- id: process.metrics.tls-missing-ca
+  title: metrics.tls requires caFile
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/MetricsConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        metrics: {tls: {certificateKeyFile: "<fixtures>/certs/mongot-server.pem"}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"metrics.tls.caFile" is required'}}}}}
+
+  # ---------------------------------------------------------------------------------------------
+  # FTDC
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.ftdc.directory-and-files
+  title: FTDC writes an archive file and an interim file under dataPath/diagnostic.data
+  source:
+  - src/main/java/com/xgen/mongot/metrics/ftdc/FtdcFileManager.java
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  tags: [needs-hook]     # files.expectMatch
+  setup:
+    mongot:
+      config:
+        advancedConfigs: {ftdc: {collectionPeriodMillis: 100}}
+  steps:
+  - files: {expectExists: "<dataDir>/diagnostic.data"}         # OnPremMongotBootstrapper.java:683
+  - files: {expectMatch: {dir: "<dataDir>/diagnostic.data", regex: "^metrics\\.[^-]+-[0-9]{5}$"}}           # FtdcFileManager.java:202
+  - wait: {ms: 2000}
+  - files: {expectExists: "<dataDir>/diagnostic.data/metrics.interim"}         # FtdcFileManager.java:66
+
+- id: process.ftdc.interim-recovered-on-restart
+  title: An interim file left by a kill is folded into the archive at the next start
+  source:
+  - src/main/java/com/xgen/mongot/metrics/ftdc/FtdcFileManager.java
+  tags: [restart, needs-hook]     # logs.expectLine
+  setup:
+    mongot:
+      config:
+        advancedConfigs: {ftdc: {collectionPeriodMillis: 100}}
+  steps:
+  - wait: {ms: 2000}
+  - files: {expectExists: "<dataDir>/diagnostic.data/metrics.interim"}
+  - mongot: kill
+  - logs: {expectLine: {$$partial: {msg: "found interim file, recovering"}}}             # FtdcFileManager.java:154
+
+- id: process.ftdc.disabled-by-config
+  title: advancedConfigs.ftdc.enabled false creates no diagnostic.data
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/FtdcCommunityConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  tags: [needs-hook]     # files.expectAbsent
+  setup:
+    mongot:
+      config:
+        advancedConfigs: {ftdc: {enabled: false}}
+  steps:
+  - files: {expectAbsent: "<dataDir>/diagnostic.data"}
+
+  # ---------------------------------------------------------------------------------------------
+  # TLS and mTLS on the gRPC server
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.grpc-tls.tls-mode
+  title: TLS mode accepts a client that trusts the CA and rejects plaintext
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/GrpcStreamingServer.java
+  - src/main/java/com/xgen/mongot/config/provider/community/ServerConfig.java
+  tags: [protocol, needs-hook]     # client.tls
+  setup:
+    mongot:
+      config:
+        server: {grpc: {tls: {mode: tls, certificateKeyFile: "<fixtures>/certs/mongot-server.pem"}}}
+  steps:
+  - client: {stream: c, method: command, tls: {caFile: "<fixtures>/certs/ca.pem"}, send: {ping: 1, $db: admin}}
+    expect: {grpcStatus: OK}
+  - client: {stream: p, method: command, send: {ping: 1, $db: admin}}
+    expect: {grpcStatus: UNAVAILABLE}         # a plaintext HTTP/2 preface on a TLS port fails the connection
+
+- id: process.grpc-tls.mtls-requires-client-cert
+  title: mTLS mode rejects a client without a certificate and accepts one signed by caFile
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/GrpcStreamingServer.java
+  tags: [protocol, error, needs-hook]     # client.tls
+  setup:
+    mongot:
+      config:
+        server: {grpc: {tls: {mode: mtls, certificateKeyFile: "<fixtures>/certs/mongot-server.pem", caFile: "<fixtures>/certs/ca.pem"}}}
+  steps:
+      # ClientAuth.REQUIRE (GrpcStreamingServer.java:354-356).
+  - client: {stream: a, method: command, tls: {caFile: "<fixtures>/certs/ca.pem"}, send: {ping: 1, $db: admin}}
+    expect: {grpcStatus: UNAVAILABLE}
+  - client: {stream: b, method: command, tls: {caFile: "<fixtures>/certs/ca.pem", certificateKeyFile: "<fixtures>/certs/other-ca-client.pem"}, send: {ping: 1, $db: admin}}
+    expect: {grpcStatus: UNAVAILABLE}
+  - client: {stream: c, method: command, tls: {caFile: "<fixtures>/certs/ca.pem", certificateKeyFile: "<fixtures>/certs/client.pem"}, send: {ping: 1, $db: admin}}
+    expect: {grpcStatus: OK}
+
+- id: process.grpc-tls.encrypted-key
+  title: An encrypted server key with certificateKeyFilePasswordFile loads
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/GrpcStreamingServer.java
+  - src/main/java/com/xgen/mongot/config/provider/community/ServerConfig.java
+  tags: [protocol, needs-hook]     # client.tls
+  setup:
+    mongot:
+      config:
+        server:
+          grpc:
+            tls:
+              mode: tls
+              certificateKeyFile: "<fixtures>/certs/mongot-server-encrypted.pem"
+              certificateKeyFilePasswordFile: "<fixtures>/certs/mongot-server-key-password"
+  steps:
+  - client: {stream: c, method: command, tls: {caFile: "<fixtures>/certs/ca.pem"}, send: {ping: 1, $db: admin}}
+    expect: {grpcStatus: OK}
+
+- id: process.grpc-tls.bad-key-file-crashes
+  title: A certificate file that cannot be loaded crashes bootstrap
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/GrpcStreamingServer.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart, files.write
+  setup:
+    mongot:
+      noStart: true
+      config:
+        server: {grpc: {tls: {mode: tls, certificateKeyFile: "<dataDir>/../garbage.pem"}}}
+  steps:
+  - files: {write: {path: "<dataDir>/../garbage.pem", content: "not a pem"}}
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "Failed to initialize SSL key manager"}}           # GrpcStreamingServer.java:340
+
+- id: process.grpc-tls.password-without-cert
+  title: certificateKeyFilePasswordFile without certificateKeyFile is rejected
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/ServerConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        server: {grpc: {tls: {mode: disabled, certificateKeyFilePasswordFile: "<fixtures>/certs/mongot-server-key-password"}}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: "certificateKeyFile required when certificateKeyFilePasswordFile is set"}}}}}
+
+  # ---------------------------------------------------------------------------------------------
+  # What mongot sends to mongod (see mongod-surface/10-process.md)
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.surface.startup-server-info
+  title: At startup mongot reads buildInfo and replSetGetConfig through the server info client
+  source:
+  - src/main/java/com/xgen/mongot/util/mongodb/MongoDbDatabase.java
+  - src/main/java/com/xgen/mongot/util/mongodb/MongoDbMetadataClient.java
+  tags: [protocol]
+  steps:
+  - mongod:
+      expectReceived:
+        match: {command: buildInfo, ns: admin}
+        count: {$$gte: 1}
+        last: {$$partial: {buildInfo: true, $db: admin}}
+  - mongod:
+      expectReceived:
+        match: {command: replSetGetConfig, ns: admin}
+        count: {$$gte: 1}
+        last: {$$partial: {replSetGetConfig: 1, $db: admin}}
+
+- id: process.surface.topology-probe
+  title: mongot probes getCmdLineOpts at startup and then about once a minute
+  source:
+  - src/main/java/com/xgen/mongot/catalogservice/MongodTopologyMonitor.java
+  tags: [protocol, slow]
+  steps:
+  - mongod:
+      expectReceived:
+        match: {command: getCmdLineOpts, ns: admin}
+        count: {$$gte: 1}
+        last: {$$partial: {getCmdLineOpts: 1, $db: admin}}
+  - wait: {ms: 61000}         # crosses the 1 minute refresh interval
+  - mongod:
+      expectReceived:
+        match: {command: getCmdLineOpts, ns: admin}
+        count: {$$gte: 2}
+
+- id: process.surface.metadata-indexes
+  title: The first metadata updater run creates the indexStats indexes
+  source:
+  - src/main/java/com/xgen/mongot/catalogservice/MetadataClient.java
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityMetadataUpdater.java
+  tags: [protocol]
+  steps:
+  - mongod:
+      expectReceived:
+            # Two createIndexes commands, one per key, sent in this order (DefaultIndexStats.java:96-103).
+        match: {command: createIndexes, ns: __mdb_internal_search.indexStats}
+        count: {$$gte: 2}
+        last:
+          $$partial:
+            indexes: [{key: {_id.indexId: 1}, name: "_id.indexId_1", background: true}]
+
+- id: process.surface.server-state-upsert-and-heartbeat
+  title: The first run upserts serverState, later runs update lastHeartbeatTs every period
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityMetadataUpdater.java
+  - src/main/java/com/xgen/mongot/catalogservice/schema/ServerStateEntry.java
+  tags: [protocol]
+  setup:
+    mongot:
+      flags: ["--internalListAllIndexesForTesting"]       # 2 s period instead of 30 s
+  steps:
+  - mongod:
+      expectReceived:
+        match: {command: update, ns: __mdb_internal_search.serverState, updates: [$$partial: {upsert: true}]}
+        count: {$$gte: 1}
+        last:
+          $$partial:
+            writeConcern: {$$partial: {w: majority}}
+            updates:
+            - $$partial:
+                q: {_id: {$$type: objectId}}
+                u: {_id: {$$type: objectId}, serverName: {$$type: string}, lastHeartbeatTs: {$$type: date}, ready: false, shutdown: false}
+                upsert: true
+  - wait: {ms: 4500}
+  - mongod:
+      expectReceived:
+        match: {command: update, ns: __mdb_internal_search.serverState, updates: [$$partial: {u: {$set: {lastHeartbeatTs: {$$type: date}}}}]}
+        count: {$$gte: 2}
+
+- id: process.surface.catalog-polling
+  title: The config monitor lists the index catalog about once a second
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfigUpdater.java
+  - src/main/java/com/xgen/mongot/catalogservice/DefaultAuthoritativeIndexCatalog.java
+  tags: [protocol]
+  steps:
+  - wait: {ms: 3500}
+  - mongod:
+      expectReceived:
+        match: {command: find, ns: __mdb_internal_search.indexCatalog}
+        count: {$$gte: 3}
+        last: {$$partial: {find: indexCatalog, filter: {}, $db: __mdb_internal_search}}
+
+- id: process.surface.handshake-app-names
+  title: Each mongot driver client identifies itself with an appName starting with "mongot "
+  source:
+  - src/main/java/com/xgen/mongot/util/mongodb/MongoClientBuilder.java
+  - src/main/java/com/xgen/mongot/config/provider/community/InitialSyncHostProvider.java
+  tags: [protocol, needs-hook]                 # operators inside the `command` matcher
+  setup:
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - mongod:
+      expectReceived:
+        match: {command: {$$regex: "^(hello|isMaster)$"}, client: {$$partial: {application: {name: "mongot initial sync host provider"}}}}
+        count: {$$gte: 1}
+  - mongod:
+      expectReceived:
+        match: {command: {$$regex: "^(hello|isMaster)$"}, client: {$$partial: {application: {name: "mongot MongodTopologyMonitor"}}}}
+        count: {$$gte: 1}
+  - mongod:
+      expectReceived:
+        match: {command: {$$regex: "^(hello|isMaster)$"}, client: {$$partial: {application: {name: "mongot mongot metadata service"}}}}
+        count: {$$gte: 1}
+  - mongod:
+      expectReceived:
+        match: {command: {$$regex: "^(hello|isMaster)$"}, client: {$$partial: {application: {name: "mongot steady state sync"}}}}
+        count: {$$gte: 1}

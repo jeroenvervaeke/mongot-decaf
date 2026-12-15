@@ -1,0 +1,1506 @@
+# Generated from source reading; every expectation cites the code that defines it.
+area: operators
+description: "Text-analysis operators: text, phrase, search, queryString, moreLikeThis, and synonyms."
+scenarios:
+  - id: operators.text.single-term
+    title: "text matches every document whose analyzed title contains the term"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [golden]
+    setup: &movies
+      mongod:
+        collections:
+          - ns: test.movies
+            uuid: "06000000-0000-4000-8000-000000000001"
+            docs:
+              - {"_id": 1, "title": "The Godfather", "plot": "The aging patriarch of an organized crime dynasty transfers control to his reluctant son", "genre": "crime", "tagline": "An offer you cannot refuse", "year": 1972}
+              - {"_id": 2, "title": "The Godfather Part II", "plot": "The early life and career of Vito Corleone in 1920s New York", "genre": "crime", "year": 1974}
+              - {"_id": 3, "title": "Heat", "plot": "A group of professional bank robbers start to feel the heat from police", "genre": "crime", "year": 1995}
+              - {"_id": 4, "title": "The Dark Knight", "plot": "When the menace known as the Joker wreaks havoc on Gotham", "genre": "action", "year": 2008}
+              - {"_id": 5, "title": "Knight and Day", "plot": "A fugitive couple goes on a glamorous and sometimes deadly adventure", "genre": "comedy", "year": 2010}
+              - {"_id": 6, "title": "Day of the Dead", "plot": "A small group of survivors live in an underground facility", "genre": "horror", "year": 1985}
+              - {"_id": 7, "title": "Godfather of Harlem", "genre": "crime"}
+              - {"_id": 8, "title": ["Red Heat", "Heat Wave"], "genre": "action"}
+              - {"_id": 9, "title": 42}
+              - {"_id": 10, "other": "the godfather"}
+      indexes:
+        - ns: test.movies
+          name: default
+          type: search
+          definition: {"mappings": {"dynamic": false, "fields": {"title": {"type": "string", "multi": {"keyword": {"type": "string", "analyzer": "lucene.keyword"}, "english": {"type": "string", "analyzer": "lucene.english"}}}, "plot": {"type": "string"}, "genre": [{"type": "string"}, {"type": "token"}], "tagline": {"type": "string", "indexOptions": "docs"}, "year": {"type": "number"}}}}
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "godfather"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.text.any-default
+    title: "text without matchCriteria matches documents containing any query term"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "godfather heat"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 3, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java:97
+  - id: operators.text.match-all
+    title: "matchCriteria all requires every analyzed query term in the same path"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "godfather the", "matchCriteria": "all"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.text.match-any-explicit
+    title: "matchCriteria any behaves like the default"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "godfather heat", "matchCriteria": "any"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 3, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
+  - id: operators.text.case-folded
+    title: "the standard analyzer lowercases query terms"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "THE GODFATHER"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 4, "$searchScore": "$$golden"}, {"_id": 6, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
+  - id: operators.text.query-array
+    title: "a query array is a disjunction of the analyzed strings"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": ["heat", "dark"]}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": "$$golden"}, {"_id": 4, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.text.path-array
+    title: "a path array is a disjunction over paths"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": ["title", "plot"], "query": "heat"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.text.path-array-all
+    title: "matchCriteria all is applied per path, so all terms must be in one path"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": ["title", "plot"], "query": "the heat", "matchCriteria": "all"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 3, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.text.array-field-values
+    title: "each element of a string array is indexed and matched"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "wave"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 8, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.text.non-string-value
+    title: "a numeric value at a string-mapped path is not indexed as text"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: []
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "42"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.text.unmapped-path
+    title: "a path outside a static mapping matches nothing and is not an error"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: []
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "other", "query": "godfather"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.text.no-match
+    title: "a term absent from the index matches nothing"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: []
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "zebra"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.text.wildcard-path-all
+    title: "a wildcard path * resolves to every indexed string field"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": {"wildcard": "*"}, "query": "heat"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.text.wildcard-path-suffix
+    title: "a wildcard path matches indexed string field names by pattern"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": {"wildcard": "*line"}, "query": "refuse"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.text.wildcard-path-prefix
+    title: "a wildcard path with a prefix selects only matching fields"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": {"wildcard": "ti*"}, "query": "knight"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 4, "$searchScore": "$$golden"}, {"_id": 5, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.text.multi-keyword
+    title: "a multi path uses the multi analyzer; keyword keeps the whole value"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": {"value": "title", "multi": "keyword"}, "query": "The Godfather"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.text.multi-keyword-case-sensitive
+    title: "the keyword analyzer does not lowercase, so case must match"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: []
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": {"value": "title", "multi": "keyword"}, "query": "the godfather"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.text.multi-english-stem
+    title: "the english multi analyzer stems knights to knight"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": {"value": "title", "multi": "english"}, "query": "knights"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 4, "$searchScore": "$$golden"}, {"_id": 5, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.text.standard-no-stem
+    title: "the standard analyzer does not stem, so knights matches nothing on title"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: []
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "knights"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.text.stopword-only
+    title: "a query that analyzes to no terms matches nothing"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: []
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": {"value": "title", "multi": "english"}, "query": "the"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java:139
+  - id: operators.text.multi-unknown
+    title: "a multi name that is not in the index definition is a query error"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/analyzer/wrapper/QueryAnalyzerWrapper.java
+      - src/main/java/com/xgen/mongot/index/path/string/StringMultiFieldPath.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": {"value": "title", "multi": "nope"}, "query": "x"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "title (multi: nope) not found in index: default"}  # src/main/java/com/xgen/mongot/index/analyzer/wrapper/QueryAnalyzerWrapper.java:140, src/main/java/com/xgen/mongot/index/path/string/StringMultiFieldPath.java:49
+  - id: operators.text.fuzzy-one-edit
+    title: "fuzzy maxEdits 1 matches terms one edit away"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/FuzzyOption.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "godfathr", "fuzzy": {"maxEdits": 1}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.text.fuzzy-default-two-edits
+    title: "fuzzy without options allows two edits"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/FuzzyOption.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "gdfathr", "fuzzy": {}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/query/operators/FuzzyOption.java:28
+  - id: operators.text.fuzzy-one-edit-too-far
+    title: "fuzzy maxEdits 1 does not match a term two edits away"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/FuzzyOption.java
+    tags: []
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "gdfathr", "fuzzy": {"maxEdits": 1}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.text.fuzzy-prefix-length-1
+    title: "prefixLength 1 keeps the first character fixed"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/FuzzyOption.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "hoat", "fuzzy": {"maxEdits": 1, "prefixLength": 1}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.text.fuzzy-prefix-length-2
+    title: "prefixLength 2 excludes terms that differ in the first two characters"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/FuzzyOption.java
+    tags: []
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "hoat", "fuzzy": {"maxEdits": 1, "prefixLength": 2}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.text.fuzzy-max-expansions
+    title: "maxExpansions 1 still matches when a single term is within reach"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/FuzzyOption.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "knigt", "fuzzy": {"maxEdits": 1, "maxExpansions": 1}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 4, "$searchScore": "$$golden"}, {"_id": 5, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.text.fuzzy-multi-token-any
+    title: "fuzzy builds one fuzzy query per analyzed token, combined with any"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/FuzzyOption.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "godfathr hoat", "fuzzy": {"maxEdits": 1}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 3, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
+  - id: operators.text.fuzzy-multi-token-all
+    title: "fuzzy with matchCriteria all needs every token in one document"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/FuzzyOption.java
+    tags: []
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "godfathr hoat", "fuzzy": {"maxEdits": 1}, "matchCriteria": "all"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.text.score-boost
+    title: "a boost multiplies relevance scores and keeps the matching set"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "godfather", "score": {"boost": {"value": 2}}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.text.score-constant
+    title: "a constant score replaces relevance with the given value"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: []
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "godfather", "score": {"constant": {"value": 3}}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 3.0}, {"_id": 2, "$searchScore": 3.0}, {"_id": 7, "$searchScore": 3.0}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java:110
+  - id: operators.text.score-boost-path
+    title: "a path boost multiplies relevance by the numeric field value"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "godfather", "score": {"boost": {"path": "year", "undefined": 1}}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.text.missing-path
+    title: "text without path is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"query": "x"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.path\" is required"}  # src/main/java/com/xgen/mongot/util/bson/parser/BsonDocumentParser.java:109
+  - id: operators.text.missing-query
+    title: "text without query is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.query\" is required"}
+  - id: operators.text.empty-query
+    title: "an empty query string is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": ""}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.query\" cannot be empty"}  # src/main/java/com/xgen/mongot/index/query/operators/Operators.java:54
+  - id: operators.text.empty-query-array
+    title: "an empty query array is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": []}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.query\" cannot be empty"}
+  - id: operators.text.empty-query-element
+    title: "an empty string inside the query array is rejected with its index"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": ["godfather", ""]}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.query[1]\" cannot be empty"}
+  - id: operators.text.query-not-string
+    title: "a numeric query is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": 5}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.query\" must be a string"}
+  - id: operators.text.path-number
+    title: "a numeric path is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/path/string/UnresolvedStringPath.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": 5, "query": "x"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.path\" must be a document or string"}  # src/main/java/com/xgen/mongot/index/path/string/UnresolvedStringPath.java:21
+  - id: operators.text.path-empty-array
+    title: "an empty path array is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": [], "query": "x"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.path\" cannot be empty"}
+  - id: operators.text.path-array-bad-element
+    title: "a bad element of a path array is reported with its index"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/path/string/UnresolvedStringPath.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": ["title", 5], "query": "x"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.path[1]\" must be a document or string"}
+  - id: operators.text.wildcard-without-star
+    title: "a wildcard path must contain a star"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/path/string/UnresolvedStringPath.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": {"wildcard": "title"}, "query": "x"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.path.wildcard\" must contain a \"*\""}  # src/main/java/com/xgen/mongot/index/path/string/UnresolvedStringPath.java:97
+  - id: operators.text.wildcard-adjacent-stars
+    title: "a wildcard path cannot contain two adjacent stars"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/path/string/UnresolvedStringPath.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": {"wildcard": "t**"}, "query": "x"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.path.wildcard\" cannot contain more than 1 \"*\" next to each other"}  # src/main/java/com/xgen/mongot/index/path/string/UnresolvedStringPath.java:102
+  - id: operators.text.wildcard-with-multi
+    title: "a wildcard path cannot also name a multi"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/path/string/UnresolvedStringPath.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": {"wildcard": "t*", "multi": "keyword"}, "query": "x"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.path\" multi cannot be defined along with wildcard"}  # src/main/java/com/xgen/mongot/index/path/string/UnresolvedStringPath.java:120
+  - id: operators.text.multi-with-dot
+    title: "a multi name cannot contain a dot"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/path/string/UnresolvedStringPath.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": {"value": "title", "multi": "a.b"}, "query": "x"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.path.multi\" cannot contain \".\""}  # src/main/java/com/xgen/mongot/index/path/string/UnresolvedStringPath.java:38
+  - id: operators.text.path-doc-without-value
+    title: "a path document without value or wildcard is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/path/string/StringPath.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": {"multi": "keyword"}, "query": "x"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.path.value\" is required"}
+  - id: operators.text.fuzzy-true
+    title: "fuzzy must be a document"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "a", "query": "a", "fuzzy": true}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.fuzzy\" must be a document"}
+  - id: operators.text.fuzzy-max-edits-0
+    title: "fuzzy maxEdits 0 is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/FuzzyOption.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "x", "fuzzy": {"maxEdits": 0}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.fuzzy.maxEdits\" must be either 1 or 2"}  # src/main/java/com/xgen/mongot/index/query/operators/FuzzyOption.java:26
+  - id: operators.text.fuzzy-max-edits-3
+    title: "fuzzy maxEdits 3 is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/FuzzyOption.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "x", "fuzzy": {"maxEdits": 3}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.fuzzy.maxEdits\" must be either 1 or 2"}
+  - id: operators.text.fuzzy-max-expansions-0
+    title: "fuzzy maxExpansions 0 is out of bounds"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/FuzzyOption.java
+      - src/main/java/com/xgen/mongot/util/bson/parser/NumericField.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "x", "fuzzy": {"maxExpansions": 0}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.fuzzy.maxExpansions\" must be within bounds [1..1000]"}  # src/main/java/com/xgen/mongot/index/query/operators/FuzzyOption.java:37, src/main/java/com/xgen/mongot/util/bson/parser/NumericField.java:75
+  - id: operators.text.fuzzy-max-expansions-1001
+    title: "fuzzy maxExpansions 1001 is out of bounds"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/FuzzyOption.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "x", "fuzzy": {"maxExpansions": 1001}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.fuzzy.maxExpansions\" must be within bounds [1..1000]"}
+  - id: operators.text.fuzzy-prefix-negative
+    title: "a negative fuzzy prefixLength is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/FuzzyOption.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "x", "fuzzy": {"prefixLength": -1}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.fuzzy.prefixLength\" cannot be negative"}
+  - id: operators.text.fuzzy-unknown-field
+    title: "fuzzy rejects unknown fields and lists the expected ones"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/FuzzyOption.java
+      - src/main/java/com/xgen/mongot/util/bson/parser/BsonParseContext.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "x", "fuzzy": {"foo": 1}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.fuzzy\" unrecognized field \"foo\". Expected fields are: maxEdits, maxExpansions, prefixLength"}  # src/main/java/com/xgen/mongot/util/bson/parser/BsonParseContext.java:90
+  - id: operators.text.match-criteria-invalid
+    title: "an unknown matchCriteria lists the accepted values"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/util/bson/parser/EnumField.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "x", "matchCriteria": "phraseSlop0"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.matchCriteria\" must be one of [all, any]"}  # src/main/java/com/xgen/mongot/util/bson/parser/EnumField.java:254
+  - id: operators.text.synonyms-empty
+    title: "an empty synonyms name is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "a", "query": "a", "synonyms": ""}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.synonyms\" cannot be empty"}
+  - id: operators.text.synonyms-and-fuzzy
+    title: "fuzzy and synonyms cannot be combined"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/util/bson/parser/ParsedFieldGroup.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "a", "query": "a", "fuzzy": {}, "synonyms": "syn"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text\" at most one of [fuzzy, synonyms] may be present"}  # src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java:45
+  - id: operators.text.unknown-field
+    title: "text rejects unknown fields and lists the expected ones"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/util/bson/parser/BsonDocumentParser.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "x", "foo": 1}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text\" unrecognized field \"foo\". Expected fields are: fuzzy, matchCriteria, path, query, score, synonyms"}
+  - id: operators.text.two-unknown-fields
+    title: "two unknown fields are listed sorted and quoted"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/util/bson/parser/BsonParseContext.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "x", "zz": 1, "aa": 2}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text\" unrecognized fields [\"aa\", \"zz\"]. Expected fields are: fuzzy, matchCriteria, path, query, score, synonyms"}  # src/main/java/com/xgen/mongot/util/bson/parser/BsonParseContext.java:95
+  - id: operators.text.score-dismax
+    title: "dismax is only accepted on compound, so it is an unknown score type on text"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "x", "score": {"dismax": {"tieBreakerScore": 0.3}}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text.score\" one of [boost, constant, function] must be present"}  # src/main/java/com/xgen/mongot/index/query/scores/Score.java:76
+  - id: operators.text.not-a-document
+    title: "an operator value that is not a document is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/Operator.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": "godfather"}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"text\" must be a document"}
+  - id: operators.phrase.adjacent
+    title: "phrase matches adjacent terms in order"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/PhraseOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "title", "query": "the godfather"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.phrase.middle
+    title: "phrase matches anywhere in the value"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/PhraseOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "title", "query": "godfather part"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 2, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.phrase.gap-slop-0
+    title: "slop 0 does not allow a word in between"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/PhraseOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java
+    tags: []
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "title", "query": "the knight"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.phrase.gap-slop-1
+    title: "slop 1 allows one word in between"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/PhraseOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "title", "query": "the knight", "slop": 1}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 4, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.phrase.reversed-slop-0
+    title: "reversed terms do not match with slop 0"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/PhraseOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java
+    tags: []
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "title", "query": "godfather the"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.phrase.reversed-slop-2
+    title: "reversed adjacent terms match with slop 2"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/PhraseOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "title", "query": "godfather the", "slop": 2}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.phrase.query-array
+    title: "a query array matches any of the phrases"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/PhraseOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "title", "query": ["dark knight", "knight and"]}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 4, "$searchScore": "$$golden"}, {"_id": 5, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.phrase.path-array
+    title: "a path array matches the phrase in any path"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/PhraseOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": ["title", "plot"], "query": "group of"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": "$$golden"}, {"_id": 6, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.phrase.wildcard-path
+    title: "a wildcard path resolves to matching string fields"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/PhraseOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": {"wildcard": "pl*"}, "query": "group of"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": "$$golden"}, {"_id": 6, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.phrase.single-term
+    title: "a one-word phrase behaves like a term query"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/PhraseOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "title", "query": "heat"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.phrase.docs-only-single-term
+    title: "a one-word phrase on a docs-only field needs no positions"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/PhraseOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "tagline", "query": "refuse"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java:109
+  - id: operators.phrase.docs-only-multi-term
+    title: "a multi-word phrase on a field indexed without positions is a query error"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/PhraseOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "tagline", "query": "cannot refuse"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "field tagline not indexed as string with indexOptions=offset or indexOptions=positions, which is required for phrase operator queries"}  # src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java:116
+  - id: operators.phrase.multi-keyword
+    title: "a phrase on a keyword multi is a single exact term"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/PhraseOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": {"value": "title", "multi": "keyword"}, "query": "The Godfather"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.phrase.score-constant
+    title: "a constant score applies to phrase results"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/PhraseOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java
+    tags: []
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "title", "query": "the godfather", "score": {"constant": {"value": 1}}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 1.0}, {"_id": 2, "$searchScore": 1.0}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.phrase.negative-slop
+    title: "a negative slop is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/PhraseOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "title", "query": "godfather", "slop": -1}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"phrase.slop\" cannot be negative"}  # src/main/java/com/xgen/mongot/index/query/operators/PhraseOperator.java:22
+  - id: operators.phrase.synonyms-empty
+    title: "an empty synonyms name is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/PhraseOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "title", "query": "godfather", "synonyms": ""}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"phrase.synonyms\" cannot be empty"}
+  - id: operators.phrase.missing-query
+    title: "phrase without query is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/PhraseOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "title"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"phrase.query\" is required"}
+  - id: operators.phrase.unknown-field
+    title: "phrase rejects unknown fields"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/PhraseOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "title", "query": "x", "fuzzy": {}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"phrase\" unrecognized field \"fuzzy\". Expected fields are: path, query, score, slop, synonyms"}
+  - id: operators.search.disjunction
+    title: "search without phrase is a disjunction of analyzed terms"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/SearchOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/SearchQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"search": {"path": "title", "query": "godfather heat"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 3, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
+  - id: operators.search.phrase
+    title: "search with phrase matches the exact phrase"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/SearchOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/SearchQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"search": {"path": "title", "query": "the godfather", "phrase": {}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.search.phrase-slop
+    title: "search phrase slop allows a gap"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/SearchOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/SearchQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"search": {"path": "title", "query": "the knight", "phrase": {"slop": 1}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 4, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.search.phrase-prefix
+    title: "search phrase prefix expands the last term as a prefix"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/SearchOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/SearchQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"search": {"path": "title", "query": "the godf", "phrase": {"prefix": true}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.search.multi-path
+    title: "search accepts a multi path"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/SearchOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/SearchQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"search": {"path": {"value": "title", "multi": "keyword"}, "query": "Heat"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 3, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.search.wildcard-path
+    title: "search rejects wildcard paths"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/SearchOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/SearchQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"search": {"path": {"wildcard": "t*"}, "query": "x"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"search\" cannot have wildcards in path definition for this operator"}  # src/main/java/com/xgen/mongot/index/query/operators/Operators.java:131
+  - id: operators.search.phrase-true
+    title: "phrase must be a document"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/SearchOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/SearchQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"search": {"path": "a", "query": "a", "phrase": true}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"search.phrase\" must be a document"}
+  - id: operators.search.max-expansions-without-prefix
+    title: "maxExpansions needs prefix true"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/SearchOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/SearchQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"search": {"path": "a", "query": "a", "phrase": {"maxExpansions": 5}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"search.phrase\" maxExpansions can only be present with prefix: true"}  # src/main/java/com/xgen/mongot/index/query/operators/SearchOperator.java:78
+  - id: operators.search.max-expansions-1001
+    title: "maxExpansions above 1000 is out of bounds"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/SearchOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/SearchQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"search": {"path": "title", "query": "x", "phrase": {"prefix": true, "maxExpansions": 1001}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"search.phrase.maxExpansions\" must be within bounds [0..1000]"}
+  - id: operators.search.max-expansions-negative
+    title: "a negative maxExpansions is out of bounds"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/SearchOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/SearchQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"search": {"path": "title", "query": "x", "phrase": {"prefix": true, "maxExpansions": -1}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"search.phrase.maxExpansions\" must be within bounds [0..1000]"}
+  - id: operators.search.slop-101
+    title: "a slop above 100 is out of bounds"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/SearchOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/SearchQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"search": {"path": "title", "query": "x", "phrase": {"slop": 101}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"search.phrase.slop\" must be within bounds [0..100]"}
+  - id: operators.search.slop-negative
+    title: "a negative slop is out of bounds"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/SearchOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/SearchQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"search": {"path": "title", "query": "x", "phrase": {"slop": -1}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"search.phrase.slop\" must be within bounds [0..100]"}
+  - id: operators.search.unknown-field
+    title: "search rejects fuzzy as an unknown field"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/SearchOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/SearchQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"search": {"path": "title", "query": "godfather", "fuzzy": {"prefix": true}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"search\" unrecognized field \"fuzzy\". Expected fields are: path, phrase, query, score"}
+  - id: operators.queryString.and
+    title: "AND requires both terms"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/QueryStringOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "godfather AND part"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 2, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.queryString.or
+    title: "OR matches either term"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/QueryStringOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "godfather OR heat"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 3, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
+  - id: operators.queryString.default-or
+    title: "terms without an operator are combined with OR"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/QueryStringOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "godfather heat"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 3, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
+  - id: operators.queryString.not
+    title: "NOT excludes documents"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/QueryStringOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "godfather NOT part"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.queryString.field-prefix
+    title: "a field prefix overrides the default path"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/QueryStringOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "plot:heat"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 3, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.queryString.quoted-phrase
+    title: "a quoted string is a phrase"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/QueryStringOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "\"the godfather\""}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.queryString.prefix
+    title: "a trailing star is a prefix query"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/QueryStringOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "godfath*"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.queryString.regex
+    title: "slashes delimit a regular expression"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/QueryStringOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "title:/god.*/"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.queryString.fuzzy
+    title: "a tilde makes a fuzzy term"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/QueryStringOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "godfathr~1"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.queryString.term-range
+    title: "a bracket range matches indexed terms between the bounds"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/QueryStringOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "title:[a TO c]"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 5, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.queryString.match-all
+    title: "*:* matches every document in the index"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/QueryStringOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "*:*"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 3, "$searchScore": "$$golden"}, {"_id": 4, "$searchScore": "$$golden"}, {"_id": 5, "$searchScore": "$$golden"}, {"_id": 6, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}, {"_id": 9, "$searchScore": "$$golden"}, {"_id": 10, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "10"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java:93
+  - id: operators.queryString.dollar-field
+    title: "a field name starting with $ is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/QueryStringOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java
+    tags: [error]
+    setup: *movies
+    steps:
+      # Lucene's classic parser wraps the message as "Cannot parse '<query>': <message>", so only the mongot part is matched exactly.
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "$meta:x"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": {"$$contains": "field $meta cannot begin with $"}}  # src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java:147
+  - id: operators.queryString.invalid-regex
+    title: "an invalid regular expression is a query error"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/QueryStringOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java
+    tags: [error]
+    setup: *movies
+    steps:
+      # Lucene's classic parser prefixes the message with "Cannot parse '<query>': ".
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "title:/[/"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": {"$$contains": "'[' is not a valid regular expression"}}  # src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java:110
+  - id: operators.queryString.syntax-error
+    title: "unbalanced parentheses are a parse error"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/QueryStringOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java
+    tags: [error]
+    setup: *movies
+    steps:
+      # The rest of the message comes from Lucene's generated parser, so it is matched by prefix only.
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "(godfather"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": {"$$contains": "Cannot parse '(godfather'"}}  # src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java:69
+  - id: operators.queryString.missing-default-path
+    title: "queryString without defaultPath is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/QueryStringOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"query": "foo AND bar"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"queryString.defaultPath\" is required"}
+  - id: operators.queryString.missing-query
+    title: "queryString without query is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/QueryStringOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"queryString.query\" is required"}
+  - id: operators.queryString.empty-query
+    title: "an empty queryString query is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/QueryStringOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"query": "", "defaultPath": "title"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"queryString.query\" cannot be empty"}
+  - id: operators.queryString.multi-default-path
+    title: "defaultPath must be a plain string"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/QueryStringOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"query": "foo", "defaultPath": {"value": "title", "multi": "keyword"}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"queryString.defaultPath\" must be a string"}
+  - id: operators.moreLikeThis.title
+    title: "terms of the like document are looked up in every string field mapped at that path"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/MoreLikeThisOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/MoreLikeThisQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"moreLikeThis": {"like": {"title": "The Godfather"}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 4, "$searchScore": "$$golden"}, {"_id": 6, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/MoreLikeThisQueryFactory.java:112
+  - id: operators.moreLikeThis.genre
+    title: "a single shared term pulls in every document that has it"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/MoreLikeThisOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/MoreLikeThisQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"moreLikeThis": {"like": [{"genre": "crime"}]}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 3, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "4"}}}}, "ok": 1}
+  - id: operators.moreLikeThis.min-doc-freq
+    title: "a term that occurs in only one document is ignored because minDocFreq is 2"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/MoreLikeThisOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/MoreLikeThisQueryFactory.java
+    tags: []
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"moreLikeThis": {"like": {"plot": "heat"}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.moreLikeThis.two-docs
+    title: "several like documents are combined; rare terms are still dropped"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/MoreLikeThisOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/MoreLikeThisQueryFactory.java
+    tags: [golden]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"moreLikeThis": {"like": [{"title": "Heat"}, {"genre": "horror"}]}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.moreLikeThis.non-string
+    title: "non-string values in the like document contribute no terms"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/MoreLikeThisOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/MoreLikeThisQueryFactory.java
+    tags: []
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"moreLikeThis": {"like": {"year": 1972}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.moreLikeThis.unmapped
+    title: "fields that are not indexed as string are skipped"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/MoreLikeThisOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/MoreLikeThisQueryFactory.java
+    tags: []
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"moreLikeThis": {"like": {"other": "the godfather"}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/MoreLikeThisQueryFactory.java:132
+  - id: operators.moreLikeThis.ints
+    title: "like elements must be documents"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/MoreLikeThisOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/MoreLikeThisQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"moreLikeThis": {"like": [5, 13]}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"moreLikeThis.like[0]\" must be a document"}
+  - id: operators.moreLikeThis.empty
+    title: "an empty like array is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/MoreLikeThisOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/MoreLikeThisQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"moreLikeThis": {"like": []}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"moreLikeThis.like\" cannot be empty"}
+  - id: operators.moreLikeThis.missing-like
+    title: "moreLikeThis without like is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/MoreLikeThisOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/MoreLikeThisQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"moreLikeThis": {}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"moreLikeThis.like\" is required"}
+  - id: operators.text.synonyms-equivalent
+    title: "an equivalent mapping makes car match automobile"
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+    tags: [replication, golden]
+    setup: &cars
+      mongod:
+        collections:
+          - ns: test.cars
+            uuid: "06000000-0000-4000-8000-000000000002"
+            docs:
+              - {"_id": 1, "d": "red car", "e": "red car"}
+              - {"_id": 2, "d": "blue automobile", "e": "blue automobile"}
+              - {"_id": 3, "d": "old truck", "e": "old truck"}
+              - {"_id": 4, "d": "vehicle parts", "e": "vehicle parts"}
+          - ns: test.synonyms
+            uuid: "06000000-0000-4000-8000-000000000012"
+            docs:
+              - {"_id": 1, "mappingType": "equivalent", "synonyms": ["car", "automobile"]}
+              - {"_id": 2, "mappingType": "explicit", "input": ["vehicle"], "synonyms": ["car", "truck"]}
+      indexes:
+        - ns: test.cars
+          name: default
+          type: search
+          definition: {"mappings": {"dynamic": false, "fields": {"d": {"type": "string", "analyzer": "lucene.standard"}, "e": {"type": "string", "analyzer": "lucene.english"}}}, "synonyms": [{"name": "syn", "analyzer": "lucene.standard", "source": {"collection": "synonyms"}}]}
+    steps:
+      # Synonym mappings load asynchronously after the index becomes queryable; poll until ready.
+      - wait:
+          until:
+            client: {stream: w, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "car", "synonyms": "syn", "matchCriteria": "any"}}}}
+            expect: {reply: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}, vars: $$any}}
+          timeoutMs: 30000
+      - client: {stream: s1, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "car", "synonyms": "syn", "matchCriteria": "any"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.cars"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.text.synonyms-equivalent-reverse
+    title: "equivalent mappings work in both directions"
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+    tags: [replication, golden]
+    setup: *cars
+    steps:
+      # Synonym mappings load asynchronously after the index becomes queryable; poll until ready.
+      - wait:
+          until:
+            client: {stream: w, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "car", "synonyms": "syn", "matchCriteria": "any"}}}}
+            expect: {reply: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}, vars: $$any}}
+          timeoutMs: 30000
+      - client: {stream: s1, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "automobile", "synonyms": "syn", "matchCriteria": "any"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.cars"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.text.synonyms-explicit-not-reverse
+    title: "an explicit mapping does not map its synonyms back to the input"
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+    tags: [replication, golden]
+    setup: *cars
+    steps:
+      # Synonym mappings load asynchronously after the index becomes queryable; poll until ready.
+      - wait:
+          until:
+            client: {stream: w, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "car", "synonyms": "syn", "matchCriteria": "any"}}}}
+            expect: {reply: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}, vars: $$any}}
+          timeoutMs: 30000
+      - client: {stream: s1, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "truck", "synonyms": "syn", "matchCriteria": "any"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 3, "$searchScore": "$$golden"}], "ns": "test.cars"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.text.synonyms-default-criteria
+    title: "without matchCriteria and with the new syntax flag off, synonyms use phrase matching"
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+    tags: [replication, golden]
+    setup: *cars
+    steps:
+      # Synonym mappings load asynchronously after the index becomes queryable; poll until ready.
+      - wait:
+          until:
+            client: {stream: w, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "car", "synonyms": "syn", "matchCriteria": "any"}}}}
+            expect: {reply: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}, vars: $$any}}
+          timeoutMs: 30000
+      - client: {stream: s1, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "car", "synonyms": "syn"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.cars"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java:96
+  - id: operators.text.synonyms-unknown
+    title: "an unknown synonym mapping name is a query error"
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+    tags: [replication, error]
+    setup: *cars
+    steps:
+      # Synonym mappings load asynchronously after the index becomes queryable; poll until ready.
+      - wait:
+          until:
+            client: {stream: w, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "car", "synonyms": "syn", "matchCriteria": "any"}}}}
+            expect: {reply: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}, vars: $$any}}
+          timeoutMs: 30000
+      - client: {stream: s1, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "car", "synonyms": "nope"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "unknown synonym mapping name \"nope\""}  # src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java:70
+  - id: operators.text.synonyms-analyzer-mismatch
+    title: "a synonym mapping only applies to fields with its analyzer"
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+    tags: [replication, error]
+    setup: *cars
+    steps:
+      # Synonym mappings load asynchronously after the index becomes queryable; poll until ready.
+      - wait:
+          until:
+            client: {stream: w, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "car", "synonyms": "syn", "matchCriteria": "any"}}}}
+            expect: {reply: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}, vars: $$any}}
+          timeoutMs: 30000
+      - client: {stream: s1, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "e", "query": "car", "synonyms": "syn"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "synonym mapping \"syn\" is only allowed with lucene.standard analyzer, field e is analyzed with lucene.english analyzer"}  # src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java:286
+  - id: operators.phrase.synonyms
+    title: "phrase with synonyms matches a phrase with a synonym substituted"
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java
+      - src/main/java/com/xgen/mongot/index/query/operators/TextOperator.java
+    tags: [replication, golden]
+    setup: *cars
+    steps:
+      # Synonym mappings load asynchronously after the index becomes queryable; poll until ready.
+      - wait:
+          until:
+            client: {stream: w, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "car", "synonyms": "syn", "matchCriteria": "any"}}}}
+            expect: {reply: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}, vars: $$any}}
+          timeoutMs: 30000
+      - client: {stream: s1, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"phrase": {"path": "d", "query": "red automobile", "synonyms": "syn"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": "$$golden"}], "ns": "test.cars"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}

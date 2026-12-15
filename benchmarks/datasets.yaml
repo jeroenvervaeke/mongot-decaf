@@ -1,0 +1,95 @@
+# Dataset definitions for the benchmark workloads. All sources are public. The harness downloads
+# each source at `revision` (written back as a commit after the first build, see chapter 18), loads it, adds the generated fields with the dataset seed, and
+# takes a filesystem snapshot of the replica set (see "State and fixtures" in chapter 18).
+#
+# Sources:
+# - wiki-cohere: https://huggingface.co/datasets/CohereLabs/wikipedia-2023-11-embed-multilingual-v3
+#   Wikipedia dump of 2023-11-01, chunked into paragraphs, with Cohere Embed v3 multilingual vectors
+#   (1024 dimensions). One parquet config per language; rows have _id, url, title, text, emb.
+#   Paragraphs per language: en 41,488,110, de 20,772,081, ja 6,626,537, zh 2,775,260,
+#   ko 1,513,291, simple 646,424. The text is Wikipedia's (CC BY-SA 4.0); the dataset card states no
+#   licence for the embeddings, so check that before redistributing snapshots.
+# - wiki-cohere-int8: https://huggingface.co/datasets/CohereLabs/wikipedia-2023-11-embed-multilingual-v3-int8-binary
+#   The same paragraphs with int8 and binary embeddings.
+# - dbpedia-openai: https://huggingface.co/datasets/Qdrant/dbpedia-entities-openai3-text-embedding-3-large-1536-1M
+#   1M DBpedia entities with OpenAI text-embedding-3-large vectors cut to 1536 dimensions. MIT.
+
+datasets:
+  text-wikipedia:
+    source: { kind: huggingface, repo: CohereLabs/wikipedia-2023-11-embed-multilingual-v3, revision: main, config: en, rows: 10000000, ns: bench.passages }
+    # The first 10M rows in file order. The 100k held-out rows below come from these 10M, so the
+    # snapshot holds 9.9M documents.
+    columns: { _id: _id, title: title, text: body, url: url }   # source column: document field; emb is dropped
+    seed: 1
+    generated:
+      category: "one of c01 to c50, Zipf distributed (s = 1.1), c01 most common"
+      year: uniform integer 1990 to 2025
+      published: uniform date 1990-01-01 to 2025-12-31
+      rating: uniform double 0 to 5
+    vocabulary: { minDocFreq: 100, terms: 1000 }   # the `term` generator's pool, see workload-format.md
+    heldOut: 100000      # rows kept out of the snapshot, used as the text of inserts and updates
+    writes:
+      insert: a new document from a held-out row, generated fields as above
+      update: "set `body` to the text of another held-out row"
+      delete: a random existing document
+
+  text-multilingual:
+    source: { kind: huggingface, repo: CohereLabs/wikipedia-2023-11-embed-multilingual-v3, revision: main, configs: [en, de, ja, zh, ko], rowsPerConfig: 1000000, ns: bench.abstracts }
+    # One document per row, the first 1M rows of each config. `_id` is "<config>:<source _id>", so
+    # ids from different languages cannot collide. `text` goes into the field named after the
+    # language (en, de, ja, zh or ko), so every document has exactly one of those fields; `title`
+    # goes into `title`; `emb` is dropped.
+
+  synthetic-crud:
+    # Defined by the harness code at the version in the snapshot manifest; this is a summary.
+    seed: 2
+    # count is the total; with `collections: n`, it is split evenly over bench.crud_1 to bench.crud_n,
+    # otherwise everything goes into bench.crud.
+    document:
+      _id: ObjectId
+      s1..s5: strings of 20 to 200 words from a 50,000-word Zipf vocabulary
+      n1..n3: doubles
+      d1: date
+      items: "array of 3 to 10 sub-documents of the form { k: string, v: int }"
+      probe: "absent, except on documents inserted by the visibility probe"
+    # about 2 KB per document
+    writes:
+      insert: a new document generated as above
+      update: "set `s1` to a new generated string"
+      delete: a random existing document
+
+  # Vector datasets. Every vector dataset gets a generated `bucket` field, a uniform integer 0 to
+  # 999 drawn with the dataset seed, so filters with exact selectivity need no knowledge of the data.
+  vector-wikipedia-en:
+    source: { kind: huggingface, repo: CohereLabs/wikipedia-2023-11-embed-multilingual-v3, revision: main, config: en, rows: 10000000 }
+    columns: { _id: _id, emb: emb }   # text columns are not loaded
+    seed: 3
+    targetNs: bench.vectors
+    vectorField: emb          # float32 array, stored as a BSON array of doubles
+    dimensions: 1024
+    similarity: cosine
+    queries: { heldOut: 1000 }  # sampled with the dataset seed and removed from the collection
+    filterField: bucket
+    filter50: { bucket: { $lt: 500 } }
+    filter5: { bucket: { $lt: 50 } }
+    filter01: { bucket: { $lt: 1 } }
+
+  vector-wikipedia-simple-int8:
+    source: { kind: huggingface, repo: CohereLabs/wikipedia-2023-11-embed-multilingual-v3-int8-binary, revision: main, config: simple }
+    columns: { _id: _id, emb_int8: emb_int8 }   # the binary column is not loaded
+    seed: 4
+    targetNs: bench.vectors
+    vectorField: emb_int8     # stored as BSON binData vector, subtype 9, int8
+    dimensions: 1024
+    similarity: dotProduct
+    queries: { heldOut: 1000 }
+
+  vector-dbpedia-1536:
+    source: { kind: huggingface, repo: Qdrant/dbpedia-entities-openai3-text-embedding-3-large-1536-1M, revision: main }
+    columns: { _id: _id, text-embedding-3-large-1536-embedding: text-embedding-3-large-1536-embedding }
+    seed: 5
+    targetNs: bench.vectors
+    vectorField: text-embedding-3-large-1536-embedding
+    dimensions: 1536
+    similarity: cosine
+    queries: { heldOut: 1000 }

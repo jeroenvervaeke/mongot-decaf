@@ -1,0 +1,1734 @@
+# Vector search: $vectorSearch filters, request validation, returnStoredSource, explain, nested
+# vectors and vectorSearch against search indexes. Split from 09-vector.yaml to keep files short;
+# the same conventions apply (see the header of 09-vector.yaml). The test.euc dataset is the one
+# defined in 09-vector.yaml, repeated here because YAML anchors do not cross files.
+area: vector
+description: $vectorSearch filters, validation errors, stored source, explain, nested vectors and search-index queries.
+scenarios:
+
+  # ---------------------------------------------------------------------------------------------
+  # Queries: filters (pre-filter semantics, every operator and value type)
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.filter.prefilter-semantics
+  title: The filter is applied before the nearest-neighbour search, not after it
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java:146 # filter passed into the kNN query
+  tags: [protocol, replication]
+  note: >
+    With numCandidates 1 and no filter the single candidate is _id 1. A post-filter would then
+    return nothing; a pre-filter returns the best comedy document.
+  setup: &eucSetup
+    mongod:
+      collections:
+      - ns: test.euc
+        uuid: &uEuc "09000000-0000-4000-8000-000000000001"
+        docs:
+        - _id: 1
+          v: [1.0, 0.0]
+          genre: drama
+          year: 2000
+          rating: 7.5
+          active: true
+          released: {$date: {$numberLong: "946684800000"}}               # 2000-01-01
+          owner: {$oid: "000000000000000000000001"}
+          uid: {$binary: {base64: "AAAAAAAAQACAAAAAAAAAAQ==", subType: "04"}}
+          tags: [x, y]
+          title: one
+        - _id: 2
+          v: [0.0, 1.0]
+          genre: comedy
+          year: {$numberLong: "2010"}
+          rating: 6.0
+          active: false
+          released: {$date: {$numberLong: "1262304000000"}}              # 2010-01-01
+          owner: {$oid: "000000000000000000000002"}
+          tags: [y]
+          note:
+          title: two
+        - _id: 3
+          v: [-1.0, 0.0]
+          genre: drama
+          year: 2020
+          rating: 9.0
+          active: true
+          released: {$date: {$numberLong: "1577836800000"}}              # 2020-01-01
+          owner: {$oid: "000000000000000000000003"}
+          tags: []
+          title: three
+        - _id: 4
+          v: [2.0, 0.0]
+          genre: horror
+          year: 1990
+          rating: 5.5
+          active: false
+          released: {$date: {$numberLong: "631152000000"}}               # 1990-01-01
+          uid: {$binary: {base64: "AAAAAAAAQACAAAAAAAAABA==", subType: "04"}}
+          tags: [z]
+          title: four
+    indexes:
+    - ns: test.euc
+      name: v
+      type: vectorSearch
+      definition:
+        storedSource: {include: [title, genre]}
+        fields:
+        - {type: vector, path: v, numDimensions: 2, similarity: euclidean}
+        - {type: filter, path: genre}
+        - {type: filter, path: year}
+        - {type: filter, path: rating}
+        - {type: filter, path: active}
+        - {type: filter, path: released}
+        - {type: filter, path: owner}
+        - {type: filter, path: uid}
+        - {type: filter, path: tags}
+        - {type: filter, path: note}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], numCandidates: 1, limit: 1, filter: {genre: comedy}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 2, $vectorSearchScore: 0.3333333432674408}]
+          ns: test.euc
+        ok: 1
+
+- id: vector.filter.eq-string-short-form
+  title: "{ field: value } is an $eq filter"
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/SimpleClause.java # isEqShortForm
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {genre: drama}}
+    expect:
+      reply: &eucDrama
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}
+          - {_id: 3, $vectorSearchScore: 0.20000000298023224}
+          ns: test.euc
+        ok: 1
+
+- id: vector.filter.eq-string
+  title: $eq on a string filter field
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/EqOperator.java
+  - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {genre: {$eq: drama}}}
+    expect:
+      reply: *eucDrama
+
+- id: vector.filter.ne-string
+  title: $ne on a string filter field
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/NeOperator.java
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchFilterQueryFactory.java # NeOperator -> CompoundQueryFactory.negate
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {genre: {$ne: drama}}}
+    expect:
+      reply: &eucNotDrama
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 4, $vectorSearchScore: 0.5}
+          - {_id: 2, $vectorSearchScore: 0.3333333432674408}
+          ns: test.euc
+        ok: 1
+
+- id: vector.filter.in-string
+  title: $in on a string filter field
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/InOperator.java
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {genre: {$in: [comedy, horror]}}}
+    expect:
+      reply: *eucNotDrama
+
+- id: vector.filter.nin-string
+  title: $nin on a string filter field
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/NinOperator.java
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {genre: {$nin: [comedy, horror]}}}
+    expect:
+      reply: *eucDrama
+
+- id: vector.filter.range-string
+  title: $gt on strings compares lexicographically
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/OpenRangeBoundComparisonOperator.java # STRING in SUPPORTED_POINT_TYPES
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {genre: {$gt: comedy}}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}
+          - {_id: 4, $vectorSearchScore: 0.5}
+          - {_id: 3, $vectorSearchScore: 0.20000000298023224}
+          ns: test.euc
+        ok: 1
+
+- id: vector.filter.number-gt
+  title: $gt on numbers; a long in the document compares with an int in the filter
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/GtOperator.java
+  - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java # INT32, INT64, DOUBLE all become NumericValue
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {year: {$gt: 2000}}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 2, $vectorSearchScore: 0.3333333432674408}
+          - {_id: 3, $vectorSearchScore: 0.20000000298023224}
+          ns: test.euc
+        ok: 1
+
+- id: vector.filter.number-gte
+  title: $gte includes the bound
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/GteOperator.java
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {year: {$gte: 2000}}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}
+          - {_id: 2, $vectorSearchScore: 0.3333333432674408}
+          - {_id: 3, $vectorSearchScore: 0.20000000298023224}
+          ns: test.euc
+        ok: 1
+
+- id: vector.filter.number-lt
+  title: $lt excludes the bound
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/LtOperator.java
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {year: {$lt: 2000}}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 4, $vectorSearchScore: 0.5}]
+          ns: test.euc
+        ok: 1
+
+- id: vector.filter.number-lte-double-bound
+  title: $lte with a double bound against int and long values
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/LteOperator.java
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {year: {$lte: 2010.0}}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}
+          - {_id: 4, $vectorSearchScore: 0.5}
+          - {_id: 2, $vectorSearchScore: 0.3333333432674408}
+          ns: test.euc
+        ok: 1
+
+- id: vector.filter.number-closed-range
+  title: $gt and $lt on the same field form one range
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/SimpleClause.java # several operators on one path are ANDed
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/ClosedRangeBoundComparisonOperator.java
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {year: {$gt: 1995, $lt: 2015}}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}
+          - {_id: 2, $vectorSearchScore: 0.3333333432674408}
+          ns: test.euc
+        ok: 1
+
+- id: vector.filter.number-eq-cross-type
+  title: $eq with an int matches a stored long, and an int matches a stored double
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {year: {$eq: 2010}}}
+    expect:
+      reply: &eucOnly2
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 2, $vectorSearchScore: 0.3333333432674408}]
+          ns: test.euc
+        ok: 1
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {rating: 6}}
+    expect:
+      reply: *eucOnly2
+
+- id: vector.filter.number-in
+  title: $in with numbers
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/InOperator.java
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {year: {$in: [2000, 2020]}}}
+    expect:
+      reply: *eucDrama
+
+- id: vector.filter.double-gte
+  title: $gte on a double field
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/GteOperator.java
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {rating: {$gte: 7.5}}}
+    expect:
+      reply: *eucDrama
+
+- id: vector.filter.boolean
+  title: $eq and $ne on a boolean filter field
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java # BOOLEAN -> BooleanValue
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {active: true}}
+    expect:
+      reply: *eucDrama
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {active: {$ne: true}}}
+    expect:
+      reply: *eucNotDrama
+
+- id: vector.filter.date-range
+  title: Range filters on dates
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/OpenRangeBoundComparisonOperator.java # DATE supported
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {released: {$gte: {$date: {$numberLong: "1262304000000"}}}}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 2, $vectorSearchScore: 0.3333333432674408}
+          - {_id: 3, $vectorSearchScore: 0.20000000298023224}
+          ns: test.euc
+        ok: 1
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {released: {$lt: {$date: {$numberLong: "946684800000"}}}}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 4, $vectorSearchScore: 0.5}]
+          ns: test.euc
+        ok: 1
+
+- id: vector.filter.date-eq
+  title: $eq on a date
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java # DATE_TIME -> DateValue
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {released: {$date: {$numberLong: "1262304000000"}}}}
+    expect:
+      reply: *eucOnly2
+
+- id: vector.filter.objectid
+  title: $eq and $gt on ObjectIds; documents without the field do not match $gt
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java # OBJECT_ID
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/OpenRangeBoundComparisonOperator.java # OBJECT_ID supported
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {owner: {$oid: "000000000000000000000002"}}}
+    expect:
+      reply: *eucOnly2
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {owner: {$gt: {$oid: "000000000000000000000001"}}}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 2, $vectorSearchScore: 0.3333333432674408}
+          - {_id: 3, $vectorSearchScore: 0.20000000298023224}
+          ns: test.euc
+        ok: 1
+
+- id: vector.filter.uuid
+  title: $eq on a UUID (binData subtype 4)
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java:44
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {uid: {$binary: {base64: "AAAAAAAAQACAAAAAAAAABA==", subType: "04"}}}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 4, $vectorSearchScore: 0.5}]
+          ns: test.euc
+        ok: 1
+
+- id: vector.filter.array-element-match
+  title: Filters on an array field match when any element matches
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+  - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {tags: y}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}
+          - {_id: 2, $vectorSearchScore: 0.3333333432674408}
+          ns: test.euc
+        ok: 1
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {tags: {$in: [x, z]}}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}
+          - {_id: 4, $vectorSearchScore: 0.5}
+          ns: test.euc
+        ok: 1
+
+- id: vector.filter.eq-null
+  title: $eq null matches an explicit null value
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java:144 # nullQuery on the NULL type field
+  - src/main/java/com/xgen/mongot/index/lucene/query/util/MappingCompatibilityValidator.java # NULL needs no mapping check
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {note: null}}
+    expect:
+      reply: *eucOnly2
+
+- id: vector.filter.exists
+  title: $exists true and false on a filter field
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/ExistsOperator.java
+  - src/main/java/com/xgen/mongot/index/lucene/query/util/MappingCompatibilityValidator.java:72
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {owner: {$exists: true}}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}
+          - {_id: 2, $vectorSearchScore: 0.3333333432674408}
+          - {_id: 3, $vectorSearchScore: 0.20000000298023224}
+          ns: test.euc
+        ok: 1
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {owner: {$exists: false}}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 4, $vectorSearchScore: 0.5}]
+          ns: test.euc
+        ok: 1
+
+- id: vector.filter.not
+  title: $not negates an operator expression
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/NotOperator.java
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {year: {$not: {$gt: 2005}}}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}
+          - {_id: 4, $vectorSearchScore: 0.5}
+          ns: test.euc
+        ok: 1
+
+- id: vector.filter.and-explicit
+  title: $and of two clauses
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/AndClause.java
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {$and: [genre: drama, year: {$gt: 2010}]}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 3, $vectorSearchScore: 0.20000000298023224}]
+          ns: test.euc
+        ok: 1
+
+- id: vector.filter.and-implicit
+  title: Several top-level keys are ANDed
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/Clause.java # createImplicitAndClause
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {genre: drama, year: 2000}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 1, $vectorSearchScore: 1.0}]
+          ns: test.euc
+        ok: 1
+
+- id: vector.filter.or
+  title: $or of two clauses
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/OrClause.java
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {$or: [genre: horror, year: 2010]}}
+    expect:
+      reply: *eucNotDrama
+
+- id: vector.filter.nor
+  title: $nor matches documents that match none of the clauses
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/NorClause.java
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchFilterQueryFactory.java # NOR starts from MatchAllDocsQuery
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {$nor: [genre: drama]}}
+    expect:
+      reply: *eucNotDrama
+
+- id: vector.filter.nested-compound
+  title: $or nested inside $and
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/CompoundClause.java
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send:
+        vectorSearch: euc
+        $db: test
+        collectionUUID: {$uuid: *uEuc}
+        index: v
+        path: v
+        queryVector: [1.0, 0.0]
+        limit: 4
+        exact: true
+        filter: {$and: [$or: [genre: drama, genre: horror], active: false]}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 4, $vectorSearchScore: 0.5}]
+          ns: test.euc
+        ok: 1
+
+- id: vector.filter.empty-document
+  title: An empty filter matches every document
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchFilterQueryFactory.java # empty implicit AND -> MatchAllDocsQuery
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {}}
+    expect:
+      reply: &eucAll
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}                           # d^2 = 0
+          - {_id: 4, $vectorSearchScore: 0.5}                           # d^2 = 1
+          - {_id: 2, $vectorSearchScore: 0.3333333432674408}            # d^2 = 2
+          - {_id: 3, $vectorSearchScore: 0.20000000298023224}           # d^2 = 4
+          ns: test.euc
+        ok: 1
+
+- id: vector.filter.approximate
+  title: Filters apply to approximate search as well as exact search
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java:146
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 4, filter: {genre: {$in: [comedy, horror]}}}
+    expect:
+      reply: *eucNotDrama
+
+- id: vector.filter.reflects-updates
+  title: Changing a filter field on the source updates which documents the filter matches
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/document/single/IndexableFieldFactory.java
+  tags: [replication]
+  setup: *eucSetup
+  steps:
+  - mongod: {update: {ns: test.euc, filter: {_id: 4}, update: {$set: {genre: drama}}}}
+  - wait:
+      until:
+        client: {stream: q, method: vectorSearch, send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, filter: {genre: drama}}}
+        expect:
+          reply:
+            cursor:
+              id: {$numberLong: "0"}
+              nextBatch:
+              - {_id: 1, $vectorSearchScore: 1.0}
+              - {_id: 4, $vectorSearchScore: 0.5}
+              - {_id: 3, $vectorSearchScore: 0.20000000298023224}
+              ns: test.euc
+            ok: 1
+      timeoutMs: 10000
+
+  # ---------------------------------------------------------------------------------------------
+  # Queries: filter errors
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.filter.error.path-not-indexed
+  title: Filtering on a path that is not a filter field fails
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/query/util/MappingCompatibilityValidator.java:36 # hasFilter -> "filter"
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 1, exact: true, filter: {title: one}}
+    expect:
+      reply: {ok: 0, errmsg: "Path 'title' needs to be indexed as filter"}
+
+- id: vector.filter.error.exists-path-not-indexed
+  title: $exists on a path that is not a filter field fails
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/query/util/MappingCompatibilityValidator.java:72
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 1, exact: true, filter: {title: {$exists: true}}}
+    expect:
+      reply: {ok: 0, errmsg: "Path 'title' needs to be indexed as filter"}
+
+- id: vector.filter.error.not-a-document
+  title: filter must be a document
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/Clause.java # "filter must be a document"
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 1, exact: true, filter: 5}
+    expect:
+      reply: {ok: 0, errmsg: "\"filter\" filter must be a document"}
+
+- id: vector.filter.error.in-empty
+  title: $in needs at least one value
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/InOperator.java # mustNotBeEmpty
+  - src/main/java/com/xgen/mongot/util/bson/parser/ListField.java:151
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 1, exact: true, filter: {genre: {$in: []}}}
+    expect:
+      reply: {ok: 0, errmsg: {$$regex: "^\"filter\\.genre\\.\\$in\" cannot be empty$"}}
+
+- id: vector.filter.error.in-mixed-types
+  title: $in values must share one type
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/InOperator.java # "must have elements of the same type"
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 1, exact: true, filter: {genre: {$in: [drama, 1]}}}
+    expect:
+      reply: {ok: 0, errmsg: "\"filter.genre.$in\" must have elements of the same type"}
+
+- id: vector.filter.error.unsupported-value-type
+  title: An array as an $eq value is not a supported filter value
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java:55
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 1, exact: true, filter: {genre: {$eq: [drama]}}}
+    expect:
+      reply: {ok: 0, errmsg: "\"filter.genre.$eq\" must be a boolean, objectId, number, string, date, uuid, or null"}
+
+- id: vector.filter.error.binary-not-uuid
+  title: binData filter values must be UUID subtype 4
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java:47
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 1, exact: true, filter: {uid: {$eq: {$binary: {base64: "AQI=", subType: "00"}}}}}
+    expect:
+      reply: {ok: 0, errmsg: "\"filter.uid.$eq\" binary value must be UUID subtype 4"}
+
+- id: vector.filter.error.exists-not-boolean
+  title: $exists takes a boolean
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/ExistsOperator.java:24
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 1, exact: true, filter: {owner: {$exists: 1}}}
+    expect:
+      reply: {ok: 0, errmsg: "\"filter.owner.$exists\" must be a boolean"}
+
+- id: vector.filter.error.unknown-operator
+  title: An unknown operator next to a known one is an unrecognized field
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/SimpleClause.java # comparisonOperatorList disallowUnknownFields
+  - src/main/java/com/xgen/mongot/util/bson/parser/BsonParseContext.java:80
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 1, exact: true, filter: {genre: {$eq: drama, $regex: dr}}}
+    expect:
+      reply:
+        ok: 0
+        errmsg: "\"filter.genre\" unrecognized field \"$regex\". Expected fields are: $eq, $exists, $gt, $gte, $in, $lt, $lte, $ne, $nin, $not"
+
+- id: vector.filter.error.only-unknown-operator
+  title: A clause with only unknown operators names the supported operators
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/MqlFilterOperator.java # atLeastOneFromBson
+  - src/main/java/com/xgen/mongot/util/bson/parser/ParsedFieldGroup.java # "at least one of [%s] must be present"
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 1, exact: true, filter: {genre: {$regex: dr}}}
+    expect:
+      reply:
+        ok: 0
+        errmsg: "\"filter.genre\" at least one of [$gt, $gte, $lt, $lte, $eq, $ne, $in, $nin, $exists, $not] must be present"
+
+- id: vector.filter.error.and-empty
+  title: $and needs at least one clause
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/mql/CompoundClause.java # CLAUSES mustNotBeEmpty
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 1, exact: true, filter: {$and: []}}
+    expect:
+      reply: {ok: 0, errmsg: "\"filter\" cannot be empty"}
+
+  # ---------------------------------------------------------------------------------------------
+  # Queries: request validation
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.query.error.limit-zero
+  title: limit must be positive
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/VectorSearchCriteria.java # LIMIT mustBePositive
+  - src/main/java/com/xgen/mongot/util/bson/parser/NumericField.java:67
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 0}
+    expect:
+      reply: {ok: 0, errmsg: "\"limit\" must be positive"}
+
+- id: vector.query.error.limit-negative
+  title: A negative limit is rejected
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/VectorSearchCriteria.java
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: -1, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "\"limit\" must be positive"}
+
+- id: vector.query.error.limit-missing
+  title: limit is required
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/VectorSearchCriteria.java # LIMIT required
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "\"limit\" is required"}
+
+- id: vector.query.error.num-candidates-zero
+  title: numCandidates must be at least 1
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/VectorSearchCriteria.java # NUM_CANDIDATES Range.of(1, 10_000)
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], numCandidates: 0, limit: 1}
+    expect:
+      reply: {ok: 0, errmsg: "\"numCandidates\" must be within bounds [1..10000]"}
+
+- id: vector.query.error.num-candidates-too-large
+  title: numCandidates may not exceed 10000
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/VectorSearchCriteria.java
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], numCandidates: 10001, limit: 1}
+    expect:
+      reply: {ok: 0, errmsg: "\"numCandidates\" must be within bounds [1..10000]"}
+
+- id: vector.query.error.limit-above-num-candidates
+  title: limit may not exceed numCandidates
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/ApproximateVectorSearchCriteria.java:125
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], numCandidates: 4, limit: 5}
+    expect:
+      reply: {ok: 0, errmsg: "limit should be less than or equal to numCandidates"}
+
+- id: vector.query.error.auto-limit-too-large
+  title: Without numCandidates, limit may not exceed 10000
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/ApproximateVectorSearchCriteria.java:133
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 10001}
+    expect:
+      reply: {ok: 0, errmsg: "limit cannot exceed 10000"}
+
+- id: vector.query.error.exact-with-num-candidates
+  title: numCandidates must be omitted when exact is true
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/ExactVectorSearchCriteria.java:33
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 1, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "\"numCandidates\" must be omitted when \"exact\" is set to true"}
+
+- id: vector.query.error.no-vector-input
+  title: One of query and queryVector is required
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/VectorSearchCriteria.java:146
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, limit: 1, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "Exactly one and only one of query and queryVector can be present"}
+
+- id: vector.query.error.both-vector-inputs
+  title: query and queryVector may not both be given
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/VectorSearchCriteria.java:146
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], query: "a red bicycle", limit: 1, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "Exactly one and only one of query and queryVector can be present"}
+
+- id: vector.query.error.nan
+  title: NaN in queryVector is rejected with its position
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/VectorSearchCriteria.java:157
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, $numberDouble: "NaN"], limit: 1, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "'queryVector' contains a non-finite value (Infinity or NaN) at position [1]. All values in \"queryVector\" must be finite."}
+
+- id: vector.query.error.infinity
+  title: Infinity in queryVector is rejected with its position
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/VectorSearchCriteria.java:157
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [$numberDouble: "-Infinity", 0.0], limit: 1, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "'queryVector' contains a non-finite value (Infinity or NaN) at position [0]. All values in \"queryVector\" must be finite."}
+
+- id: vector.query.error.float-overflow
+  title: A double too large for a float becomes Infinity and is rejected
+  source:
+  - src/main/java/com/xgen/mongot/util/bson/NativeVectorParser.java # doubles are narrowed to float
+  - src/main/java/com/xgen/mongot/index/query/operators/VectorSearchCriteria.java:157
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0e300, 0.0], limit: 1, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "'queryVector' contains a non-finite value (Infinity or NaN) at position [0]. All values in \"queryVector\" must be finite."}
+
+- id: vector.query.error.string-element
+  title: A string element in queryVector is rejected
+  source:
+  - src/main/java/com/xgen/mongot/util/bson/NativeVectorParser.java:63
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, "0"], limit: 1, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "Unsupported BsonValue type: STRING"}
+
+- id: vector.query.error.query-vector-wrong-type
+  title: queryVector must be an array or a BSON vector
+  source:
+  - src/main/java/com/xgen/mongot/util/bson/Vector.java:88
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: "1,0", limit: 1, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "\"queryVector\" Unexpected type found when parsing vector"}
+
+- id: vector.query.error.dimension-mismatch
+  title: A queryVector with the wrong dimension count is rejected
+  source:
+  - src/main/java/com/xgen/mongot/index/query/VectorQueryTimeMappingChecks.java:35
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0, 0.0], limit: 1, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "vector field is indexed with 2 dimensions but queried with 3"}
+
+- id: vector.query.error.dimension-mismatch-bindata
+  title: A float32 BSON vector with the wrong dimension count is rejected
+  source:
+  - src/main/java/com/xgen/mongot/index/query/VectorQueryTimeMappingChecks.java:35
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: {$binary: {base64: "JwAAAIA/AAAAAAAAAAA=", subType: "09"}}, limit: 1, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "vector field is indexed with 2 dimensions but queried with 3"}
+
+- id: vector.query.error.path-not-vector
+  title: path must name a vector field of the index
+  source:
+  - src/main/java/com/xgen/mongot/index/query/VectorQueryTimeMappingChecks.java:30
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: genre, queryVector: [1.0, 0.0], limit: 1, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "genre is not indexed as vector"}
+
+- id: vector.query.error.path-missing
+  title: path is required
+  source:
+  - src/main/java/com/xgen/mongot/index/query/VectorSearchQuery.java:43
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, queryVector: [1.0, 0.0], limit: 1, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "\"path\" is required"}
+
+- id: vector.query.error.index-empty
+  title: index may not be an empty string
+  source:
+  - src/main/java/com/xgen/mongot/index/query/VectorSearchQuery.java:46
+  - src/main/java/com/xgen/mongot/util/bson/parser/StringField.java:72
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: "", path: v, queryVector: [1.0, 0.0], limit: 1, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "\"index\" cannot be empty"}
+
+- id: vector.query.error.index-missing
+  title: index is required for vectorSearch (no "default" fallback)
+  source:
+  - src/main/java/com/xgen/mongot/index/query/VectorSearchQuery.java:46 # required, unlike index/query/Query.java:10 for $search
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, path: v, queryVector: [1.0, 0.0], limit: 1, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "\"index\" is required"}
+
+- id: vector.query.unknown-top-level-field-ignored
+  title: Unknown top-level fields in the vectorSearch command are ignored
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/DeprecatedVectorSearchCommand.java:364 # allowUnknownFields(true)
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, futureOption: {a: 1}}
+    expect:
+      reply: *eucAll
+
+- id: vector.query.missing-index-empty-batch
+  title: A query against an index that does not exist returns an empty exhausted cursor
+  source:
+  - src/main/java/com/xgen/mongot/cursor/MongotCursorManagerImpl.java:152 # empty cursor when the index does not exist
+  - src/main/java/com/xgen/mongot/server/command/search/DeprecatedVectorSearchCommand.java
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: nope, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.euc}
+        ok: 1
+
+- id: vector.query.wrong-collection-uuid-empty-batch
+  title: An index is looked up by collection UUID; another UUID finds nothing
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/DeprecatedVectorSearchCommand.java # indexCatalog.getIndex(db, collectionUuid, viewName, index)
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000ff"}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.euc}
+        ok: 1
+
+- id: vector.query.error.cursor-options-without-stored-source
+  title: cursorOptions need returnStoredSource true
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchCommand.java:360
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, cursorOptions: {batchSize: 2}}
+    expect:
+      reply: {ok: 0, errmsg: "cursor options are only supported for vector search when returnStoredSource is true"}
+
+- id: vector.query.error.pagination
+  title: Sequence-token pagination is not supported for vectorSearch
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchCommand.java:353
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, returnStoredSource: true, cursorOptions: {requiresSearchSequenceToken: true}}
+    expect:
+      reply: {ok: 0, errmsg: "Pagination is not supported with the 'vectorSearch' command. Use $skip and $limit stages instead."}
+
+- id: vector.query.error.index-namespace-on-plain-index
+  title: indexNamespace is rejected for an index defined without one
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchCommand.java:912
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, indexNamespace: {tenant: {$eq: a}}}
+    expect:
+      reply: {ok: 0, errmsg: "index is not defined with indexNamespace"}
+
+- id: vector.query.error.index-namespace-shape
+  title: "indexNamespace must have the form { <path>: { $eq: <value> } }"
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/IndexNamespaceFilter.java:21
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, indexNamespace: {tenant: a}}
+    expect:
+      reply: {ok: 0, errmsg: "\"indexNamespace\" indexNamespace must be a document of the form { <path>: { $eq: <value> } }"}
+
+- id: vector.query.error.deadline-exceeded
+  title: A deadline in the past fails with MaxTimeMSExpired
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchCommand.java:297 # DeadlineExceededException -> Errors.MAX_TIME_MS_EXPIRED
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/VectorSearchCommandDefinition.java:49
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, deadlineTimestampMs: {$numberLong: "1"}}
+    expect:
+      reply: {ok: 0, code: 50, codeName: MaxTimeMSExpired, errmsg: {$$type: string}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Queries: returnStoredSource
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.stored-source.returned
+  title: returnStoredSource returns the configured stored fields with each result
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchCommand.java:198 # checkSupportForVectorStoredSource
+  - src/main/java/com/xgen/mongot/index/VectorSearchResult.java:42 # storedSource field
+  tags: [protocol, replication, golden]
+  note: >
+    The stored-source path goes through a real cursor (getBatch) and may add vars; the whole
+    cursor and vars are goldens, while ok and the presence of storedSource per result are hand
+    checked.
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 2, exact: true, returnStoredSource: true}
+    expect:
+      reply:
+        cursor:
+          id: {$$type: long}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0, storedSource: {$$golden: true}}             # stored-source projection shape (title, genre, _id) is recorded
+          - {_id: 4, $vectorSearchScore: 0.5, storedSource: {$$golden: true}}
+          ns: test.euc
+        vars: {$$golden: true}
+        ok: 1
+
+- id: vector.stored-source.not-configured
+  title: returnStoredSource on an index without storedSource fails
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchCommand.java:232
+  tags: [error, replication]
+  setup:
+    mongod:
+      collections:
+      - ns: test.nss
+        uuid: &uNss "09000000-0000-4000-8000-000000000012"
+        docs: [{_id: 1, v: [1.0, 0.0]}]
+    indexes:
+    - ns: test.nss
+      name: v
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean}]}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: nss, $db: test, collectionUUID: {$uuid: *uNss}, index: v, path: v, queryVector: [1.0, 0.0], limit: 1, exact: true, returnStoredSource: true}
+    expect:
+      reply: {ok: 0, errmsg: "storedSource is not configured for this index."}
+
+- id: vector.stored-source.false-ignored
+  title: returnStoredSource false gives the plain result shape
+  source:
+  - src/main/java/com/xgen/mongot/index/query/VectorSearchQuery.java:49 # default false
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true, returnStoredSource: false}
+    expect:
+      reply: *eucAll
+
+  # ---------------------------------------------------------------------------------------------
+  # Explain
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.explain.query-planner
+  title: Explain at queryPlanner verbosity returns an explain document and no cursor
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java:707 # determinePopulateCursor: QUERY_PLANNER -> false
+  - src/main/java/com/xgen/mongot/cursor/serialization/MongotCursorBatch.java
+  tags: [protocol, replication, golden]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 2, explain: {verbosity: queryPlanner}}
+    expect:
+      reply:
+        explain: {$$golden: true}         # plan shape and timings
+        ok: 1
+
+- id: vector.explain.execution-stats
+  title: Explain at executionStats verbosity returns the results and an explain document
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java:707 # populates the cursor for recent mongod versions
+  tags: [protocol, replication, golden]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 2, exact: true, explain: {verbosity: executionStats}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}
+          - {_id: 4, $vectorSearchScore: 0.5}
+          ns: test.euc
+        explain: {$$golden: true}         # plan shape and timings
+        ok: 1
+
+- id: vector.explain.verbosity-unknown
+  title: An unknown explain verbosity is rejected
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/ExplainDefinition.java:15
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 2, exact: true, explain: {verbosity: everything}}
+    expect:
+      reply: {ok: 0, errmsg: {$$regex: "^\"explain\\.verbosity\" must be one of \\["}}
+
+- id: vector.explain.options-without-explain
+  title: explainOptions require explain mode
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java:198
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 2, explainOptions: {traceDocumentIds: [1]}}
+    expect:
+      reply: {ok: 0, errmsg: "Query must be run in explain mode, because 'explainOptions' are present."}
+
+- id: vector.explain.options-trace-ids
+  title: explainOptions with traceDocumentIds under explain
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/VectorSearchCriteria.java:66
+  tags: [protocol, replication, golden]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 2, explain: {verbosity: queryPlanner}, explainOptions: {traceDocumentIds: [2]}}
+    expect:
+      reply:
+        explain: {$$golden: true}         # contains the per-document trace for _id 2
+        ok: 1
+
+- id: vector.explain.options-empty-trace-ids
+  title: traceDocumentIds may not be empty
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/VectorSearchCriteria.java:69 # mustNotBeEmpty
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 2, explain: {verbosity: queryPlanner}, explainOptions: {traceDocumentIds: []}}
+    expect:
+      reply: {ok: 0, errmsg: "\"explainOptions.traceDocumentIds\" cannot be empty"}
+
+  # ---------------------------------------------------------------------------------------------
+  # Nested vectors (nestedRoot)
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.nested.max-score
+  title: With nestedRoot, a document scores as its best nested vector by default
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/VectorEmbeddedOptions.java # scoreMode default "max"
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java:114
+  tags: [protocol, replication]
+  setup: &nestedSetup
+    mongod:
+      collections:
+      - ns: test.nested
+        uuid: &uNested "09000000-0000-4000-8000-000000000013"
+        docs:
+        - {_id: 1, kind: a, sections: [v: [1.0, 0.0], v: [0.0, 1.0]]}
+        - {_id: 2, kind: b, sections: [v: [-1.0, 0.0]]}
+    indexes:
+    - ns: test.nested
+      name: v
+      type: vectorSearch
+      definition:
+        nestedRoot: sections
+        fields:
+        - {type: vector, path: sections.v, numDimensions: 2, similarity: euclidean}
+        - {type: filter, path: kind}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: nested, $db: test, collectionUUID: {$uuid: *uNested}, index: v, path: sections.v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 2, nestedOptions: {scoreMode: max}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}                           # max(1.0, 1/3)
+          - {_id: 2, $vectorSearchScore: 0.20000000298023224}
+          ns: test.nested
+        ok: 1
+
+- id: vector.nested.avg-score
+  title: scoreMode avg averages the nested scores of a document
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/VectorEmbeddedOptions.java
+  tags: [protocol, replication, golden]
+  setup: *nestedSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: nested, $db: test, collectionUUID: {$uuid: *uNested}, index: v, path: sections.v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 2, nestedOptions: {scoreMode: avg}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+                # Golden: the averaging may happen in float or double; (1.0 + 0.33333334) / 2 in either.
+          - {_id: 1, $vectorSearchScore: {$$golden: true}}
+          - {_id: 2, $vectorSearchScore: 0.20000000298023224}
+          ns: test.nested
+        ok: 1
+
+- id: vector.nested.parent-filter
+  title: parentFilter filters on root-document fields of a nested index
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java:154 # parentFilter uses a root query context
+  tags: [protocol, replication]
+  setup: *nestedSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: nested, $db: test, collectionUUID: {$uuid: *uNested}, index: v, path: sections.v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 2, nestedOptions: {scoreMode: max}, parentFilter: {kind: b}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 2, $vectorSearchScore: 0.20000000298023224}]
+          ns: test.nested
+        ok: 1
+
+- id: vector.nested.score-mode-unknown
+  title: An unknown scoreMode lists max and avg
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/VectorEmbeddedOptions.java:62
+  tags: [error, replication]
+  setup: *nestedSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: nested, $db: test, collectionUUID: {$uuid: *uNested}, index: v, path: sections.v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 2, nestedOptions: {scoreMode: sum}}
+    expect:
+      reply: {ok: 0, errmsg: {$$contains: "scoreMode: \"sum\" is not supported. Accepted values are \"max\" or \"avg\""}}
+
+- id: vector.nested.options-unknown-key
+  title: nestedOptions rejects unknown keys
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/VectorSearchCriteria.java # NESTED_OPTIONS disallowUnknownFields
+  tags: [error, replication]
+  setup: *nestedSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: nested, $db: test, collectionUUID: {$uuid: *uNested}, index: v, path: sections.v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 2, nestedOptions: {mode: max}}
+    expect:
+      reply: {ok: 0, errmsg: "\"nestedOptions\" unrecognized field \"mode\". Expected fields are: scoreMode"}
+
+- id: vector.nested.options-on-root-path
+  title: nestedOptions on a vector path outside nestedRoot is rejected
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java:119
+  tags: [error, replication]
+  setup:
+    mongod:
+      collections:
+      - ns: test.nested2
+        uuid: &uNested2 "09000000-0000-4000-8000-000000000014"
+        docs: [{_id: 1, top: [1.0, 0.0], sections: [v: [1.0, 0.0]]}]
+    indexes:
+    - ns: test.nested2
+      name: v
+      type: vectorSearch
+      definition:
+        nestedRoot: sections
+        fields:
+        - {type: vector, path: sections.v, numDimensions: 2, similarity: euclidean}
+        - {type: vector, path: top, numDimensions: 2, similarity: euclidean}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: nested2, $db: test, collectionUUID: {$uuid: *uNested2}, index: v, path: top, queryVector: [1.0, 0.0], numCandidates: 10, limit: 1, nestedOptions: {scoreMode: max}}
+    expect:
+      reply:
+        ok: 0
+        errmsg: "\"nestedOptions\" requires a vector path within the index's nested root, but 'top' is outside it. Specify a path under the index's \"nestedRoot\" field, or remove \"nestedOptions\" to query 'top' as a standard vector field."
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: nested2, $db: test, collectionUUID: {$uuid: *uNested2}, index: v, path: top, queryVector: [1.0, 0.0], numCandidates: 10, limit: 1}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 1, $vectorSearchScore: 1.0}]
+          ns: test.nested2
+        ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # vectorSearch against a search index (DeprecatedVectorSearchCommand)
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.search-index.knn-vector
+  title: vectorSearch against a search index with a knnVector field runs on the search index
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/DeprecatedVectorSearchCommand.java # non-VECTOR index: getBatch on the search index
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchIndexReader.java:1613 # VectorSearchResult::create
+  - src/main/java/com/xgen/mongot/index/definition/KnnVectorFieldDefinition.java
+  tags: [protocol, replication]
+  setup: &knnSetup
+    mongod:
+      collections:
+      - ns: test.knn
+        uuid: &uKnn "09000000-0000-4000-8000-000000000015"
+        docs:
+        - {_id: 1, v: [1.0, 0.0], genre: drama}
+        - {_id: 2, v: [0.0, 1.0], genre: comedy}
+        - {_id: 3, v: [-1.0, 0.0], genre: drama}
+    indexes:
+    - ns: test.knn
+      name: s
+      type: search
+      definition:
+        mappings:
+          dynamic: false
+          fields:
+            v: {type: knnVector, dimensions: 2, similarity: euclidean}
+            genre: {type: token}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: knn, $db: test, collectionUUID: {$uuid: *uKnn}, index: s, path: v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 3}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}
+          - {_id: 2, $vectorSearchScore: 0.3333333432674408}
+          - {_id: 3, $vectorSearchScore: 0.20000000298023224}
+          ns: test.knn
+        ok: 1
+
+- id: vector.search-index.filter-uses-search-mapping
+  title: Filters on a search index need the field indexed for the value type (token for strings)
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/query/util/MappingCompatibilityValidator.java:36 # supportsFilter false -> "token"
+  - src/main/java/com/xgen/mongot/index/query/SearchQueryTimeMappingChecks.java:227
+  tags: [protocol, error, replication]
+  setup: *knnSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: knn, $db: test, collectionUUID: {$uuid: *uKnn}, index: s, path: v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 3, filter: {genre: drama}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}
+          - {_id: 3, $vectorSearchScore: 0.20000000298023224}
+          ns: test.knn
+        ok: 1
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: knn, $db: test, collectionUUID: {$uuid: *uKnn}, index: s, path: v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 3, filter: {title: x}}
+    expect:
+      reply: {ok: 0, errmsg: "Path 'title' needs to be indexed as token"}
+
+- id: vector.search-index.explain
+  title: Explain of a vectorSearch over a search index
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/DeprecatedVectorSearchCommand.java # addMetadataIfExplain, determinePopulateCursor
+  tags: [protocol, replication, golden]
+  setup: *knnSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: knn, $db: test, collectionUUID: {$uuid: *uKnn}, index: s, path: v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 1, explain: {verbosity: queryPlanner}}
+    expect:
+      reply:
+        explain: {$$golden: true}         # search-index plan shape
+        ok: 1

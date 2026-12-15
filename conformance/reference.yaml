@@ -1,0 +1,20 @@
+# The images the conformance suite and the benchmarks compare against. Update all fields together,
+# then run the stability gate again (chapter 17).
+mongot:
+  sourceRepo: https://github.com/mongodb/mongot
+  commit: FILL                 # the mongot commit the official image was built from
+  officialImage:
+    name: mongodb/mongodb-community-search
+    tag: latest
+    digests:
+      linux/amd64: sha256:4eab2db5e2516124ca1a0d7cd28cc7061ac331e05f352a9e99f943c0baba8812   # created 2026-11-20
+      linux/arm64: sha256:5d900df73573b6117450762860b7c47f615e550bceda3d39271282e56752a0fc
+  patchedImage:
+    # Built by `runner build-reference`: check out `commit`, apply patches/test-overrides.patch,
+    # build the tarball with `bazel build //deploy:mongot-community-local-docker` (as
+    # community-quick-start/docker_up.sh does), and package it with an image definition whose
+    # entrypoint, user and paths match officialImage, plus the label below.
+    label: conformance.test-overrides=1
+mongod:
+  image: mongodb/mongodb-community-server
+  versions: [FILL]             # the version in community-quick-start at `commit`, plus the current release

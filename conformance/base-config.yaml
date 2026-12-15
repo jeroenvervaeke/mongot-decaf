@@ -1,0 +1,37 @@
+# mongot config every scenario starts from. Scenario `setup.mongot.config` is deep-merged over it.
+# <placeholders> are filled in by the runner: ports are free ports, paths are per-run temp dirs.
+#
+# Shape taken from community-quick-start/mongot.conf, with two corrections that the parser forces:
+# - Authentication to mongod is mandatory. MongoConnectionConfig.validateOnlyOneAuthType fails
+#   bootstrap with `"syncSource" Exactly one authentication mechanism must be used (x509 or scram)`
+#   when neither scramAuth nor x509 is set. Before every scenario the runner creates the user
+#   `mongotUser` with role `searchCoordinator` on `admin` (see deploy/community-resources/
+#   config.default.yml) and writes its password to <passwordFile> with mode 0600, because
+#   SecretsParser rejects files readable by group or other.
+# - `readPreference` is not a field of `syncSource.replicaSet` (it is only warned about and
+#   ignored there). It lives in `syncSource.replicationReader`.
+# scramAuth.tls defaults to `enabled: false` for hostAndPort sources (ScramConfig.java), and the
+# gRPC server has TLS disabled.
+syncSource:
+  replicaSet:
+    hostAndPort: <proxySeedList>   # list of the proxy ports, one per replica set member
+    scramAuth:
+      username: "mongotUser"
+      passwordFile: "<passwordFile>"
+      authSource: "admin"
+  replicationReader:
+    readPreference: primary
+storage:
+  dataPath: "<dataDir>"
+server:
+  grpc:
+    address: "127.0.0.1:<grpcPort>"
+    tls:
+      mode: "disabled"
+metrics:
+  enabled: true
+  address: "127.0.0.1:<metricsPort>"
+healthCheck:
+  address: "127.0.0.1:<healthPort>"
+logging:
+  verbosity: INFO

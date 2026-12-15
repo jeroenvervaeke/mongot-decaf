@@ -1,0 +1,1489 @@
+# Query features, part C: highlight, stored source, returnScope, embeddedDocuments,
+# scoreDetails, tracking, concurrent and explain.
+#
+# Line comments of the form `path:line` are relative to src/main/java/com/xgen/mongot/.
+# The `items` fixture is the same as in 07a. The `orders` fixture holds embedded documents.
+area: query
+description: >
+  Highlights, returnStoredSource with include, exclude and full stored source, returnScope and
+  embeddedDocuments (scores, scoped sort, stored embedded source), scoreDetails, tracking,
+  concurrent and explain verbosities.
+scenarios:
+
+  # ---------------------------------------------------------------------------------------------
+  # Highlight
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.highlight.basic
+    title: highlight returns $searchHighlights for each result
+    source:
+      - src/main/java/com/xgen/mongot/index/query/highlights/UnresolvedHighlight.java
+      - src/main/java/com/xgen/mongot/index/SearchHighlight.java
+      - src/main/java/com/xgen/mongot/index/SearchHighlightText.java
+    tags: [golden]
+    setup: &items_setup
+      mongod: &items_mongod
+        topology: replicaSet
+        collections:
+          - &items_coll
+            ns: test.items
+            uuid: "c0ffee07-0000-4000-8000-000000000001"
+            docs:
+              - { _id: 1, n: 1, title: "red apple pie", genre: "dessert", price: 3.5, qty: 10, d: { $date: { $numberLong: "1577836800000" } }, flag: true, tags: [ "sweet", "baked" ] }
+              - { _id: 2, n: 2, title: "green apple", genre: "fruit", price: 1.25, qty: 20, d: { $date: { $numberLong: "1609459200000" } }, flag: false }
+              - { _id: 3, n: 3, title: "banana bread", genre: "dessert", price: 4.0, qty: 5, d: { $date: { $numberLong: "1640995200000" } }, tags: [ "baked" ] }
+              - { _id: 4, n: 4, title: "cherry", genre: "fruit", price: 2.0, qty: 0, d: { $date: { $numberLong: "1685577600000" } } }
+              - { _id: 5, n: 5, title: "apple cider", genre: "drink", price: 6.75, d: { $date: { $numberLong: "1704067200000" } } }
+              - { _id: 6, n: 6, title: "orange juice", genre: "drink", price: 3.0, qty: 15 }
+              - { _id: 7, n: 7, title: "plain water" }
+              - { _id: 8, n: 8, title: "apple apple apple", genre: "fruit", price: 0.5, qty: 30, d: { $date: { $numberLong: "1577750400000" } }, tags: [ "sweet" ] }
+      indexes:
+        - &items_idx
+          ns: test.items
+          name: default
+          type: search
+          definition:
+            mappings:
+              dynamic: false
+              fields:
+                title: { type: string }
+                genre: [ { type: token }, { type: string } ]
+                n: { type: number }
+                price: { type: number }
+                qty: { type: number, representation: int64 }
+                d: { type: date }
+                flag: { type: boolean }
+                tags: { type: token }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: &items_env { search: items, $db: test, collectionUUID: { $uuid: "c0ffee07-0000-4000-8000-000000000001" } }
+            query: { text: { path: title, query: apple, score: { constant: { value: 1 } } }, highlight: { path: title }, sort: { n: 1 } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # index/SearchResult.java:38 field order _id, $searchScore, $searchHighlights, ..., $searchSortValues
+                - { _id: 1, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 2.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 5.0 } }
+                - { _id: 8, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 8.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+
+  - id: query.highlight.shape
+    title: Each highlight has score, path and texts with hit and text parts
+    source:
+      - src/main/java/com/xgen/mongot/index/SearchHighlight.java
+      - src/main/java/com/xgen/mongot/index/SearchHighlightText.java
+    tags: [golden]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { text: { path: title, query: cider, score: { constant: { value: 1 } } }, highlight: { path: title } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - _id: 5
+                  $searchScore: 1.0
+                  $searchHighlights:
+                    - score: { $$golden: true }
+                      path: title                                   # index/SearchHighlight.java:17 a plain field path encodes as a string
+                      texts:                                        # index/SearchHighlightText.java:21 types hit and text
+                        - { value: "apple ", type: text }
+                        - { value: "cider", type: hit }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.highlight.max-num-passages
+    title: maxNumPassages limits the number of passages per document
+    source:
+      - src/main/java/com/xgen/mongot/index/query/highlights/UnresolvedHighlight.java
+    tags: [golden]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { text: { path: title, query: apple, score: { constant: { value: 1 } } }, highlight: { path: title, maxNumPassages: 1 }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 2.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 5.0 } }
+                - { _id: 8, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 8.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+
+  - id: query.highlight.max-chars-to-examine
+    title: maxCharsToExamine limits how much of each field is examined
+    source:
+      - src/main/java/com/xgen/mongot/index/query/highlights/UnresolvedHighlight.java
+    tags: [golden]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { text: { path: title, query: apple, score: { constant: { value: 1 } } }, highlight: { path: title, maxCharsToExamine: 6 }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 2.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 5.0 } }
+                - { _id: 8, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 8.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+
+  - id: query.highlight.path-list
+    title: highlight.path accepts a list and returns highlights for each path
+    source:
+      - src/main/java/com/xgen/mongot/index/query/highlights/UnresolvedHighlight.java
+    tags: [golden]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { text: { path: [ title, genre ], query: [ apple, fruit ], score: { constant: { value: 1 } } }, highlight: { path: [ title, genre ] }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 2.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 5.0 } }
+                - { _id: 8, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 8.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "5" } } } }
+            ok: 1
+
+  - id: query.highlight.path-not-in-query
+    title: Highlighting a path the query does not search returns an empty highlight list
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/highlights/HighlightResolver.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 2 }, highlight: { path: title } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { _id: 2, $searchScore: 1.0, $searchHighlights: [] } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.highlight.multi-path
+    title: Highlighting a multi analyzer path reports the path as a value and multi document
+    source:
+      - src/main/java/com/xgen/mongot/index/SearchHighlight.java
+    tags: [golden]
+    setup:
+      mongod: { topology: replicaSet, collections: [ *items_coll ] }
+      indexes:
+        - ns: test.items
+          name: default
+          type: search
+          definition:
+            mappings:
+              dynamic: false
+              fields:
+                n: { type: number }
+                title: { type: string, multi: { kw: { type: string, analyzer: lucene.keyword } } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { text: { path: { value: title, multi: kw }, query: "green apple", score: { constant: { value: 1 } } }, highlight: { path: { value: title, multi: kw } } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - _id: 2
+                  $searchScore: 1.0
+                  $searchHighlights:
+                    - { score: { $$golden: true }, path: { value: title, multi: kw }, texts: [ { value: "green apple", type: hit } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.highlight.dynamic-wildcard
+    title: A wildcard highlight path on a dynamic index highlights every matching string field
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/highlights/HighlightResolver.java
+    tags: [golden]
+    setup:
+      mongod: { topology: replicaSet, collections: [ *items_coll ] }
+      indexes:
+        - { ns: test.items, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { text: { path: { wildcard: "*" }, query: fruit, score: { constant: { value: 1 } } }, highlight: { path: { wildcard: "*" } }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 2, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 2.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 4.0 } }
+                - { _id: 8, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 8.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.highlight.on-getmore
+    title: Highlights are computed for documents returned by getMore
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchBatchProducer.java
+    tags: [golden, protocol]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, cursorOptions: { batchSize: 2 }, query: { text: { path: title, query: apple, score: { constant: { value: 1 } } }, highlight: { path: title }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $$ne: { $numberLong: "0" } }
+              ns: test.items
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 2.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+        capture: { cid: reply.cursor.id }
+      - client:
+          stream: s1
+          method: search
+          send: { getMore: { $$ref: cid }, collection: items, $db: test }
+        expect:
+          reply:
+            cursor:
+              id: { $$type: long }
+              ns: test.items
+              nextBatch:
+                - { _id: 5, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 5.0 } }
+                - { _id: 8, $searchScore: 1.0, $searchHighlights: { $$golden: true }, $searchSortValues: { _0: 8.0 } }
+            ok: 1
+
+  - id: query.highlight.error.store-false
+    title: Highlighting a string field with store false fails
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQueryTimeMappingChecks.java
+    tags: [error]
+    setup:
+      mongod: { topology: replicaSet, collections: [ *items_coll ] }
+      indexes:
+        - { ns: test.items, name: default, type: search, definition: { mappings: { dynamic: false, fields: { title: { type: string, store: false } } } } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { text: { path: title, query: apple }, highlight: { path: title } } }
+        expect:
+          reply: { ok: 0, errmsg: "Highlights can not be generated for path:title. Index definition specifies store:false" }   # index/query/SearchQueryTimeMappingChecks.java:54
+
+  - id: query.highlight.error.not-indexed
+    title: Highlighting a path that is not indexed as a string fails
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQueryTimeMappingChecks.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { text: { path: title, query: apple }, highlight: { path: tags } } }
+        expect:
+          reply: { ok: 0, errmsg: "Highlights cannot be generated. Path: \"tags\" is not stored statically or dynamically indexed." }   # index/query/SearchQueryTimeMappingChecks.java:60
+
+  - id: query.highlight.error.max-num-passages-zero
+    title: highlight.maxNumPassages must be positive
+    source:
+      - src/main/java/com/xgen/mongot/index/query/highlights/UnresolvedHighlight.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { text: { path: title, query: apple }, highlight: { path: title, maxNumPassages: 0 } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"highlight.maxNumPassages\" must be positive" }   # index/query/highlights/UnresolvedHighlight.java:29
+
+  - id: query.highlight.error.max-chars-negative
+    title: highlight.maxCharsToExamine must be positive
+    source:
+      - src/main/java/com/xgen/mongot/index/query/highlights/UnresolvedHighlight.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { text: { path: title, query: apple }, highlight: { path: title, maxCharsToExamine: -1 } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"highlight.maxCharsToExamine\" must be positive" }
+
+  - id: query.highlight.error.missing-path
+    title: highlight.path is required
+    source:
+      - src/main/java/com/xgen/mongot/index/query/highlights/UnresolvedHighlight.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { text: { path: title, query: apple }, highlight: { maxNumPassages: 2 } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"highlight.path\" is required" }
+
+  - id: query.highlight.error.unknown-field
+    title: Unknown highlight options are listed with the expected options
+    source:
+      - src/main/java/com/xgen/mongot/index/query/highlights/UnresolvedHighlight.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { text: { path: title, query: apple }, highlight: { path: title, fragmentSize: 10 } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"highlight\" unrecognized field \"fragmentSize\". Expected fields are: maxCharsToExamine, maxNumPassages, path" }
+
+  - id: query.highlight.error.vectorsearch-operator
+    title: The vectorSearch operator inside $search rejects highlight
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQuery.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { vectorSearch: { path: v, queryVector: [ 1.0 ], numCandidates: 10, limit: 2 }, highlight: { path: title } } }
+        expect:
+          reply: { ok: 0, errmsg: "Highlighting is not supported with the 'vectorSearch' operator." }   # index/query/SearchQuery.java:356
+
+  # ---------------------------------------------------------------------------------------------
+  # Stored source
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.stored.include
+    title: returnStoredSource with an include list returns the included fields and _id under storedSource, without a top-level _id
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/StoredSourceDefinition.java
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchBatchProducer.java
+      - src/main/java/com/xgen/mongot/index/SearchResult.java
+    tags: []
+    setup: &stored_include_setup
+      mongod: { topology: replicaSet, collections: [ *items_coll ] }
+      indexes:
+        - { <<: *items_idx, definition: { mappings: { dynamic: false, fields: { n: { type: number }, title: { type: string } } }, storedSource: { include: [ title, n ] } } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { range: { path: n, lte: 2 }, returnStoredSource: true, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # index/lucene/LuceneSearchBatchProducer.java:571 _id is only emitted when there is no stored source
+                - { $searchScore: 1.0, storedSource: { _id: 1, n: 1, title: "red apple pie" }, $searchSortValues: { _0: 1.0 } }
+                - { $searchScore: 1.0, storedSource: { _id: 2, n: 2, title: "green apple" }, $searchSortValues: { _0: 2.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+
+  - id: query.stored.not-requested
+    title: Without returnStoredSource, an index with stored source still returns _id only
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQuery.java
+    tags: []
+    setup: *stored_include_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 2 }, returnStoredSource: false } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { _id: 2, $searchScore: 1.0 } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.stored.exclude
+    title: An exclude list stores every field except the excluded ones
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/StoredSourceDefinition.java
+    tags: []
+    setup:
+      mongod: { topology: replicaSet, collections: [ *items_coll ] }
+      indexes:
+        - { <<: *items_idx, definition: { mappings: { dynamic: false, fields: { n: { type: number } } }, storedSource: { exclude: [ title, d, tags, flag ] } } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { range: { path: n, gte: 6, lte: 7 }, returnStoredSource: true, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { $searchScore: 1.0, storedSource: { _id: 6, n: 6, genre: "drink", price: 3.0, qty: 15 }, $searchSortValues: { _0: 6.0 } }
+                - { $searchScore: 1.0, storedSource: { _id: 7, n: 7 }, $searchSortValues: { _0: 7.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+
+  - id: query.stored.all
+    title: storedSource true stores and returns the whole document
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/StoredSourceDefinition.java
+    tags: []
+    setup:
+      mongod: { topology: replicaSet, collections: [ *items_coll ] }
+      indexes:
+        - { <<: *items_idx, definition: { mappings: { dynamic: false, fields: { n: { type: number } } }, storedSource: true } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1 }, returnStoredSource: true } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - $searchScore: 1.0
+                  storedSource: { _id: 1, n: 1, title: "red apple pie", genre: "dessert", price: 3.5, qty: 10, d: { $date: { $numberLong: "1577836800000" } }, flag: true, tags: [ "sweet", "baked" ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.stored.nested-include
+    title: Including a dotted path stores only that subfield of the parent document
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/StoredSourceDefinition.java
+    tags: []
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.people
+            uuid: "c0ffee07-0000-4000-8000-000000000004"
+            docs:
+              - { _id: 1, n: 1, address: { city: "Gent", zip: "9000", geo: { lat: 51.05 } }, name: "An" }
+      indexes:
+        - { ns: test.people, name: default, type: search, definition: { mappings: { dynamic: false, fields: { n: { type: number } } }, storedSource: { include: [ address.city ] } } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { search: people, $db: test, collectionUUID: { $uuid: "c0ffee07-0000-4000-8000-000000000004" }, query: { equals: { path: n, value: 1 }, returnStoredSource: true } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.people, nextBatch: [ { $searchScore: 1.0, storedSource: { _id: 1, address: { city: "Gent" } } } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.stored.follows-updates
+    title: Stored source reflects later updates from the change stream
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchBatchProducer.java
+    tags: [replication]
+    setup: *stored_include_setup
+    steps:
+      - mongod: { update: { ns: test.items, filter: { _id: 2 }, update: { $set: { title: "green apple tart" } } } }
+      - wait:
+          until:
+            client: { stream: w, method: search, send: { <<: *items_env, query: { text: { path: title, query: tart } } } }
+            expect: { reply: { cursor: { nextBatch: { $$len: 1 }, id: { $$any: true }, ns: test.items }, vars: { $$any: true }, ok: 1 } }
+          timeoutMs: 30000
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 2 }, returnStoredSource: true } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { $searchScore: 1.0, storedSource: { _id: 2, n: 2, title: "green apple tart" } } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.stored.with-sequence-token
+    title: Stored source results also carry sequence tokens when requested
+    source:
+      - src/main/java/com/xgen/mongot/index/SearchResult.java
+    tags: []
+    setup: *stored_include_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, cursorOptions: { requiresSearchSequenceToken: true }, query: { equals: { path: n, value: 2 }, returnStoredSource: true, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch: [ { $searchScore: 1.0, storedSource: { _id: 2, n: 2, title: "green apple" }, $searchSortValues: { _0: 2.0 }, $searchSequenceToken: { $$type: string } } ]
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.stored.error.not-configured
+    title: returnStoredSource true on an index without stored source fails
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchIndexReader.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, returnStoredSource: true } }
+        expect:
+          reply: { ok: 0, errmsg: "storedSource is not configured for this index. For queries on 'embeddedDocument' fields with 'storedSource', the 'returnScope' option must be populated" }   # index/lucene/LuceneSearchIndexReader.java:297
+
+  - id: query.stored.error.not-boolean
+    title: returnStoredSource must be a boolean
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQuery.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, returnStoredSource: "true" } }
+        expect:
+          reply: { ok: 0, errmsg: "\"returnStoredSource\" must be a boolean" }
+
+  # ---------------------------------------------------------------------------------------------
+  # embeddedDocuments and returnScope
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.embedded.match-within-one-element
+    title: An embeddedDocument compound matches only when one array element satisfies every clause
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/EmbeddedDocumentQueryFactory.java
+    tags: []
+    setup: &orders_setup
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.orders
+            uuid: "c0ffee07-0000-4000-8000-000000000005"
+            docs:
+              - { _id: 1, n: 1, customer: "ann", items: [ { sku: "a", qty: 2, price: 1.0 }, { sku: "b", qty: 4, price: 2.0 } ] }
+              - { _id: 2, n: 2, customer: "bob", items: [ { sku: "a", qty: 1, price: 1.0 } ] }
+              - { _id: 3, n: 3, customer: "cat", items: [ { sku: "c", qty: 10, price: 5.0 }, { sku: "a", qty: 6, price: 1.0 }, { sku: "b", qty: 2, price: 2.0 } ] }
+              - { _id: 4, n: 4, customer: "dan", items: [] }
+      indexes:
+        - ns: test.orders
+          name: default
+          type: search
+          definition:
+            mappings:
+              dynamic: false
+              fields:
+                n: { type: number }
+                customer: { type: token }
+                items:
+                  type: embeddedDocuments
+                  dynamic: false
+                  fields:
+                    sku: { type: token }
+                    qty: { type: number }
+                    price: { type: number }
+                  storedSource: { include: [ sku, qty ] }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: &orders_env { search: orders, $db: test, collectionUUID: { $uuid: "c0ffee07-0000-4000-8000-000000000005" } }
+            query:
+              embeddedDocument:
+                path: items
+                operator:
+                  compound:
+                    filter:
+                      - { equals: { path: items.sku, value: a } }
+                      - { range: { path: items.qty, gte: 5 } }
+              sort: { n: 1 }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.orders
+              nextBatch: [ { _id: 3, $searchScore: 0.0, $searchSortValues: { _0: 3.0 } } ]   # doc 1 has sku a only with qty 2
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.embedded.default-score-sums-children
+    title: Without a score option, embeddedDocument sums the scores of the matching children
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/EmbeddedDocumentQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/scores/EmbeddedScore.java
+    tags: []
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *orders_env, query: { embeddedDocument: { path: items, operator: { range: { path: items.qty, gte: 0 } } } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.orders
+              nextBatch:   # index/lucene/query/EmbeddedDocumentQueryFactory.java:122 default aggregate is sum (ScoreMode.Total)
+                - { _id: 3, $searchScore: 3.0 }
+                - { _id: 1, $searchScore: 2.0 }
+                - { _id: 2, $searchScore: 1.0 }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.embedded.score-sum
+    title: embedded aggregate sum adds the child function scores
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/EmbeddedScore.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EmbeddedDocumentQueryFactory.java
+    tags: []
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *orders_env
+            query:
+              embeddedDocument:
+                path: items
+                operator: { range: { path: items.qty, gte: 0, score: { function: { path: items.qty } } } }
+                score: { embedded: { aggregate: sum } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.orders
+              nextBatch:
+                - { _id: 3, $searchScore: 18.0 }
+                - { _id: 1, $searchScore: 6.0 }
+                - { _id: 2, $searchScore: 1.0 }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.embedded.score-maximum
+    title: embedded aggregate maximum keeps the best child score
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/EmbeddedDocumentQueryFactory.java
+    tags: []
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *orders_env
+            query:
+              embeddedDocument:
+                path: items
+                operator: { range: { path: items.qty, gte: 0, score: { function: { path: items.qty } } } }
+                score: { embedded: { aggregate: maximum } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.orders
+              nextBatch:
+                - { _id: 3, $searchScore: 10.0 }
+                - { _id: 1, $searchScore: 4.0 }
+                - { _id: 2, $searchScore: 1.0 }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.embedded.score-minimum
+    title: embedded aggregate minimum keeps the worst child score
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/EmbeddedDocumentQueryFactory.java
+    tags: []
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *orders_env
+            query:
+              embeddedDocument:
+                path: items
+                operator: { range: { path: items.qty, gte: 0, score: { function: { path: items.qty } } } }
+                score: { embedded: { aggregate: minimum } }
+              sort: { s: { $meta: searchScore }, n: 1 }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.orders
+              nextBatch:
+                - { _id: 1, $searchScore: 2.0, $searchSortValues: { _0: 2.0, _1: 1.0 } }
+                - { _id: 3, $searchScore: 2.0, $searchSortValues: { _0: 2.0, _1: 3.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 1.0, _1: 2.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.embedded.score-mean
+    title: embedded aggregate mean averages the child scores
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/EmbeddedDocumentQueryFactory.java
+    tags: []
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *orders_env
+            query:
+              embeddedDocument:
+                path: items
+                operator: { range: { path: items.qty, gte: 0, score: { function: { path: items.qty } } } }
+                score: { embedded: { aggregate: mean } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.orders
+              nextBatch:
+                - { _id: 3, $searchScore: 6.0 }
+                - { _id: 1, $searchScore: 3.0 }
+                - { _id: 2, $searchScore: 1.0 }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.embedded.outer-score
+    title: embedded.outerScore is applied to the aggregated score
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+    tags: []
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *orders_env
+            query:
+              embeddedDocument:
+                path: items
+                operator: { range: { path: items.qty, gte: 0, score: { function: { path: items.qty } } } }
+                score: { embedded: { aggregate: sum, outerScore: { boost: { value: 2 } } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.orders
+              nextBatch:   # index/lucene/query/LuceneQueryScorer.java:59 outerScore scores the join query
+                - { _id: 3, $searchScore: 36.0 }
+                - { _id: 1, $searchScore: 12.0 }
+                - { _id: 2, $searchScore: 2.0 }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.embedded.plain-score-on-operator
+    title: A constant score on embeddedDocument replaces the aggregated score
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+    tags: []
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *orders_env, query: { embeddedDocument: { path: items, operator: { equals: { path: items.sku, value: b } }, score: { constant: { value: 7 } } }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.orders
+              nextBatch:
+                - { _id: 1, $searchScore: 7.0, $searchSortValues: { _0: 1.0 } }
+                - { _id: 3, $searchScore: 7.0, $searchSortValues: { _0: 3.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+
+  - id: query.embedded.scoped-sort
+    title: An embeddedDocument-scoped sort orders root documents by a child field
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributor.java
+      - src/main/java/com/xgen/mongot/featureflag/dynamic/DynamicFeatureFlags.java
+    tags: []
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *orders_env, query: { embeddedDocument: { path: items, operator: { range: { path: items.qty, gte: 0 } } }, sort: { items.qty: { order: -1, embeddedDocument: { path: items } }, n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.orders
+              # Descending selects the largest child value: 10, 4, 1. The scoped sort value's BSON
+              # encoding is not pinned by the code read here, so it is left open.
+              nextBatch:
+                - { _id: 3, $searchScore: 3.0, $searchSortValues: { _0: { $$any: true }, _1: 3.0 } }
+                - { _id: 1, $searchScore: 2.0, $searchSortValues: { _0: { $$any: true }, _1: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $$any: true }, _1: 2.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.embedded.return-scope
+    title: returnScope returns the matching embedded documents with their stored source and root _id
+    source:
+      - src/main/java/com/xgen/mongot/index/query/ReturnScope.java
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchBatchProducer.java
+      - src/main/java/com/xgen/mongot/index/SearchResult.java
+    tags: []
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *orders_env, query: { equals: { path: items.sku, value: a }, returnScope: { path: items }, returnStoredSource: true, sort: { items.qty: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.orders
+              nextBatch:   # index/lucene/LuceneSearchBatchProducer.java:579 $searchRootDocumentId is set with returnScope and stored source
+                - { $searchScore: 1.0, storedSource: { sku: "a", qty: 1 }, $searchSortValues: { _0: 1.0 }, $searchRootDocumentId: 2 }
+                - { $searchScore: 1.0, storedSource: { sku: "a", qty: 2 }, $searchSortValues: { _0: 2.0 }, $searchRootDocumentId: 1 }
+                - { $searchScore: 1.0, storedSource: { sku: "a", qty: 6 }, $searchSortValues: { _0: 6.0 }, $searchRootDocumentId: 3 }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.embedded.return-scope-count
+    title: With returnScope, count counts embedded documents rather than root documents
+    source:
+      - src/main/java/com/xgen/mongot/index/query/ReturnScope.java
+    tags: []
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *orders_env, optimizationFlags: { omitSearchDocumentResults: true }, query: { range: { path: items.qty, gte: 0 }, returnScope: { path: items }, returnStoredSource: true, count: { type: total } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.orders, nextBatch: [] }
+            vars: { SEARCH_META: { count: { total: { $numberLong: "6" } } } }
+            ok: 1
+
+  - id: query.embedded.error.return-scope-needs-stored-source-flag
+    title: returnScope requires returnStoredSource true
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQuery.java
+    tags: [error]
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *orders_env, query: { equals: { path: items.sku, value: a }, returnScope: { path: items } } }
+        expect:
+          reply: { ok: 0, errmsg: "Set returnStoredSource to true if returnScope is non-empty" }   # index/query/SearchQuery.java:378
+
+  - id: query.embedded.error.return-scope-without-stored-source
+    title: returnScope on an embeddedDocuments field without stored source fails
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributor.java
+    tags: [error]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.orders
+            uuid: "c0ffee07-0000-4000-8000-000000000005"
+            docs:
+              - { _id: 1, n: 1, items: [ { sku: "a", qty: 2 } ] }
+      indexes:
+        - { ns: test.orders, name: default, type: search, definition: { mappings: { dynamic: false, fields: { items: { type: embeddedDocuments, fields: { sku: { type: token } } } } } } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *orders_env, query: { equals: { path: items.sku, value: a }, returnScope: { path: items }, returnStoredSource: true } }
+        expect:
+          reply: { ok: 0, errmsg: "returnScope path 'items' must be indexed as embeddedDocument with a non-empty storedSource definition" }   # index/lucene/query/LuceneSearchQueryFactoryDistributor.java:791
+
+  - id: query.embedded.error.return-scope-path-outside
+    title: Operator paths must be under returnScope.path
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/OperatorEmbeddedRootValidator.java
+    tags: [error]
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *orders_env, query: { equals: { path: customer, value: ann }, returnScope: { path: items }, returnStoredSource: true } }
+        expect:
+          reply: { ok: 0, errmsg: "equals operator path 'customer' must be a descendant of returnScope.path 'items'" }   # index/query/operators/OperatorEmbeddedRootValidator.java:22
+
+  - id: query.embedded.error.return-scope-sort-not-sortable
+    title: A sort field under returnScope that is not sortable names the scope
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java
+    tags: [error]
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *orders_env, query: { equals: { path: items.sku, value: a }, returnScope: { path: items }, returnStoredSource: true, sort: { items.color: 1 } } }
+        expect:
+          reply: { ok: 0, errmsg: "Field items.color under return scope items is not indexed as sortable" }   # index/lucene/query/sort/LuceneSortFactory.java:104
+
+  - id: query.embedded.error.scoped-sort-with-return-scope
+    title: An embeddedDocument-scoped sort cannot be combined with returnScope
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQuery.java
+    tags: [error]
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *orders_env, query: { equals: { path: items.sku, value: a }, returnScope: { path: items }, returnStoredSource: true, sort: { items.qty: { order: 1, embeddedDocument: { path: items } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"sort.items.qty.embeddedDocument\" cannot be used with returnScope" }   # index/query/SearchQuery.java:130
+
+  - id: query.embedded.error.scoped-sort-scope-not-embedded
+    title: The scope of a scoped sort must be an embeddedDocuments field
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributor.java
+    tags: [error]
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *orders_env, query: { exists: { path: n }, sort: { customer.x: { order: 1, embeddedDocument: { path: customer } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "Sort scope 'customer' must be indexed as embeddedDocuments" }   # index/lucene/query/LuceneSearchQueryFactoryDistributor.java:536
+
+  - id: query.embedded.error.scoped-sort-field-not-sortable
+    title: A scoped sort field must have a sortable type under the scope
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributor.java
+    tags: [error]
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *orders_env, query: { exists: { path: n }, sort: { items.color: { order: 1, embeddedDocument: { path: items } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "embeddedDocument-scoped sort supports number, date, token, boolean, uuid, and objectId; field 'items.color' is not indexed as sortable under scope 'items'" }   # index/lucene/query/LuceneSearchQueryFactoryDistributor.java:565
+
+  - id: query.embedded.error.child-not-subfield
+    title: An operator inside embeddedDocument must use paths under the embedded path
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EmbeddedDocumentOperator.java
+    tags: [error]
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *orders_env, query: { embeddedDocument: { path: items, operator: { equals: { path: customer, value: ann } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"embeddedDocument\" customer is not a subfield of items" }   # index/query/operators/EmbeddedDocumentOperator.java:51
+
+  - id: query.embedded.error.path-not-embedded
+    title: embeddedDocument on a path that is not embeddedDocuments fails at query time
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/EmbeddedDocumentQueryFactory.java
+    tags: [error]
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *orders_env, query: { embeddedDocument: { path: customer, operator: { equals: { path: customer.x, value: ann } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "embeddedDocument requires path 'customer' to be indexed as 'embeddedDocuments'" }   # index/lucene/query/EmbeddedDocumentQueryFactory.java:71
+
+  - id: query.embedded.error.all-documents-not-allowed
+    title: The facet default operator is not allowed inside embeddedDocument
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/OperatorEmbeddedRootValidator.java
+    tags: [error]
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *orders_env, query: { embeddedDocument: { path: items, operator: { moreLikeThis: { like: { sku: "a" } } } } } }
+        expect:
+          reply: { ok: 0, errmsg: { $$regex: "^(\"embeddedDocument\" .*|Operator: moreLikeThis not allowed in embeddedDocument operator)$" } }   # index/query/operators/OperatorEmbeddedRootValidator.java:70; the subfield check in EmbeddedDocumentOperator may fire first depending on how moreLikeThis reports its paths
+
+  - id: query.embedded.error.bad-aggregate
+    title: embedded.aggregate accepts only maximum, mean, minimum and sum
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/EmbeddedScore.java
+    tags: [error]
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *orders_env, query: { embeddedDocument: { path: items, operator: { equals: { path: items.sku, value: a } }, score: { embedded: { aggregate: median } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"embeddedDocument.score.embedded.aggregate\" must be one of [maximum, mean, minimum, sum]" }
+
+  - id: query.embedded.error.embedded-in-outer-score
+    title: outerScore cannot itself be an embedded score
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/EmbeddedScore.java
+    tags: [error]
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *orders_env
+            query:
+              embeddedDocument:
+                path: items
+                operator: { equals: { path: items.sku, value: a } }
+                score: { embedded: { aggregate: minimum, outerScore: { embedded: { aggregate: minimum, outerScore: { constant: { value: 1.0 } } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"embeddedDocument.score.embedded.outerScore\" one of [boost, constant, function] must be present" }
+
+  - id: query.embedded.error.return-scope-path-required
+    title: returnScope.path is required
+    source:
+      - src/main/java/com/xgen/mongot/index/query/ReturnScope.java
+    tags: [error]
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *orders_env, query: { equals: { path: items.sku, value: a }, returnScope: {}, returnStoredSource: true } }
+        expect:
+          reply: { ok: 0, errmsg: "\"returnScope.path\" is required" }
+
+  # ---------------------------------------------------------------------------------------------
+  # scoreDetails, tracking, concurrent, searchNodePreference
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.score-details.constant
+    title: scoreDetails adds $searchScoreDetails to each result
+    source:
+      - src/main/java/com/xgen/mongot/index/ScoreDetails.java
+      - src/main/java/com/xgen/mongot/index/SearchResult.java
+    tags: [golden]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 2, score: { constant: { value: 3 } } }, scoreDetails: true } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - _id: 2
+                  $searchScore: 3.0
+                  $searchScoreDetails: { value: 3.0, description: { $$golden: true }, details: { $$golden: true } }   # index/ScoreDetails.java:18 value, description, details
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.score-details.text
+    title: scoreDetails for a text query explains the relevance score
+    source:
+      - src/main/java/com/xgen/mongot/index/ScoreDetails.java
+    tags: [golden]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { text: { path: title, query: "apple pie" }, scoreDetails: true, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 1, $searchScore: { $$golden: true }, $searchScoreDetails: { $$golden: true }, $searchSortValues: { _0: 1.0 } }
+                - { _id: 2, $searchScore: { $$golden: true }, $searchScoreDetails: { $$golden: true }, $searchSortValues: { _0: 2.0 } }
+                - { _id: 5, $searchScore: { $$golden: true }, $searchScoreDetails: { $$golden: true }, $searchSortValues: { _0: 5.0 } }
+                - { _id: 8, $searchScore: { $$golden: true }, $searchScoreDetails: { $$golden: true }, $searchSortValues: { _0: 8.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+
+  - id: query.score-details.false
+    title: scoreDetails false adds nothing
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQuery.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 2 }, scoreDetails: false } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { _id: 2, $searchScore: 1.0 } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.score-details.error.not-boolean
+    title: scoreDetails must be a boolean
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQuery.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 2 }, scoreDetails: 1 } }
+        expect:
+          reply: { ok: 0, errmsg: "\"scoreDetails\" must be a boolean" }
+
+  - id: query.tracking.accepted
+    title: tracking.searchTerms is accepted and does not change the results
+    source:
+      - src/main/java/com/xgen/mongot/index/query/Tracking.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 2 }, tracking: { searchTerms: "green apple" } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { _id: 2, $searchScore: 1.0 } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.tracking.error.not-string
+    title: tracking.searchTerms must be a string
+    source:
+      - src/main/java/com/xgen/mongot/index/query/Tracking.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 2 }, tracking: { searchTerms: 1 } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"tracking.searchTerms\" must be a string" }
+
+  - id: query.tracking.error.missing
+    title: tracking.searchTerms is required
+    source:
+      - src/main/java/com/xgen/mongot/index/query/Tracking.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 2 }, tracking: {} } }
+        expect:
+          reply: { ok: 0, errmsg: "\"tracking.searchTerms\" is required" }
+
+  - id: query.tracking.error.unknown-field
+    title: Unknown fields in tracking are rejected
+    source:
+      - src/main/java/com/xgen/mongot/index/query/Tracking.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 2 }, tracking: { searchTerms: foo, other: bar } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"tracking\" unrecognized field \"other\". Expected fields are: searchTerms" }
+
+  - id: query.tracking.error.vectorsearch-operator
+    title: The vectorSearch operator inside $search rejects tracking
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQuery.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { vectorSearch: { path: v, queryVector: [ 1.0 ], numCandidates: 10, limit: 2 }, tracking: { searchTerms: x } } }
+        expect:
+          reply: { ok: 0, errmsg: "Term tracking is not supported with the 'vectorSearch' operator." }   # index/query/SearchQuery.java:361
+
+  - id: query.concurrent.no-effect
+    title: concurrent true returns the same results (concurrent search is off in community)
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQuery.java
+      - src/main/java/com/xgen/mongot/index/lucene/config/LuceneConfig.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { range: { path: n, lte: 3 }, concurrent: true, sort: { n: -1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.concurrent.error.not-boolean
+    title: concurrent must be a boolean
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQuery.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 2 }, concurrent: "yes" } }
+        expect:
+          reply: { ok: 0, errmsg: "\"concurrent\" must be a boolean" }
+
+  - id: query.node-preference.accepted
+    title: searchNodePreference with a key is accepted and ignored
+    source:
+      - src/main/java/com/xgen/mongot/index/query/Query.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 2 }, searchNodePreference: { key: "user-42", extra: 1 } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { _id: 2, $searchScore: 1.0 } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.node-preference.error.missing-key
+    title: searchNodePreference.key is required
+    source:
+      - src/main/java/com/xgen/mongot/index/query/Query.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 2 }, searchNodePreference: {} } }
+        expect:
+          reply: { ok: 0, errmsg: "\"searchNodePreference.key\" is required" }
+
+  - id: query.node-preference.error.empty-key
+    title: searchNodePreference.key cannot be empty
+    source:
+      - src/main/java/com/xgen/mongot/index/query/Query.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 2 }, searchNodePreference: { key: "" } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"searchNodePreference.key\" cannot be empty" }
+
+  # ---------------------------------------------------------------------------------------------
+  # Explain
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.explain.query-planner
+    title: explain at queryPlanner returns only explain and ok, without a cursor or vars
+    source:
+      - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java
+      - src/main/java/com/xgen/mongot/server/command/search/definition/request/ExplainDefinition.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/SearchExplainInformation.java
+    tags: [protocol, golden]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, explain: { verbosity: queryPlanner }, query: { range: { path: n, lte: 3 } } }
+        expect:
+          reply:
+            # server/command/search/SearchCommand.java:715 queryPlanner never populates the cursor.
+            # metadata carries mongot version and host name, which differ between implementations,
+            # so only the query plan is compared.
+            explain: { $$partial: { query: { $$golden: true } } }
+            ok: 1
+
+  - id: query.explain.execution-stats
+    title: explain at executionStats also returns the cursor and vars on mongod 8.1 or later
+    source:
+      - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/tracing/Explain.java
+    tags: [protocol]
+    setup:
+      <<: *items_setup
+      mongod: { <<: *items_mongod, minVersion: "8.1" }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, explain: { verbosity: executionStats }, query: { range: { path: n, lte: 2 }, sort: { n: 1 } } }
+        expect:
+          # server/command/search/SearchCommand.java:722 the cursor is populated when the mongod
+          # version is 8.1.0 or later, or unknown. This assumes the replica set runs 8.1 or later.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            # Execution statistics contain timings, so only the presence of the query section is checked.
+            explain: { $$partial: { query: { $$type: object } } }
+            ok: 1
+
+  - id: query.explain.all-plans-execution
+    title: explain at allPlansExecution behaves like executionStats for the reply shape
+    source:
+      - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java
+    tags: [protocol]
+    setup:
+      <<: *items_setup
+      mongod: { <<: *items_mongod, minVersion: "8.1" }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, explain: { verbosity: allPlansExecution }, query: { equals: { path: n, value: 2 } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { _id: 2, $searchScore: 1.0 } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            explain: { $$partial: { query: { $$type: object } } }
+            ok: 1
+
+  - id: query.explain.facet-collectors
+    title: Explaining a facet query reports a collectors section
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/SearchExplainInformation.java
+    tags: [protocol]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, explain: { verbosity: executionStats }, query: { facet: { facets: { g: { type: string, path: genre } } } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: { $$len: 8 } }
+            vars: { $$any: true }
+            explain: { $$partial: { collectors: { $$type: object } } }   # index/lucene/explain/information/SearchExplainInformation.java:43
+            ok: 1
+
+  - id: query.explain.highlight-section
+    title: Explaining a highlighted query reports a highlight section
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/SearchExplainInformation.java
+    tags: [protocol]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, explain: { verbosity: executionStats }, query: { text: { path: title, query: cider }, highlight: { path: title } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: { $$len: 1 } }
+            vars: { $$any: true }
+            explain: { $$partial: { highlight: { $$type: object } } }   # index/lucene/explain/information/SearchExplainInformation.java:64
+            ok: 1
+
+  - id: query.explain.function-score-plan
+    title: The queryPlanner plan of a function-scored query matches the Java mongot
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/FunctionScoreQuerySpec.java
+    tags: [golden]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, explain: { verbosity: queryPlanner }, query: { range: { path: n, lte: 3, score: { function: { multiply: [ { path: n }, { constant: 2 } ] } } } } }
+        expect:
+          reply:
+            explain: { $$partial: { query: { $$golden: true } } }
+            ok: 1
+
+  - id: query.explain.error.bad-verbosity
+    title: An unknown explain verbosity is rejected
+    source:
+      - src/main/java/com/xgen/mongot/server/command/search/definition/request/ExplainDefinition.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, explain: { verbosity: everything }, query: { equals: { path: n, value: 2 } } }
+        expect:
+          # The command-level parse error is raised by SearchCommand's factory
+          # (server/command/search/SearchCommand.java:783); how the stream reports it is covered by
+          # the protocol scenarios, so only the message text is checked here.
+          reply: { ok: 0, errmsg: { $$contains: "must be one of [allPlansExecution, executionStats, queryPlanner]" } }

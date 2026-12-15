@@ -1,0 +1,1850 @@
+# Vector search: index definitions and $vectorSearch queries over pre-computed vectors.
+# Auto-embedding scenarios are in 09-vector-autoembed.yaml (split to keep each file readable).
+#
+# Conventions used in this file:
+# - All source paths are relative to src/main/java/com/xgen/mongot/ unless they start with src/.
+# - Index management goes through `method: manage` (manageSearchIndex). Parse errors come back as
+#   { ok: 0, errmsg } without a code: AbstractManageSearchIndexCommandFactory.java:34 turns the
+#   BsonParseException into an IllegalArgumentException and ManageSearchIndexUnaryCallHandler
+#   answers with MessageUtils.createErrorBody (server/message/MessageUtils.java:62).
+# - Parse error messages are `"<path>" <description>` (util/bson/parser/BsonParseException.java:32).
+#   The definition is parsed in the context of `userCommand.indexes[i]` because NamedSearchIndex
+#   reuses its own parser context for the definition
+#   (server/command/management/definition/common/NamedSearchIndex.java:53).
+# - $vectorSearch errors come back as { ok: 0, errmsg } without a code
+#   (server/command/search/VectorSearchCommand.java:295, server/grpc/ServerCallHandler.java:274).
+#   The command is parsed from the root, so paths have no prefix (`"limit" must be positive`).
+# - Scores: $vectorSearchScore is a float widened to double (index/VectorSearchResult.java:39).
+#   Lucene similarities, computed in float:
+#     euclidean   1 / (1 + squaredDistance)
+#     dotProduct  max((1 + dot) / 2, 0)
+#     cosine      vectors are L2-normalized, then dotProduct (index/lucene/util/VectorSearchUtil.java)
+#     int8 dot    0.5 + dot / (dims * 2^15)
+#     bit         (bits - hamming) / bits (index/lucene/util/VectorSearchUtil.java:28)
+#   Datasets are chosen so every score is exactly representable or a single float rounding:
+#     1/(1+2) = 0.33333334f = 0.3333333432674408, 1/(1+4) = 0.2f = 0.20000000298023224.
+# - Results are ordered by score descending; no scenario relies on the order of tied scores.
+area: vector
+description: Vector index definitions, validation errors and $vectorSearch query semantics.
+scenarios:
+
+  # ---------------------------------------------------------------------------------------------
+  # Index definitions: valid shapes
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.definition.create.minimal
+  title: A vector index with one vector field is created and reported back with its id and name
+  source:
+  - src/main/java/com/xgen/mongot/server/command/management/aic/AicCreateSearchIndexesCommand.java
+  - src/main/java/com/xgen/mongot/server/command/management/definition/CreateSearchIndexesCommandDefinition.java
+  - src/main/java/com/xgen/mongot/server/command/management/definition/common/NamedSearchIndexId.java
+  tags: [protocol]
+  setup: &defSetup
+    mongod:
+      collections:
+      - ns: test.defs
+        uuid: &uDefs "09000000-0000-4000-8000-0000000000d0"
+        docs: []
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes:
+          - name: v
+            type: vectorSearch
+            definition:
+              fields:
+              - {type: vector, path: v, numDimensions: 2, similarity: euclidean}
+    expect:
+      reply:
+        ok: 1
+        indexesCreated: [{id: {$$regex: "^[0-9a-f]{24}$"}, name: v}]
+  - wait: {index: {ns: test.defs, name: v, status: READY}, timeoutMs: 30000}
+
+- id: vector.definition.create.all-options
+  title: Every documented vector field option and top-level option is accepted together
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorFieldSpecification.java
+  - src/main/java/com/xgen/mongot/server/command/management/definition/common/UserVectorIndexDefinition.java
+  - src/main/java/com/xgen/mongot/server/command/management/definition/common/UserIndexDefinition.java
+  tags: [protocol]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes:
+          - name: full
+            type: vectorSearch
+            definition:
+              numPartitions: 2
+              storedSource: {include: [title]}
+              fields:
+              - type: vector
+                path: v
+                numDimensions: 16
+                similarity: cosine
+                quantization: scalar
+                indexingMethod: hnsw
+                hnswOptions: {maxEdges: 64, numEdgeCandidates: 3200}
+              - {type: vector, path: w, numDimensions: 8, similarity: euclidean, quantization: binary}
+              - {type: vector, path: x, numDimensions: 8192, similarity: dotProduct, indexingMethod: flat}
+              - {type: filter, path: genre}
+    expect:
+      reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: full}]}
+  - wait: {index: {ns: test.defs, name: full, status: READY}, timeoutMs: 30000}
+
+- id: vector.definition.create.bounds-inclusive
+  title: numDimensions 1 and the smallest hnswOptions are accepted (bounds are inclusive)
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorFieldSpecification.java # NUM_DIMENSIONS Range.of(1, 8192), HnswOptions ranges
+  tags: [protocol]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes:
+          - name: small
+            type: vectorSearch
+            definition:
+              fields:
+              - {type: vector, path: v, numDimensions: 1, similarity: euclidean, hnswOptions: {maxEdges: 16, numEdgeCandidates: 100}}
+    expect:
+      reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: small}]}
+
+- id: vector.definition.create.idempotent
+  title: Creating the same name with an equivalent definition succeeds and returns the existing id
+  source:
+  - src/main/java/com/xgen/mongot/server/command/management/aic/AicCreateSearchIndexesCommand.java # existing id reused, NamedSearchIndexId built from existingEntriesByName
+  - src/main/java/com/xgen/mongot/server/command/management/util/IndexMapper.java # areEquivalent compares fields, numPartitions, indexNamespace
+  tags: [protocol]
+  setup: *defSetup
+  steps:
+  - client: &createV2
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes:
+          - name: v
+            type: vectorSearch
+            definition:
+              fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean}]
+    expect:
+      reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: v}]}
+    capture: {firstId: reply.indexesCreated.0.id}
+  - client: *createV2
+    expect:
+      reply: {ok: 1, indexesCreated: [{id: {$$ref: firstId}, name: v}]}
+
+- id: vector.definition.create.conflict
+  title: Creating an existing name with a different definition fails with IndexAlreadyExists
+  source:
+  - src/main/java/com/xgen/mongot/server/command/management/aic/AicCreateSearchIndexesCommand.java # indexExistsWithDifferentDefinitionError
+  tags: [protocol, error]
+  setup: *defSetup
+  steps:
+  - client: *createV2
+    expect:
+      reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: v}]}
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes:
+          - name: v
+            type: vectorSearch
+            definition:
+              fields: [{type: vector, path: v, numDimensions: 3, similarity: euclidean}]
+    expect:
+      reply:
+        ok: 0
+        code: 68
+        codeName: IndexAlreadyExists
+        errmsg: "Index v already exists with a different definition. Drop it first if needed."
+
+- id: vector.definition.unknown-top-level-key-ignored
+  title: An unknown key at the top level of a vector definition is ignored
+  source:
+  - src/main/java/com/xgen/mongot/server/command/management/definition/common/NamedSearchIndex.java:53 # definition parser built without disallowUnknownFields and never closed
+  tags: [protocol]
+  note: >
+    Recorded as current behaviour. The definition parser is not closed, so unknown top-level keys
+    are not reported. A Rust port has to accept them too.
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes:
+          - name: v
+            type: vectorSearch
+            definition:
+              bogus: 1
+              fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean}]
+    expect:
+      reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: v}]}
+
+- id: vector.definition.empty-fields
+  title: An empty fields array (behaviour recorded from the Java mongot)
+  source:
+  - src/main/java/com/xgen/mongot/server/command/management/definition/common/UserVectorIndexDefinition.java # FIELDS has no mustNotBeEmpty
+  tags: [protocol, golden]
+  note: >
+    Ambiguous in code: the user-facing parser has no mustNotBeEmpty on fields, while the test
+    fixture src/test/unit/resources/index/definition/vector-index-deserialization.json lists "no
+    fields" as invalid for the internal definition. The reply is a golden until the intended
+    behaviour is decided.
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {fields: []}}]
+    expect:
+      reply: {$$golden: true}         # exact golden; the outcome is not derivable from code alone
+
+  # ---------------------------------------------------------------------------------------------
+  # Index definitions: validation errors
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.definition.error.num-dimensions-zero
+  title: numDimensions 0 is below the lower bound
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorFieldSpecification.java # NUM_DIMENSIONS mustBeWithinBounds(Range.of(1, 8192))
+  - src/main/java/com/xgen/mongot/util/bson/parser/NumericField.java:75
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {fields: [{type: vector, path: v, numDimensions: 0, similarity: euclidean}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields[0].numDimensions\" must be within bounds [1..8192]"}
+
+- id: vector.definition.error.num-dimensions-too-large
+  title: numDimensions 8193 is above the upper bound
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorFieldSpecification.java # MAX_DIMENSIONS = 8192
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {fields: [{type: vector, path: v, numDimensions: 8193, similarity: euclidean}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields[0].numDimensions\" must be within bounds [1..8192]"}
+
+- id: vector.definition.error.num-dimensions-missing
+  title: numDimensions is required for a vector field
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorFieldSpecification.java # NUM_DIMENSIONS .required()
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {fields: [{type: vector, path: v, similarity: euclidean}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields[0].numDimensions\" is required"}
+
+- id: vector.definition.error.num-dimensions-wrong-type
+  title: numDimensions given as a string is a type error
+  source:
+  - src/main/java/com/xgen/mongot/util/bson/parser/BsonParseContext.java:71 # "must be a <type>"
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {fields: [{type: vector, path: v, numDimensions: "2", similarity: euclidean}]}}]
+    expect:
+      reply:
+        ok: 0
+            # The type description string comes from NumericField; only the stable prefix is checked.
+        errmsg: {$$regex: "^\"userCommand\\.indexes\\[0\\]\\.fields\\[0\\]\\.numDimensions\" must be a "}
+
+- id: vector.definition.error.similarity-unknown
+  title: An unknown similarity lists the accepted values in sorted order
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorFieldSpecification.java # SIMILARITY enumField(VectorSimilarity).asCamelCase()
+  - src/main/java/com/xgen/mongot/util/bson/parser/EnumField.java:254
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: crossProduct}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields[0].similarity\" must be one of [cosine, dotProduct, euclidean]"}
+
+- id: vector.definition.error.similarity-missing
+  title: similarity is required for a vector field
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorFieldSpecification.java # SIMILARITY .required()
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {fields: [{type: vector, path: v, numDimensions: 2}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields[0].similarity\" is required"}
+
+- id: vector.definition.error.quantization-unknown
+  title: An unknown quantization lists none, scalar and binary
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorFieldSpecification.java # QUANTIZATION enumField(VectorQuantization)
+  - src/main/java/com/xgen/mongot/index/definition/quantization/VectorQuantization.java
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {fields: [{type: vector, path: v, numDimensions: 8, similarity: euclidean, quantization: pq}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields[0].quantization\" must be one of [binary, none, scalar]"}
+
+- id: vector.definition.error.binary-dimensions-not-multiple-of-8
+  title: Binary quantization requires numDimensions to be a multiple of 8
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorFieldSpecification.java:251
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {fields: [{type: vector, path: v, numDimensions: 12, similarity: euclidean, quantization: binary}]}}]
+    expect:
+          # The message is raised on the field document context, so the path stops at fields[0].
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields[0]\" numDimensions 12 must be a multiple of 8 for binary quantization"}
+
+- id: vector.definition.error.field-type-unknown
+  title: An unknown field type lists the accepted field types
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorIndexFieldDefinition.java # TYPE enumField(Type).asCamelCase()
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {fields: [{type: knnVector, path: v, numDimensions: 2, similarity: euclidean}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields[0].type\" must be one of [autoEmbed, embeddedDocuments, filter, text, vector]"}
+
+- id: vector.definition.error.field-type-missing
+  title: Every field needs a type
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorIndexFieldDefinition.java # TYPE .required()
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {fields: [{path: v, numDimensions: 2, similarity: euclidean}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields[0].type\" is required"}
+
+- id: vector.definition.error.path-missing
+  title: Every field needs a path
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorIndexFieldDefinition.java # PATH .required()
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {fields: [type: filter]}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields[0].path\" is required"}
+
+- id: vector.definition.error.fields-missing
+  title: A vector definition needs a fields array
+  source:
+  - src/main/java/com/xgen/mongot/server/command/management/definition/common/UserVectorIndexDefinition.java # FIELDS required
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {numPartitions: 1}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields\" is required"}
+
+- id: vector.definition.error.duplicate-vector-and-filter-path
+  title: A vector field and a filter field may not share a path
+  source:
+  - src/main/java/com/xgen/mongot/server/command/management/definition/common/UserVectorIndexDefinition.java:35
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes:
+          - name: v
+            type: vectorSearch
+            definition:
+              fields:
+              - {type: vector, path: v, numDimensions: 2, similarity: euclidean}
+              - {type: filter, path: v}
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields\" Vector and filter fields should have distinct paths"}
+
+- id: vector.definition.error.duplicate-filter-path
+  title: Two filter fields may not share a path
+  source:
+  - src/main/java/com/xgen/mongot/server/command/management/definition/common/UserVectorIndexDefinition.java:35
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes:
+          - name: v
+            type: vectorSearch
+            definition:
+              fields:
+              - {type: vector, path: v, numDimensions: 2, similarity: euclidean}
+              - {type: filter, path: genre}
+              - {type: filter, path: genre}
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields\" Vector and filter fields should have distinct paths"}
+
+- id: vector.definition.error.vector-field-unknown-key
+  title: An unknown key in a vector field lists the keys the vector field accepts
+  source:
+  - src/main/java/com/xgen/mongot/server/command/management/definition/common/UserVectorIndexDefinition.java # FIELDS disallowUnknownFields
+  - src/main/java/com/xgen/mongot/util/bson/parser/BsonParseContext.java:80
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean, dims: 2}]}}]
+    expect:
+      reply:
+        ok: 0
+        errmsg: "\"userCommand.indexes[0].fields[0]\" unrecognized field \"dims\". Expected fields are: engine, hnswOptions, indexingMethod, numDimensions, path, quantization, similarity, type"
+
+- id: vector.definition.error.filter-field-extra-key
+  title: A filter field accepts only type and path
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorIndexFilterFieldDefinition.java
+  - src/main/java/com/xgen/mongot/util/bson/parser/BsonParseContext.java:80
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes:
+          - name: v
+            type: vectorSearch
+            definition:
+              fields:
+              - {type: vector, path: v, numDimensions: 2, similarity: euclidean}
+              - {type: filter, path: genre, numDimensions: 2}
+    expect:
+      reply:
+        ok: 0
+        errmsg: "\"userCommand.indexes[0].fields[1]\" unrecognized field \"numDimensions\". Expected fields are: path, type"
+
+- id: vector.definition.error.max-edges-low
+  title: hnswOptions.maxEdges below 16 is rejected
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorFieldSpecification.java # MAX_EDGES Range.of(DEFAULT_MAX_EDGES, MAXIMUM_MAX_EDGES)
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean, hnswOptions: {maxEdges: 15}}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields[0].hnswOptions.maxEdges\" must be within bounds [16..64]"}
+
+- id: vector.definition.error.max-edges-high
+  title: hnswOptions.maxEdges above 64 is rejected
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorFieldSpecification.java
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean, hnswOptions: {maxEdges: 65}}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields[0].hnswOptions.maxEdges\" must be within bounds [16..64]"}
+
+- id: vector.definition.error.num-edge-candidates-low
+  title: hnswOptions.numEdgeCandidates below 100 is rejected
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorFieldSpecification.java # NUM_EDGE_CANDIDATES Range.of(100, 3200)
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean, hnswOptions: {numEdgeCandidates: 99}}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields[0].hnswOptions.numEdgeCandidates\" must be within bounds [100..3200]"}
+
+- id: vector.definition.error.num-edge-candidates-high
+  title: hnswOptions.numEdgeCandidates above 3200 is rejected
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorFieldSpecification.java
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean, hnswOptions: {numEdgeCandidates: 3201}}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields[0].hnswOptions.numEdgeCandidates\" must be within bounds [100..3200]"}
+
+- id: vector.definition.error.hnsw-options-unknown-key
+  title: hnswOptions rejects unknown keys
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorFieldSpecification.java # HNSW_OPTIONS disallowUnknownFields
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean, hnswOptions: {m: 16}}]}}]
+    expect:
+      reply:
+        ok: 0
+        errmsg: "\"userCommand.indexes[0].fields[0].hnswOptions\" unrecognized field \"m\". Expected fields are: maxEdges, numEdgeCandidates"
+
+- id: vector.definition.error.flat-with-hnsw-options
+  title: hnswOptions are only allowed with indexingMethod hnsw
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorFieldSpecification.java:229
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean, indexingMethod: flat, hnswOptions: {maxEdges: 32}}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields[0]\" hnswOptions is only supported with \"indexingMethod: hnsw\"."}
+
+- id: vector.definition.error.indexing-method-unknown
+  title: An unknown indexingMethod lists flat and hnsw
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorFieldSpecification.java # INDEXING_ALGORITHM enumField(AlgorithmType)
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean, indexingMethod: ivf}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields[0].indexingMethod\" must be one of [flat, hnsw]"}
+
+- id: vector.definition.error.stored-source-true
+  title: storedSource true is rejected for vector indexes
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorIndexDefinition.java:158 # Check.checkArg, an IllegalArgumentException
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {storedSource: true, fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "storedSource: true is not supported for vector indexes. Accepted values are include, exclude, or false."}
+
+- id: vector.definition.error.num-partitions
+  title: numPartitions must be a power of two up to 64
+  source:
+  - src/main/java/com/xgen/mongot/server/command/management/definition/common/UserIndexDefinition.java:37
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes: [{name: v, type: vectorSearch, definition: {numPartitions: 3, fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].numPartitions\" numPartitions 3 must be of 1, 2, 4, 8, 16, 32, or 64."}
+
+- id: vector.definition.error.mixed-engines
+  title: Mixing a custom-engine vector field with a Lucene vector field is rejected
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorIndexDefinition.java:162 # Check.checkArg on validateVectorEngines
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes:
+          - name: v
+            type: vectorSearch
+            definition:
+              fields:
+              - {type: vector, path: v, numDimensions: 2, similarity: euclidean, engine: custom}
+              - {type: vector, path: w, numDimensions: 2, similarity: euclidean}
+    expect:
+      reply: {ok: 0, errmsg: "vector fields must all use the same engine, and a vectorlite index has exactly one vector field"}
+
+- id: vector.definition.error.two-custom-engine-fields
+  title: A custom-engine index supports exactly one vector field
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorIndexDefinition.java:162
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes:
+          - name: v
+            type: vectorSearch
+            definition:
+              fields:
+              - {type: vector, path: v, numDimensions: 2, similarity: euclidean, engine: custom}
+              - {type: vector, path: w, numDimensions: 2, similarity: euclidean, engine: custom}
+    expect:
+      reply: {ok: 0, errmsg: "vector fields must all use the same engine, and a vectorlite index has exactly one vector field"}
+
+- id: vector.definition.error.nested-root-unmatched
+  title: A nestedRoot with no vector field under it fails as CommandFailed
+  source:
+  - src/main/java/com/xgen/mongot/config/util/Invariants.java:132
+  - src/main/java/com/xgen/mongot/server/command/management/aic/AicCreateSearchIndexesCommand.java # InvalidIndexDefinitionException -> Errors.COMMAND_FAILED
+  tags: [error]
+  setup: *defSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: defs
+        collectionUUID: {$uuid: *uDefs}
+        $db: test
+        userCommand:
+          createSearchIndexes: defs
+          indexes:
+          - name: v
+            type: vectorSearch
+            definition:
+              nestedRoot: sections
+              fields: [{type: vector, path: other.v, numDimensions: 2, similarity: euclidean}]
+    expect:
+      reply:
+        ok: 0
+        code: 125
+        codeName: CommandFailed
+        errmsg: "nestedRoot \"sections\" does not match any vector field path in the index definition"
+
+  # ---------------------------------------------------------------------------------------------
+  # Queries: exact search with hand-computed scores (float vectors)
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.query.exact.euclidean
+  title: Exact euclidean search scores every document with 1/(1+d^2), best first
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchCommand.java
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java
+  - src/main/java/com/xgen/mongot/index/VectorSearchResult.java
+  - src/main/java/com/xgen/mongot/cursor/serialization/MongotCursorBatch.java
+  tags: [protocol, replication]
+  setup: &eucSetup
+    mongod:
+      collections:
+      - ns: test.euc
+        uuid: &uEuc "09000000-0000-4000-8000-000000000001"
+        docs:
+        - _id: 1
+          v: [1.0, 0.0]
+          genre: drama
+          year: 2000
+          rating: 7.5
+          active: true
+          released: {$date: {$numberLong: "946684800000"}}               # 2000-01-01
+          owner: {$oid: "000000000000000000000001"}
+          uid: {$binary: {base64: "AAAAAAAAQACAAAAAAAAAAQ==", subType: "04"}}
+          tags: [x, y]
+          title: one
+        - _id: 2
+          v: [0.0, 1.0]
+          genre: comedy
+          year: {$numberLong: "2010"}
+          rating: 6.0
+          active: false
+          released: {$date: {$numberLong: "1262304000000"}}              # 2010-01-01
+          owner: {$oid: "000000000000000000000002"}
+          tags: [y]
+          note:
+          title: two
+        - _id: 3
+          v: [-1.0, 0.0]
+          genre: drama
+          year: 2020
+          rating: 9.0
+          active: true
+          released: {$date: {$numberLong: "1577836800000"}}              # 2020-01-01
+          owner: {$oid: "000000000000000000000003"}
+          tags: []
+          title: three
+        - _id: 4
+          v: [2.0, 0.0]
+          genre: horror
+          year: 1990
+          rating: 5.5
+          active: false
+          released: {$date: {$numberLong: "631152000000"}}               # 1990-01-01
+          uid: {$binary: {base64: "AAAAAAAAQACAAAAAAAAABA==", subType: "04"}}
+          tags: [z]
+          title: four
+    indexes:
+    - ns: test.euc
+      name: v
+      type: vectorSearch
+      definition:
+        storedSource: {include: [title, genre]}
+        fields:
+        - {type: vector, path: v, numDimensions: 2, similarity: euclidean}
+        - {type: filter, path: genre}
+        - {type: filter, path: year}
+        - {type: filter, path: rating}
+        - {type: filter, path: active}
+        - {type: filter, path: released}
+        - {type: filter, path: owner}
+        - {type: filter, path: uid}
+        - {type: filter, path: tags}
+        - {type: filter, path: note}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 4, exact: true}
+    expect:
+      reply: &eucAll
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}                           # d^2 = 0
+          - {_id: 4, $vectorSearchScore: 0.5}                           # d^2 = 1
+          - {_id: 2, $vectorSearchScore: 0.3333333432674408}            # d^2 = 2
+          - {_id: 3, $vectorSearchScore: 0.20000000298023224}           # d^2 = 4
+          ns: test.euc
+        ok: 1
+
+- id: vector.query.exact.limit-truncates
+  title: limit keeps only the best results
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/ExactVectorSearchCriteria.java
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 2, exact: true}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}
+          - {_id: 4, $vectorSearchScore: 0.5}
+          ns: test.euc
+        ok: 1
+
+- id: vector.query.exact.limit-above-doc-count
+  title: A limit larger than the collection returns every indexed document
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/ExactVectorSearchCriteria.java
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 100, exact: true}
+    expect:
+      reply: *eucAll
+
+- id: vector.query.exact.float32-bindata-query
+  title: A float32 BSON vector queryVector behaves like the equivalent array
+  source:
+  - src/main/java/com/xgen/mongot/util/bson/Vector.java:85
+  - src/main/java/com/xgen/mongot/util/bson/BsonVectorParser.java # 0x27 float32 header, padding 0, little-endian floats
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send:
+        vectorSearch: euc
+        $db: test
+        collectionUUID: {$uuid: *uEuc}
+        index: v
+        path: v
+        queryVector: {$binary: {base64: "JwAAAIA/AAAAAA==", subType: "09"}}           # float32 [1, 0]
+        limit: 4
+        exact: true
+    expect:
+      reply: *eucAll
+
+- id: vector.query.exact.float32-bindata-documents
+  title: Documents that store float32 BSON vectors are indexed like arrays
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/document/single/IndexableFieldFactory.java
+  - src/main/java/com/xgen/mongot/util/bson/BsonVectorParser.java
+  tags: [protocol, replication]
+  setup:
+    mongod:
+      collections:
+      - ns: test.f32
+        uuid: &uF32 "09000000-0000-4000-8000-000000000002"
+        docs:
+        - {_id: 1, v: {$binary: {base64: "JwAAAIA/AAAAAA==", subType: "09"}}}               # [1, 0]
+        - {_id: 2, v: {$binary: {base64: "JwAAAAAAAACAPw==", subType: "09"}}}               # [0, 1]
+        - {_id: 3, v: {$binary: {base64: "JwAAAIC/AAAAAA==", subType: "09"}}}               # [-1, 0]
+    indexes:
+    - ns: test.f32
+      name: v
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean}]}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: f32, $db: test, collectionUUID: {$uuid: *uF32}, index: v, path: v, queryVector: [1.0, 0.0], limit: 3, exact: true}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}
+          - {_id: 2, $vectorSearchScore: 0.3333333432674408}
+          - {_id: 3, $vectorSearchScore: 0.20000000298023224}
+          ns: test.f32
+        ok: 1
+
+- id: vector.query.exact.int-elements-in-query
+  title: Integer and long elements in queryVector are read as floats
+  source:
+  - src/main/java/com/xgen/mongot/util/bson/NativeVectorParser.java # parseElement accepts numeric BSON types
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1, $numberLong: "0"], limit: 4, exact: true}
+    expect:
+      reply: *eucAll
+
+- id: vector.query.exact.dot-product
+  title: Exact dotProduct search on unit vectors scores (1+dot)/2
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorSimilarity.java
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java
+  tags: [protocol, replication]
+  setup:
+    mongod:
+      collections:
+      - ns: test.dot
+        uuid: &uDot "09000000-0000-4000-8000-000000000003"
+        docs:
+        - {_id: 1, v: [1.0, 0.0]}
+        - {_id: 2, v: [0.0, 1.0]}
+        - {_id: 3, v: [-1.0, 0.0]}
+        - {_id: 4, v: [0.6, 0.8]}
+    indexes:
+    - ns: test.dot
+      name: v
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: dotProduct}]}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: dot, $db: test, collectionUUID: {$uuid: *uDot}, index: v, path: v, queryVector: [0.0, 1.0], limit: 2, exact: true}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 2, $vectorSearchScore: 1.0}                          # dot 1
+          - {_id: 4, $vectorSearchScore: 0.8999999761581421}           # dot 0.8f, (1 + 0.8f) / 2 in float
+          ns: test.dot
+        ok: 1
+  note: _id 1 and _id 3 both have dot 0 with [0, 1]; limit 2 keeps the tie out of the result.
+
+- id: vector.query.exact.dot-product-no-ties
+  title: Exact dotProduct search where the top results do not tie
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorSimilarity.java
+  tags: [protocol, replication]
+  setup:
+    mongod:
+      collections:
+      - ns: test.dot2
+        uuid: &uDot2 "09000000-0000-4000-8000-000000000004"
+        docs:
+        - {_id: 1, v: [1.0, 0.0]}
+        - {_id: 2, v: [0.0, 1.0]}
+        - {_id: 3, v: [-1.0, 0.0]}
+    indexes:
+    - ns: test.dot2
+      name: v
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: dotProduct}]}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: dot2, $db: test, collectionUUID: {$uuid: *uDot2}, index: v, path: v, queryVector: [1.0, 0.0], limit: 2, exact: true}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}           # dot 1
+          - {_id: 2, $vectorSearchScore: 0.5}           # dot 0
+          ns: test.dot2
+        ok: 1
+
+- id: vector.query.exact.cosine
+  title: Cosine ignores vector length; vectors are normalized before scoring
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/util/VectorSearchUtil.java # normalizeIfNeeded: COSINE becomes DOT_PRODUCT on normalized copies
+  - src/main/java/com/xgen/mongot/index/lucene/document/single/IndexableFieldFactory.java:559
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java:188
+  tags: [protocol, replication]
+  setup:
+    mongod:
+      collections:
+      - ns: test.cos
+        uuid: &uCos "09000000-0000-4000-8000-000000000005"
+        docs:
+        - {_id: 1, v: [2.0, 0.0]}
+        - {_id: 2, v: [0.0, 3.0]}
+        - {_id: 3, v: [-5.0, 0.0]}
+    indexes:
+    - ns: test.cos
+      name: v
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: cosine}]}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: cos, $db: test, collectionUUID: {$uuid: *uCos}, index: v, path: v, queryVector: [10.0, 0.0], limit: 2, exact: true}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}           # cos 1
+          - {_id: 2, $vectorSearchScore: 0.5}           # cos 0
+          ns: test.cos
+        ok: 1
+
+- id: vector.query.exact.cosine-zero-query
+  title: A zero query vector against a cosine field is rejected
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java:169
+  tags: [error, replication]
+  setup:
+    mongod:
+      collections:
+      - ns: test.cos
+        uuid: *uCos
+        docs: [{_id: 1, v: [2.0, 0.0]}]
+    indexes:
+    - ns: test.cos
+      name: v
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: cosine}]}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: cos, $db: test, collectionUUID: {$uuid: *uCos}, index: v, path: v, queryVector: [0.0, 0.0], limit: 1, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "Cosine similarity cannot be calculated against a zero vector."}
+
+- id: vector.query.exact.zero-query-euclidean
+  title: A zero query vector is fine for euclidean
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java:168 # the zero check applies to COSINE only
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [0.0, 0.0], limit: 1, exact: true, filter: {genre: comedy}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 2, $vectorSearchScore: 0.5}]           # d^2 = 1
+          ns: test.euc
+        ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # Queries: approximate search
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.query.approx.tiny-dataset
+  title: Approximate search on a tiny dataset finds the true nearest neighbours with exact scores
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/ApproximateVectorSearchCriteria.java
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java
+  tags: [protocol, replication]
+  note: HNSW on four documents visits every node, so the scores equal the exact ones.
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 4}
+    expect:
+      reply: *eucAll
+
+- id: vector.query.approx.auto-num-candidates
+  title: numCandidates may be omitted; it is derived from limit
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/ApproximateVectorSearchCriteria.java:104 # clamp(8 * limit, 100, 10000)
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 2}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}
+          - {_id: 4, $vectorSearchScore: 0.5}
+          ns: test.euc
+        ok: 1
+
+- id: vector.query.approx.limit-equals-num-candidates
+  title: limit equal to numCandidates is allowed
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/ApproximateVectorSearchCriteria.java:122
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], numCandidates: 1, limit: 1}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 1, $vectorSearchScore: 1.0}]
+          ns: test.euc
+        ok: 1
+
+- id: vector.query.approx.max-bounds
+  title: numCandidates 10000 with limit 10000 is the largest accepted request
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/VectorSearchCriteria.java # NUM_CANDIDATES Range.of(1, 10_000)
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], numCandidates: 10000, limit: 10000}
+    expect:
+      reply: *eucAll
+
+- id: vector.query.approx.auto-limit-10000
+  title: limit 10000 without numCandidates is accepted (auto mode upper bound is inclusive)
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/ApproximateVectorSearchCriteria.java:130
+  tags: [protocol, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 10000}
+    expect:
+      reply: *eucAll
+
+- id: vector.query.approx.flat-indexing
+  title: An index with indexingMethod flat answers approximate queries with exact scores
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorIndexingAlgorithm.java
+  tags: [protocol, replication]
+  setup:
+    mongod:
+      collections:
+      - ns: test.flat
+        uuid: &uFlat "09000000-0000-4000-8000-000000000006"
+        docs:
+        - {_id: 1, v: [1.0, 0.0]}
+        - {_id: 2, v: [0.0, 1.0]}
+        - {_id: 3, v: [-1.0, 0.0]}
+    indexes:
+    - ns: test.flat
+      name: v
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean, indexingMethod: flat}]}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: flat, $db: test, collectionUUID: {$uuid: *uFlat}, index: v, path: v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 3}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}
+          - {_id: 2, $vectorSearchScore: 0.3333333432674408}
+          - {_id: 3, $vectorSearchScore: 0.20000000298023224}
+          ns: test.flat
+        ok: 1
+
+- id: vector.query.approx.scalar-quantized
+  title: A scalar-quantized index returns the right order; scores come from the quantizer
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/quantization/VectorQuantization.java
+  tags: [protocol, replication, golden]
+  setup: &scalarSetup
+    mongod:
+      collections:
+      - ns: test.sq
+        uuid: &uSq "09000000-0000-4000-8000-000000000007"
+        docs:
+        - {_id: 1, v: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
+        - {_id: 2, v: [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
+        - {_id: 3, v: [0.9, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
+    indexes:
+    - ns: test.sq
+      name: v
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 8, similarity: euclidean, quantization: scalar}]}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: sq, $db: test, collectionUUID: {$uuid: *uSq}, index: v, path: v, queryVector: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], numCandidates: 10, limit: 3}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+                # Golden: scalar quantization makes the score depend on Lucene's quantizer state.
+          - {_id: 1, $vectorSearchScore: {$$golden: true}}
+          - {_id: 3, $vectorSearchScore: {$$golden: true}}
+          - {_id: 2, $vectorSearchScore: {$$golden: true}}
+          ns: test.sq
+        ok: 1
+
+- id: vector.query.exact.scalar-quantized
+  title: Exact search over a scalar-quantized index returns every document in order
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/query/custom/ExactVectorSearchQuery.java
+  tags: [protocol, replication, golden]
+  setup: *scalarSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: sq, $db: test, collectionUUID: {$uuid: *uSq}, index: v, path: v, queryVector: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], limit: 3, exact: true}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+                # Golden: whether exact search reads raw or quantized vectors decides the score.
+          - {_id: 1, $vectorSearchScore: {$$golden: true}}
+          - {_id: 3, $vectorSearchScore: {$$golden: true}}
+          - {_id: 2, $vectorSearchScore: {$$golden: true}}
+          ns: test.sq
+        ok: 1
+
+- id: vector.query.approx.binary-quantized
+  title: A binary-quantized float index returns the right order
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/quantization/VectorQuantization.java
+  - src/main/java/com/xgen/mongot/index/query/operators/ApproximateVectorSearchCriteria.java:104 # 16x auto numCandidates for binary
+  tags: [protocol, replication, golden]
+  setup:
+    mongod:
+      collections:
+      - ns: test.bq
+        uuid: &uBq "09000000-0000-4000-8000-000000000008"
+        docs:
+        - {_id: 1, v: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
+        - {_id: 2, v: [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0]}
+    indexes:
+    - ns: test.bq
+      name: v
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 8, similarity: euclidean, quantization: binary}]}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: bq, $db: test, collectionUUID: {$uuid: *uBq}, index: v, path: v, queryVector: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], limit: 2}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+                # Golden: binary quantization rescoring decides the exact score.
+          - {_id: 1, $vectorSearchScore: {$$golden: true}}
+          - {_id: 2, $vectorSearchScore: {$$golden: true}}
+          ns: test.bq
+        ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # Queries: int8 and bit BSON vectors
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.query.int8.euclidean
+  title: int8 BSON vectors in documents and query score with 1/(1+d^2)
+  source:
+  - src/main/java/com/xgen/mongot/util/bson/BsonVectorParser.java # 0x03 int8 header
+  - src/main/java/com/xgen/mongot/index/lucene/document/single/IndexableFieldFactory.java
+  tags: [protocol, replication]
+  setup:
+    mongod:
+      collections:
+      - ns: test.i8
+        uuid: &uI8 "09000000-0000-4000-8000-000000000009"
+        docs:
+        - {_id: 1, v: {$binary: {base64: "AwABAA==", subType: "09"}}}               # [1, 0]
+        - {_id: 2, v: {$binary: {base64: "AwAAAQ==", subType: "09"}}}               # [0, 1]
+        - {_id: 3, v: {$binary: {base64: "AwADAA==", subType: "09"}}}               # [3, 0]
+    indexes:
+    - ns: test.i8
+      name: v
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean}]}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: i8, $db: test, collectionUUID: {$uuid: *uI8}, index: v, path: v, queryVector: {$binary: {base64: "AwABAA==", subType: "09"}}, limit: 3, exact: true}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}                           # d^2 = 0
+          - {_id: 2, $vectorSearchScore: 0.3333333432674408}            # d^2 = 2
+          - {_id: 3, $vectorSearchScore: 0.20000000298023224}           # d^2 = 4
+          ns: test.i8
+        ok: 1
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: i8, $db: test, collectionUUID: {$uuid: *uI8}, index: v, path: v, queryVector: {$binary: {base64: "AwABAA==", subType: "09"}}, numCandidates: 10, limit: 1}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 1, $vectorSearchScore: 1.0}]
+          ns: test.i8
+        ok: 1
+
+- id: vector.query.int8.dot-product
+  title: int8 dotProduct scores 0.5 + dot / (dims * 2^15)
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorSimilarity.java
+  tags: [protocol, replication]
+  setup:
+    mongod:
+      collections:
+      - ns: test.i8dot
+        uuid: &uI8dot "09000000-0000-4000-8000-00000000000a"
+        docs:
+        - {_id: 1, v: {$binary: {base64: "AwABAA==", subType: "09"}}}               # [1, 0]
+        - {_id: 2, v: {$binary: {base64: "AwACAA==", subType: "09"}}}               # [2, 0]
+        - {_id: 3, v: {$binary: {base64: "AwAAAQ==", subType: "09"}}}               # [0, 1]
+        - {_id: 4, v: {$binary: {base64: "AwD/AA==", subType: "09"}}}               # [-1, 0]
+    indexes:
+    - ns: test.i8dot
+      name: v
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: dotProduct}]}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: i8dot, $db: test, collectionUUID: {$uuid: *uI8dot}, index: v, path: v, queryVector: {$binary: {base64: "AwABAA==", subType: "09"}}, limit: 4, exact: true}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 2, $vectorSearchScore: 0.500030517578125}            # 0.5 + 2/65536
+          - {_id: 1, $vectorSearchScore: 0.5000152587890625}           # 0.5 + 1/65536
+          - {_id: 3, $vectorSearchScore: 0.5}                          # 0.5 + 0
+          - {_id: 4, $vectorSearchScore: 0.4999847412109375}           # 0.5 - 1/65536
+          ns: test.i8dot
+        ok: 1
+
+- id: vector.query.int8.query-on-float-field
+  title: An int8 query against a float-indexed field matches nothing
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java:138 # TODO(CLOUDP-413841): dtype mismatch silently returns 0 results
+  tags: [protocol, replication]
+  note: Current behaviour recorded on purpose; the code marks it as a known gap.
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: {$binary: {base64: "AwABAA==", subType: "09"}}, limit: 4, exact: true}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.euc}
+        ok: 1
+
+- id: vector.query.bit.hamming
+  title: Bit vectors score (bits - hamming) / bits
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/util/VectorSearchUtil.java:28
+  - src/main/java/com/xgen/mongot/util/bson/BsonVectorParser.java # 0x10 bit header, padding in the low 3 bits of byte 2
+  tags: [protocol, replication]
+  setup: &bitSetup
+    mongod:
+      collections:
+      - ns: test.bits
+        uuid: &uBits "09000000-0000-4000-8000-00000000000b"
+        docs:
+        - {_id: 1, v: {$binary: {base64: "EACA", subType: "09"}}}               # 10000000
+        - {_id: 2, v: {$binary: {base64: "EACB", subType: "09"}}}               # 10000001
+        - {_id: 3, v: {$binary: {base64: "EAD/", subType: "09"}}}               # 11111111
+    indexes:
+    - ns: test.bits
+      name: v
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 8, similarity: euclidean}]}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: bits, $db: test, collectionUUID: {$uuid: *uBits}, index: v, path: v, queryVector: {$binary: {base64: "EACA", subType: "09"}}, limit: 3, exact: true}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}             # hamming 0
+          - {_id: 2, $vectorSearchScore: 0.875}           # hamming 1
+          - {_id: 3, $vectorSearchScore: 0.125}           # hamming 7
+          ns: test.bits
+        ok: 1
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: bits, $db: test, collectionUUID: {$uuid: *uBits}, index: v, path: v, queryVector: {$binary: {base64: "EACA", subType: "09"}}, numCandidates: 10, limit: 2}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}
+          - {_id: 2, $vectorSearchScore: 0.875}
+          ns: test.bits
+        ok: 1
+
+- id: vector.query.bit.padding-changes-dimensions
+  title: Bit vector padding reduces the dimension count, which then mismatches the index
+  source:
+  - src/main/java/com/xgen/mongot/util/bson/BitVector.java # numDimensions = bytes * 8 - padding
+  - src/main/java/com/xgen/mongot/index/query/VectorQueryTimeMappingChecks.java:35
+  tags: [error, replication]
+  setup: *bitSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: bits, $db: test, collectionUUID: {$uuid: *uBits}, index: v, path: v, queryVector: {$binary: {base64: "EASA", subType: "09"}}, limit: 1, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "vector field is indexed with 8 dimensions but queried with 4"}
+
+- id: vector.query.bit.non-euclidean-field
+  title: Bit query vectors need a euclidean field
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java:176
+  tags: [error, replication]
+  setup:
+    mongod:
+      collections:
+      - ns: test.bitdot
+        uuid: &uBitdot "09000000-0000-4000-8000-00000000000c"
+        docs: [{_id: 1, v: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}]
+    indexes:
+    - ns: test.bitdot
+      name: v
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 8, similarity: dotProduct}]}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: bitdot, $db: test, collectionUUID: {$uuid: *uBitdot}, index: v, path: v, queryVector: {$binary: {base64: "EACA", subType: "09"}}, limit: 1, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "Binary vectors can only be used with fields indexed with Euclidean similarity but indexed similarity is DOT_PRODUCT"}
+
+- id: vector.query.float16-rejected
+  title: float16 BSON query vectors are not supported by the Lucene engine
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java:183
+  - src/main/java/com/xgen/mongot/util/bson/BsonVectorParser.java # 0x25 float16 header
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: {$binary: {base64: "JQAAPAAA", subType: "09"}}, limit: 1, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "float16 query vectors are not supported by the Lucene engine"}
+
+- id: vector.query.bindata-wrong-subtype
+  title: A queryVector binData that is not subtype 9 is rejected
+  source:
+  - src/main/java/com/xgen/mongot/util/bson/BsonVectorParser.java:55
+  tags: [error, replication]
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: {$binary: {base64: "AQI=", subType: "00"}}, limit: 1, exact: true}
+    expect:
+      reply:
+        ok: 0
+            # BSONException is not a BsonParseException, so it reaches the generic handler with its own message.
+        errmsg: {$$contains: "BSON binary subtype should be vector(0x09) but got 0"}
+
+  # ---------------------------------------------------------------------------------------------
+  # Ingestion: documents that are silently skipped
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.ingest.skip-wrong-dimensions
+  title: A document whose vector has the wrong dimension count is skipped, the index stays STEADY
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/document/single/IndexableFieldFactory.java:506 # addKnnVectorField skips invalid vectors
+  tags: [replication]
+  setup:
+    mongod:
+      collections:
+      - ns: test.skip
+        uuid: &uSkip "09000000-0000-4000-8000-00000000000d"
+        docs:
+        - {_id: 1, v: [1.0, 0.0]}
+        - {_id: 2, v: [1.0, 0.0, 0.0]}
+        - {_id: 3, v: "not a vector"}
+        - {_id: 4}
+        - {_id: 5, v: [1.0, "x"]}
+    indexes:
+    - ns: test.skip
+      name: v
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean}]}
+  steps:
+  - wait: {index: {ns: test.skip, name: v, status: READY}, timeoutMs: 30000}
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: skip, $db: test, collectionUUID: {$uuid: *uSkip}, index: v, path: v, queryVector: [1.0, 0.0], limit: 10, exact: true}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 1, $vectorSearchScore: 1.0}]
+          ns: test.skip
+        ok: 1
+
+- id: vector.ingest.skip-zero-vector-cosine
+  title: A zero vector in a cosine field is not indexed
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/document/single/IndexableFieldFactory.java
+  tags: [replication]
+  setup:
+    mongod:
+      collections:
+      - ns: test.cos0
+        uuid: &uCos0 "09000000-0000-4000-8000-00000000000e"
+        docs:
+        - {_id: 1, v: [1.0, 0.0]}
+        - {_id: 2, v: [0.0, 0.0]}
+    indexes:
+    - ns: test.cos0
+      name: v
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: cosine}]}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: cos0, $db: test, collectionUUID: {$uuid: *uCos0}, index: v, path: v, queryVector: [1.0, 0.0], limit: 10, exact: true}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 1, $vectorSearchScore: 1.0}]
+          ns: test.cos0
+        ok: 1
+
+- id: vector.ingest.skip-bit-on-quantized-field
+  title: A bit vector in a quantized field is not indexed
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/document/single/IndexableFieldFactory.java # bit vectors require no quantization and euclidean
+  tags: [replication, golden]
+  setup:
+    mongod:
+      collections:
+      - ns: test.bitq
+        uuid: &uBitq "09000000-0000-4000-8000-00000000000f"
+        docs:
+        - {_id: 1, v: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
+        - {_id: 2, v: {$binary: {base64: "EACA", subType: "09"}}}
+    indexes:
+    - ns: test.bitq
+      name: v
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 8, similarity: euclidean, quantization: scalar}]}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: bitq, $db: test, collectionUUID: {$uuid: *uBitq}, index: v, path: v, queryVector: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], limit: 10, exact: true}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 1, $vectorSearchScore: {$$golden: true}}]             # golden: scalar-quantized score
+          ns: test.bitq
+        ok: 1
+
+- id: vector.ingest.insert-update-delete
+  title: Inserts, vector updates and deletes on the source collection are reflected in results
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/document/single/IndexableFieldFactory.java
+  tags: [replication]
+  setup:
+    mongod:
+      collections:
+      - ns: test.live
+        uuid: &uLive "09000000-0000-4000-8000-000000000010"
+        docs: [{_id: 1, v: [1.0, 0.0]}]
+    indexes:
+    - ns: test.live
+      name: v
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean}]}
+  steps:
+  - mongod: {insert: {ns: test.live, docs: [{_id: 2, v: [0.0, 1.0]}]}}
+  - wait:
+      until:
+        client: {stream: q, method: vectorSearch, send: {vectorSearch: live, $db: test, collectionUUID: {$uuid: *uLive}, index: v, path: v, queryVector: [0.0, 1.0], limit: 10, exact: true}}
+        expect:
+          reply:
+            cursor:
+              id: {$numberLong: "0"}
+              nextBatch:
+              - {_id: 2, $vectorSearchScore: 1.0}
+              - {_id: 1, $vectorSearchScore: 0.3333333432674408}
+              ns: test.live
+            ok: 1
+      timeoutMs: 10000
+  - mongod: {update: {ns: test.live, filter: {_id: 1}, update: {$set: {v: [0.0, 2.0]}}}}
+  - wait:
+      until:
+        client: {stream: q, method: vectorSearch, send: {vectorSearch: live, $db: test, collectionUUID: {$uuid: *uLive}, index: v, path: v, queryVector: [0.0, 1.0], limit: 10, exact: true}}
+        expect:
+          reply:
+            cursor:
+              id: {$numberLong: "0"}
+              nextBatch:
+              - {_id: 2, $vectorSearchScore: 1.0}
+              - {_id: 1, $vectorSearchScore: 0.5}
+              ns: test.live
+            ok: 1
+      timeoutMs: 10000
+  - mongod: {delete: {ns: test.live, filter: {_id: 2}}}
+  - wait:
+      until:
+        client: {stream: q, method: vectorSearch, send: {vectorSearch: live, $db: test, collectionUUID: {$uuid: *uLive}, index: v, path: v, queryVector: [0.0, 1.0], limit: 10, exact: true}}
+        expect:
+          reply:
+            cursor:
+              id: {$numberLong: "0"}
+              nextBatch: [{_id: 1, $vectorSearchScore: 0.5}]
+              ns: test.live
+            ok: 1
+      timeoutMs: 10000
+
+- id: vector.ingest.vector-removed-by-update
+  title: Unsetting the vector field removes the document from vector results
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/document/single/IndexableFieldFactory.java
+  tags: [replication]
+  setup:
+    mongod:
+      collections:
+      - ns: test.unset
+        uuid: &uUnset "09000000-0000-4000-8000-000000000011"
+        docs:
+        - {_id: 1, v: [1.0, 0.0]}
+        - {_id: 2, v: [0.0, 1.0]}
+    indexes:
+    - ns: test.unset
+      name: v
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean}]}
+  steps:
+  - mongod: {update: {ns: test.unset, filter: {_id: 2}, update: {$unset: {v: ""}}}}
+  - wait:
+      until:
+        client: {stream: q, method: vectorSearch, send: {vectorSearch: unset, $db: test, collectionUUID: {$uuid: *uUnset}, index: v, path: v, queryVector: [1.0, 0.0], limit: 10, exact: true}}
+        expect:
+          reply:
+            cursor:
+              id: {$numberLong: "0"}
+              nextBatch: [{_id: 1, $vectorSearchScore: 1.0}]
+              ns: test.unset
+            ok: 1
+      timeoutMs: 10000

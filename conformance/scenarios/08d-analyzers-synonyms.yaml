@@ -1,0 +1,933 @@
+# Synonym mappings.
+# Synonym scenarios create the source collection "syn" next to the indexed collection and wait
+# until $listSearchIndexes reports the expected synonymMappingStatus. Expected matches are computed
+# from the mapping analyzer's tokens with single-word synonyms stacked at the query position.
+# Source paths are relative to the repository root.
+area: analyzers
+description: "Synonym mappings: equivalent and explicit, live updates, invalid documents and query errors."
+scenarios:
+  - id: analyzers.synonyms.equivalent
+    title: "equivalent mappings make every listed word match every other one"
+    # Synonym documents are analyzed by the mapping analyzer, and expansion happens at query time only.
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymSyncMongoClient.java
+    tags: ["analysis", "replication"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "my car"}   # f: my@0 car@1
+              - {_id: 2, f: "an automobile"}   # f: an@0 automobile@1
+              - {_id: 3, f: "a vehicle"}   # f: a@0 vehicle@1
+              - {_id: 4, f: "a bike"}   # f: a@0 bike@1
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs:
+              - {_id: 1, mappingType: "equivalent", synonyms: ["car", "automobile", "vehicle"]}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string"}}}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "READY"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:29
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: automobile@0 car@0 vehicle@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}, {_id: 3, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "3"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "automobile", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: automobile@0 car@0 vehicle@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}, {_id: 3, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "3"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "VEHICLE", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: automobile@0 car@0 vehicle@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}, {_id: 3, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "3"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "bike", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: bike@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - note: "Without the synonyms option there is no expansion"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f"}}}}   # query tokens: car@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - mongod: {expectReceived: {match: {command: "find", ns: "test.syn"}, count: {$$gte: 1}, last: {$$partial: {find: "syn", noCursorTimeout: true, readConcern: {level: "majority"}}}}}   # src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymSyncMongoClient.java:47: the source collection is scanned with noCursorTimeout and majority read concern
+      - mongod: {expectReceived: {match: {command: "aggregate", ns: "test.syn", pipeline0: "$changeStream"}, count: {$$gte: 1}, last: {$$partial: {aggregate: "syn", cursor: {batchSize: 1}}}}}   # src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymSyncMongoClient.java:62: changes to the source collection are watched with a change stream
+
+  - id: analyzers.synonyms.explicit
+    title: "explicit mappings expand the input words only, and keep the original word"
+    # LuceneSynonymMapBuilder adds each input to each synonym with includeOrig true.
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "beer"}   # f: beer@0
+              - {_id: 2, f: "ale"}   # f: ale@0
+              - {_id: 3, f: "lager"}   # f: lager@0
+              - {_id: 4, f: "wine"}   # f: wine@0
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs:
+              - {_id: 1, mappingType: "explicit", input: ["beer"], synonyms: ["ale", "lager"]}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string"}}}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "READY"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:29
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "beer", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: ale@0 beer@0 lager@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}, {_id: 3, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "3"}}}}}}
+      - note: "\"ale\" is not an input, so it is not expanded"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "ale", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: ale@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "lager", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: lager@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "wine", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: wine@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.synonyms.explicit.multi-input
+    title: "explicit mappings with several inputs map each input to the synonyms"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "soda"}   # f: soda@0
+              - {_id: 2, f: "pop"}   # f: pop@0
+              - {_id: 3, f: "soft"}   # f: soft@0
+              - {_id: 4, f: "beverage"}   # f: beverage@0
+              - {_id: 5, f: "water"}   # f: water@0
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs:
+              - {_id: 1, mappingType: "explicit", input: ["soda", "pop"], synonyms: ["soft", "beverage"]}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string"}}}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "READY"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:29
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "pop", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: beverage@0 pop@0 soft@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 2, $searchScore: {$$type: "double"}}, {_id: 3, $searchScore: {$$type: "double"}}, {_id: 4, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "3"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "soda", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: beverage@0 soda@0 soft@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 3, $searchScore: {$$type: "double"}}, {_id: 4, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "3"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "beverage", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: beverage@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "soft", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: soft@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.synonyms.matchcriteria
+    title: "matchCriteria any and all with synonyms: every query position must match for all, through any of its synonyms"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "red car"}   # f: red@0 car@1
+              - {_id: 2, f: "red automobile"}   # f: red@0 automobile@1
+              - {_id: 3, f: "blue vehicle"}   # f: blue@0 vehicle@1
+              - {_id: 4, f: "red bike"}   # f: red@0 bike@1
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs:
+              - {_id: 1, mappingType: "equivalent", synonyms: ["car", "automobile", "vehicle"]}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string"}}}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "READY"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:29
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "red car", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: red@0 automobile@1 car@1 vehicle@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}, {_id: 3, $searchScore: {$$type: "double"}}, {_id: 4, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "4"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "red car", path: "f", synonyms: "m", matchCriteria: "all"}}}}   # expanded query: red@0 automobile@1 car@1 vehicle@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "red vehicle", path: "f", synonyms: "m", matchCriteria: "all"}}}}   # expanded query: red@0 automobile@1 car@1 vehicle@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "blue automobile", path: "f", synonyms: "m", matchCriteria: "all"}}}}   # expanded query: blue@0 automobile@1 car@1 vehicle@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.synonyms.analyzer.applied
+    title: "Synonym documents are analyzed with the mapping analyzer, so their case and punctuation follow it"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "nyc"}   # f: nyc@0
+              - {_id: 2, f: "bigapple"}   # f: bigapple@0
+              - {_id: 3, f: "BigApple"}   # f: bigapple@0
+              - {_id: 4, f: "big apple"}   # f: big@0 apple@1
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs:
+              - {_id: 1, mappingType: "equivalent", synonyms: ["NYC", "Bigapple"]}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string"}}}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "READY"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:29
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "nyc", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: bigapple@0 nyc@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}, {_id: 3, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "3"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "BIGAPPLE", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: bigapple@0 nyc@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}, {_id: 3, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "3"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "big", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: big@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.synonyms.analyzer.english
+    title: "A mapping can use lucene.english; synonyms are stemmed before matching"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "he runs"}   # f: he@0 run@1
+              - {_id: 2, f: "she jogs"}   # f: she@0 jog@1
+              - {_id: 3, f: "they jogged"}   # f: jog@1
+              - {_id: 4, f: "walking"}   # f: walk@0
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs:
+              - {_id: 1, mappingType: "equivalent", synonyms: ["running", "jogging"]}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.english"}}}, synonyms: [{name: "m", analyzer: "lucene.english", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "READY"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:29
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "run", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: jog@0 run@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}, {_id: 3, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "3"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "jogging", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: jog@0 run@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}, {_id: 3, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "3"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "walk", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: walk@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.synonyms.analyzer.custom
+    title: "A mapping can use a custom analyzer, by name"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "Colour"}   # f: colour@0
+              - {_id: 2, f: "COLOR"}   # f: color@0
+              - {_id: 3, f: "hue"}   # f: hue@0
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs:
+              - {_id: 1, mappingType: "equivalent", synonyms: ["colour", "color"]}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {analyzers: [{name: "lc", tokenizer: {type: "whitespace"}, tokenFilters: [{type: "lowercase"}]}], mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lc"}}}, synonyms: [{name: "m", analyzer: "lc", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "READY"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:29
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "color", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: color@0 colour@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "Colour", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: color@0 colour@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "hue", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: hue@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.synonyms.unknown-fields
+    title: "Unknown fields in synonym documents are ignored, and input is ignored for equivalent mappings"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "a1"}   # f: a1@0
+              - {_id: 2, f: "b1"}   # f: b1@0
+              - {_id: 3, f: "zzz"}   # f: zzz@0
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs:
+              - {_id: 1, mappingType: "equivalent", synonyms: ["a1", "b1"], comment: "x", input: ["zzz"]}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string"}}}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "READY"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:29
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "a1", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: a1@0 b1@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "zzz", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: zzz@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.synonyms.several-documents
+    title: "Several synonym documents combine; a word in two equivalent groups is expanded to both"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "fast"}   # f: fast@0
+              - {_id: 2, f: "quick"}   # f: quick@0
+              - {_id: 3, f: "rapid"}   # f: rapid@0
+              - {_id: 4, f: "slow"}   # f: slow@0
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs:
+              - {_id: 1, mappingType: "equivalent", synonyms: ["fast", "quick"]}
+              - {_id: 2, mappingType: "equivalent", synonyms: ["quick", "rapid"]}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string"}}}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "READY"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:29
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "fast", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: fast@0 quick@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "quick", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: fast@0 quick@0 rapid@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}, {_id: 3, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "3"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "rapid", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: quick@0 rapid@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 2, $searchScore: {$$type: "double"}}, {_id: 3, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+
+  - id: analyzers.synonyms.empty-source
+    title: "An empty source collection gives a READY mapping with no synonyms"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "car"}   # f: car@0
+              - {_id: 2, f: "automobile"}   # f: automobile@0
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs: []
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string"}}}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "READY"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:29
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: car@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.synonyms.missing-source
+    title: "A source collection that does not exist gives a READY mapping with no synonyms"
+    # find on a missing collection returns no documents.
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "car"}   # f: car@0
+              - {_id: 2, f: "automobile"}   # f: automobile@0
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string"}}}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "READY"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:29
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: car@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.synonyms.analyzer-mismatch
+    title: "A mapping may only be used on a field whose query analyzer has the same name as the mapping analyzer"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+    tags: ["analysis", "error"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "car"}   # f: car@0
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs:
+              - {_id: 1, mappingType: "equivalent", synonyms: ["car", "automobile", "vehicle"]}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.english"}}}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "READY"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:29
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java:286
+        expect: {reply: {ok: 0, errmsg: "synonym mapping \"m\" is only allowed with lucene.standard analyzer, field f is analyzed with lucene.english analyzer"}}
+
+  - id: analyzers.synonyms.unknown-mapping
+    title: "Naming a mapping the index does not define is an error"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymRegistry.java
+    tags: ["analysis", "error"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "car"}   # f: car@0
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs:
+              - {_id: 1, mappingType: "equivalent", synonyms: ["car", "automobile", "vehicle"]}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string"}}}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "READY"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:29
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f", synonyms: "nope", matchCriteria: "any"}}}}   # src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java:70
+        expect: {reply: {ok: 0, errmsg: "unknown synonym mapping name \"nope\""}}
+
+  - id: analyzers.synonyms.invalid.missing-mappingtype
+    title: "A synonym document without mappingType makes the mapping FAILED"
+    # Cause: "mappingType" is required. The status detail message is golden because its _id formatting depends on LoggableIdUtils.isEnabled().
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymDocumentIndexer.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymRegistry.java
+    tags: ["analysis", "error", "golden"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "car"}   # f: car@0
+              - {_id: 2, f: "automobile"}   # f: automobile@0
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs:
+              - {_id: 1, mappingType: "equivalent", synonyms: ["car", "automobile", "vehicle"]}
+              - {_id: 9, synonyms: ["a", "b"]}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string"}}}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "FAILED"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:30
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {synonymMappingStatus: "FAILED", synonymMappingStatusDetail: { $$golden: true }}}]}}}}}
+      - note: "The mapping is INVALID internally"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java:77
+        expect: {reply: {ok: 0, errmsg: "synonym mapping \"m\" is in state INVALID and is not ready to service queries"}}
+      - note: "Queries without synonyms still work"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f"}}}}   # query tokens: car@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.synonyms.invalid.bad-mappingtype
+    title: "A synonym document with an unknown mappingType makes the mapping FAILED"
+    # Cause: "mappingType" must be one of [equivalent, explicit]. The status detail message is golden because its _id formatting depends on LoggableIdUtils.isEnabled().
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymDocumentIndexer.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymRegistry.java
+    tags: ["analysis", "error", "golden"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "car"}   # f: car@0
+              - {_id: 2, f: "automobile"}   # f: automobile@0
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs:
+              - {_id: 1, mappingType: "equivalent", synonyms: ["car", "automobile", "vehicle"]}
+              - {_id: 9, mappingType: "sometimes", synonyms: ["a", "b"]}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string"}}}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "FAILED"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:30
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {synonymMappingStatus: "FAILED", synonymMappingStatusDetail: { $$golden: true }}}]}}}}}
+      - note: "The mapping is INVALID internally"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java:77
+        expect: {reply: {ok: 0, errmsg: "synonym mapping \"m\" is in state INVALID and is not ready to service queries"}}
+      - note: "Queries without synonyms still work"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f"}}}}   # query tokens: car@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.synonyms.invalid.explicit-no-input
+    title: "An explicit synonym document without input makes the mapping FAILED"
+    # Cause: "input" is required. The status detail message is golden because its _id formatting depends on LoggableIdUtils.isEnabled().
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymDocumentIndexer.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymRegistry.java
+    tags: ["analysis", "error", "golden"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "car"}   # f: car@0
+              - {_id: 2, f: "automobile"}   # f: automobile@0
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs:
+              - {_id: 1, mappingType: "equivalent", synonyms: ["car", "automobile", "vehicle"]}
+              - {_id: 9, mappingType: "explicit", synonyms: ["a", "b"]}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string"}}}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "FAILED"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:30
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {synonymMappingStatus: "FAILED", synonymMappingStatusDetail: { $$golden: true }}}]}}}}}
+      - note: "The mapping is INVALID internally"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java:77
+        expect: {reply: {ok: 0, errmsg: "synonym mapping \"m\" is in state INVALID and is not ready to service queries"}}
+      - note: "Queries without synonyms still work"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f"}}}}   # query tokens: car@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.synonyms.invalid.empty-synonyms
+    title: "A synonym document with an empty synonyms list makes the mapping FAILED"
+    # Cause: "synonyms" cannot be empty. The status detail message is golden because its _id formatting depends on LoggableIdUtils.isEnabled().
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymDocumentIndexer.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymRegistry.java
+    tags: ["analysis", "error", "golden"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "car"}   # f: car@0
+              - {_id: 2, f: "automobile"}   # f: automobile@0
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs:
+              - {_id: 1, mappingType: "equivalent", synonyms: ["car", "automobile", "vehicle"]}
+              - {_id: 9, mappingType: "equivalent", synonyms: []}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string"}}}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "FAILED"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:30
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {synonymMappingStatus: "FAILED", synonymMappingStatusDetail: { $$golden: true }}}]}}}}}
+      - note: "The mapping is INVALID internally"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java:77
+        expect: {reply: {ok: 0, errmsg: "synonym mapping \"m\" is in state INVALID and is not ready to service queries"}}
+      - note: "Queries without synonyms still work"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f"}}}}   # query tokens: car@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.synonyms.invalid.blank-synonym
+    title: "A synonym document with a blank synonym makes the mapping FAILED"
+    # Cause: "synonyms[1]" cannot be blank. The status detail message is golden because its _id formatting depends on LoggableIdUtils.isEnabled().
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymDocumentIndexer.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymRegistry.java
+    tags: ["analysis", "error", "golden"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "car"}   # f: car@0
+              - {_id: 2, f: "automobile"}   # f: automobile@0
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs:
+              - {_id: 1, mappingType: "equivalent", synonyms: ["car", "automobile", "vehicle"]}
+              - {_id: 9, mappingType: "equivalent", synonyms: ["a", " "]}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string"}}}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "FAILED"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:30
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {synonymMappingStatus: "FAILED", synonymMappingStatusDetail: { $$golden: true }}}]}}}}}
+      - note: "The mapping is INVALID internally"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java:77
+        expect: {reply: {ok: 0, errmsg: "synonym mapping \"m\" is in state INVALID and is not ready to service queries"}}
+      - note: "Queries without synonyms still work"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f"}}}}   # query tokens: car@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.synonyms.invalid.synonym-type
+    title: "A synonym document whose synonyms is not an array makes the mapping FAILED"
+    # Cause: "synonyms" must be a array. The status detail message is golden because its _id formatting depends on LoggableIdUtils.isEnabled().
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymDocumentIndexer.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymRegistry.java
+    tags: ["analysis", "error", "golden"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "car"}   # f: car@0
+              - {_id: 2, f: "automobile"}   # f: automobile@0
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs:
+              - {_id: 1, mappingType: "equivalent", synonyms: ["car", "automobile", "vehicle"]}
+              - {_id: 9, mappingType: "equivalent", synonyms: "a"}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string"}}}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "FAILED"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:30
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {synonymMappingStatus: "FAILED", synonymMappingStatusDetail: { $$golden: true }}}]}}}}}
+      - note: "The mapping is INVALID internally"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java:77
+        expect: {reply: {ok: 0, errmsg: "synonym mapping \"m\" is in state INVALID and is not ready to service queries"}}
+      - note: "Queries without synonyms still work"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f"}}}}   # query tokens: car@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.synonyms.invalid.stopword-synonym
+    title: "A synonym that the mapping analyzer removes completely makes the mapping FAILED"
+    # Cause: analyzed to nothing by lucene.english. The status detail message is golden because its _id formatting depends on LoggableIdUtils.isEnabled().
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymDocumentIndexer.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymRegistry.java
+    tags: ["analysis", "error", "golden"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "car"}   # f: car@0
+              - {_id: 2, f: "automobile"}   # f: automobil@0
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs:
+              - {_id: 1, mappingType: "equivalent", synonyms: ["car", "automobile", "vehicle"]}
+              - {_id: 9, mappingType: "equivalent", synonyms: ["the", "a"]}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.english"}}}, synonyms: [{name: "m", analyzer: "lucene.english", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "FAILED"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:30
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {synonymMappingStatus: "FAILED", synonymMappingStatusDetail: { $$golden: true }}}]}}}}}
+      - note: "The mapping is INVALID internally"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # src/main/java/com/xgen/mongot/index/synonym/SynonymMappingException.java:77
+        expect: {reply: {ok: 0, errmsg: "synonym mapping \"m\" is in state INVALID and is not ready to service queries"}}
+      - note: "Queries without synonyms still work"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f"}}}}   # query tokens: car@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.synonyms.invalid.recovers
+    title: "Deleting the invalid synonym document makes the mapping READY again"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymDocumentIndexer.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymChangeStreamRequest.java
+    tags: ["analysis", "replication"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "car"}   # f: car@0
+              - {_id: 2, f: "automobile"}   # f: automobile@0
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs:
+              - {_id: 1, mappingType: "equivalent", synonyms: ["car", "automobile", "vehicle"]}
+              - {_id: 9, synonyms: ["x"]}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string"}}}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "FAILED"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:30
+      - mongod: {delete: {ns: "test.syn", filter: {_id: 9}}}   # Any change event triggers a full rescan of the source collection
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "READY"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:29
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: automobile@0 car@0 vehicle@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+
+  - id: analyzers.synonyms.update.insert
+    title: "Inserting a synonym document is picked up through the change stream"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymChangeStreamRequest.java
+    tags: ["analysis", "replication"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "sofa"}   # f: sofa@0
+              - {_id: 2, f: "couch"}   # f: couch@0
+              - {_id: 3, f: "settee"}   # f: settee@0
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs: []
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string"}}}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "READY"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:29
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "sofa", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: sofa@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - mongod: {insert: {ns: "test.syn", docs: [{_id: 1, mappingType: "equivalent", synonyms: ["sofa", "couch"]}]}}
+      - wait: {until: {client: {stream: "w", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "sofa", path: "f", synonyms: "m", matchCriteria: "any"}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {nextBatch: {$$len: 2}}}}}}}, timeoutMs: 30000}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "sofa", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: couch@0 sofa@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "couch", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: couch@0 sofa@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - mongod: {update: {ns: "test.syn", filter: {_id: 1}, update: {$set: {synonyms: ["sofa", "settee"]}}}}
+      - wait: {until: {client: {stream: "w", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "settee", path: "f", synonyms: "m", matchCriteria: "any"}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {nextBatch: {$$len: 2}}}}}}}, timeoutMs: 30000}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "sofa", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: settee@0 sofa@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 3, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "couch", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: couch@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.synonyms.update.drop
+    title: "Dropping the source collection clears the mapping but leaves it READY"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymRegistry.java
+      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymDocumentIndexer.java
+    tags: ["analysis", "replication"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "car"}   # f: car@0
+              - {_id: 2, f: "automobile"}   # f: automobile@0
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs:
+              - {_id: 1, mappingType: "equivalent", synonyms: ["car", "automobile", "vehicle"]}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string"}}}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "READY"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:29
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: automobile@0 car@0 vehicle@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - mongod: {dropCollection: {ns: "test.syn"}}
+      - wait: {until: {client: {stream: "w", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f", synonyms: "m", matchCriteria: "any"}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {nextBatch: {$$len: 1}}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymChangeStreamRequest.java:70: the drop event triggers a rescan, which finds no documents
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: car@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "READY"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:29
+
+  - id: analyzers.synonyms.two-mappings
+    title: "An index can have several mappings, each with its own source collection"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SynonymMappingDefinition.java
+      - src/main/java/com/xgen/mongot/index/synonym/SynonymDocument.java
+      - src/main/java/com/xgen/mongot/index/lucene/synonym/LuceneSynonymMapBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/context/SearchQueryFactoryContext.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "car"}   # f: car@0
+              - {_id: 2, f: "automobile"}   # f: automobile@0
+              - {_id: 3, f: "big"}   # f: big@0
+              - {_id: 4, f: "large"}   # f: large@0
+          - ns: test.syn
+            uuid: "c0ffee08-0000-4000-8000-000000000002"
+            docs:
+              - {_id: 1, mappingType: "equivalent", synonyms: ["car", "automobile", "vehicle"]}
+          - ns: test.syn2
+            uuid: "c0ffee08-0000-4000-8000-000000000003"
+            docs:
+              - {_id: 1, mappingType: "equivalent", synonyms: ["big", "large"]}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string"}}}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}, {name: "m2", analyzer: "lucene.standard", source: {collection: "syn2"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "READY"}}]}}}}}}, timeoutMs: 30000}
+        # src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java:192; src/main/java/com/xgen/mongot/index/status/SynonymStatus.java:29
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: automobile@0 car@0 vehicle@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "big", path: "f", synonyms: "m", matchCriteria: "any"}}}}   # expanded query: big@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "big", path: "f", synonyms: "m2", matchCriteria: "any"}}}}   # expanded query with m2: big large
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 3, $searchScore: {$$type: "double"}}, {_id: 4, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f", synonyms: "m2", matchCriteria: "any"}}}}   # expanded query with m2: car
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}

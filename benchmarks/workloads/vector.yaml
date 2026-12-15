@@ -1,0 +1,134 @@
+# Vector workloads on the public datasets in ../datasets.yaml;
+# their dimensions, vector field and similarity come from the dataset definition through $dataset.
+x-vectorQuery: &annQuery
+  index: default
+  path: { $dataset: vectorField }
+  queryVector: { $gen: { vector: { set: queries } } }
+  numCandidates: 100
+  limit: 10
+
+workloads:
+  - id: vector-ann-unquantized
+    title: ANN latency and recall without quantization
+    dataset: vector-wikipedia-en
+    index:
+      ns: bench.vectors
+      name: default
+      type: vectorSearch
+      from: fixture
+      definition: { fields: [ { type: vector, path: { $dataset: vectorField }, numDimensions: { $dataset: dimensions }, similarity: { $dataset: similarity } } ] }
+    rounds: 5
+    warmup: { durationSec: 300, rate: 100 }
+    phases:
+      - { name: nc-100,  durationSec: 600, load: { queries: { mix: ann100, rate: 200 } } }
+      - { name: nc-1000, durationSec: 600, load: { queries: { mix: ann1000, rate: 100 } } }
+    mixes:
+      ann100:  [ { weight: 1, class: ann-nc100, vectorQuery: *annQuery } ]
+      ann1000: [ { weight: 1, class: ann-nc1000, vectorQuery: { <<: *annQuery, numCandidates: 1000 } } ]
+    measure: [ latency, recall, resources ]
+    correctnessSample: 0.01
+
+  - id: vector-ann-scalar
+    title: ANN latency and recall with scalar quantization
+    dataset: vector-wikipedia-en
+    index:
+      ns: bench.vectors
+      name: scalar
+      type: vectorSearch
+      from: fixture
+      definition: { fields: [ { type: vector, path: { $dataset: vectorField }, numDimensions: { $dataset: dimensions }, similarity: { $dataset: similarity }, quantization: scalar } ] }
+    rounds: 5
+    warmup: { durationSec: 300, rate: 100 }
+    phases:
+      - { name: nc-100, durationSec: 600, load: { queries: { mix: ann, rate: 300 } } }
+    mixes: { ann: [ { weight: 1, class: ann-scalar, vectorQuery: { <<: *annQuery, index: scalar } } ] }
+    measure: [ latency, recall, resources ]
+    correctnessSample: 0.01
+
+  - id: vector-ann-binary
+    title: ANN latency and recall with binary quantization and rescoring
+    dataset: vector-wikipedia-en
+    index:
+      ns: bench.vectors
+      name: binary
+      type: vectorSearch
+      from: fixture
+      definition: { fields: [ { type: vector, path: { $dataset: vectorField }, numDimensions: { $dataset: dimensions }, similarity: { $dataset: similarity }, quantization: binary } ] }
+    rounds: 5
+    warmup: { durationSec: 300, rate: 100 }
+    phases:
+      - { name: nc-200, durationSec: 600, load: { queries: { mix: ann, rate: 300 } } }
+    mixes: { ann: [ { weight: 1, class: ann-binary, vectorQuery: { <<: *annQuery, index: binary, numCandidates: 200 } } ] }
+    measure: [ latency, recall, resources ]
+    correctnessSample: 0.01
+
+  - id: vector-exact
+    title: Exact (full scan) vector search latency
+    dataset: vector-wikipedia-simple-int8
+    index:
+      ns: bench.vectors
+      name: exact
+      type: vectorSearch
+      from: fixture
+      definition: { fields: [ { type: vector, path: { $dataset: vectorField }, numDimensions: { $dataset: dimensions }, similarity: { $dataset: similarity } } ] }
+    rounds: 5
+    warmup: { durationSec: 120, rate: 5 }
+    phases:
+      - { name: exact, durationSec: 600, load: { queries: { mix: exact, rate: 10 } } }
+    mixes: { exact: [ { weight: 1, class: exact, vectorQuery: { index: exact, path: { $dataset: vectorField }, queryVector: { $gen: { vector: { set: queries } } }, exact: true, limit: 10 } } ] }
+    measure: [ latency, resources ]
+    correctnessSample: 0.05
+
+  - id: vector-filtered
+    title: ANN with pre-filters of different selectivity
+    dataset: vector-wikipedia-en
+    index:
+      ns: bench.vectors
+      name: filtered
+      type: vectorSearch
+      from: fixture
+      definition: { fields: [ { type: vector, path: { $dataset: vectorField }, numDimensions: { $dataset: dimensions }, similarity: { $dataset: similarity } }, { type: filter, path: { $dataset: filterField } } ] }
+    rounds: 5
+    warmup: { durationSec: 300, rate: 100 }
+    phases:
+      - { name: filtered, durationSec: 900, load: { queries: { mix: filtered, rate: 150 } } }
+    mixes:
+      filtered:
+        - { weight: 1, class: filter-50pct, vectorQuery: { <<: *annQuery, index: filtered, filter: { $dataset: filter50 } } }
+        - { weight: 1, class: filter-5pct,  vectorQuery: { <<: *annQuery, index: filtered, filter: { $dataset: filter5 } } }
+        - { weight: 1, class: filter-0.1pct, vectorQuery: { <<: *annQuery, index: filtered, filter: { $dataset: filter01 } } }
+    measure: [ latency, recall, resources ]
+    correctnessSample: 0.01
+
+  - id: vector-throughput-ramp
+    title: Highest ANN rate that keeps p99 under 30 ms
+    dataset: vector-wikipedia-en
+    index:
+      ns: bench.vectors
+      name: scalar
+      type: vectorSearch
+      from: fixture
+      definition: { fields: [ { type: vector, path: { $dataset: vectorField }, numDimensions: { $dataset: dimensions }, similarity: { $dataset: similarity }, quantization: scalar } ] }
+    rounds: 5
+    warmup: { durationSec: 300, rate: 100 }
+    phases:
+      - { name: ramp, ramp: { from: 100, to: 10000, step: 100, stepSec: 60, budgetMs: 30 }, load: { queries: { mix: ann } } }
+    mixes: { ann: [ { weight: 1, class: ann-scalar, vectorQuery: { <<: *annQuery, index: scalar } } ] }
+    measure: [ throughput, latency, shedding, resources ]
+    correctnessSample: 0.001
+
+  - id: vector-ann-1536
+    title: ANN latency and recall on 1536-dimension OpenAI vectors
+    dataset: vector-dbpedia-1536
+    index:
+      ns: bench.vectors
+      name: default
+      type: vectorSearch
+      from: fixture
+      definition: { fields: [ { type: vector, path: { $dataset: vectorField }, numDimensions: { $dataset: dimensions }, similarity: { $dataset: similarity } } ] }
+    rounds: 5
+    warmup: { durationSec: 300, rate: 100 }
+    phases:
+      - { name: nc-100, durationSec: 600, load: { queries: { mix: ann, rate: 200 } } }
+    mixes: { ann: [ { weight: 1, class: ann-1536, vectorQuery: *annQuery } ] }
+    measure: [ latency, recall, resources ]

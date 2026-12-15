@@ -1,0 +1,2720 @@
+area: cursors
+description: >-
+  The search command family (search, searchBeta, vectorSearch, materializeVectorSearch,
+  planShardedSearch) as an envelope, and the cursor protocol around it (getMore, killCursors, batch
+  sizing, exhaustion, expiry, stream ownership). Query semantics belong to other areas; this file
+  uses equals queries (constant score 1.0) so result sets are exact.
+
+# Conventions used in this file
+# - Every collection has a fixed UUID in setup. The runner must create it with that UUID (on a real
+#   replica set: applyOps create with "ui", which enableTestCommands allows). Requests send it as
+#   canonical binary subtype 04.
+# - A top-level equals query is a Lucene ConstantScoreQuery without a boost, so $searchScore is
+#   1.0 (src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java:66-68,
+#   src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java:117). Ties are in Lucene
+#   doc id order, so result arrays use $$unordered.
+# - Default count type is lowerBound with threshold 1000
+#   (src/main/java/com/xgen/mongot/index/query/counts/Count.java:13-21). With fewer than 1000 hits
+#   Lucene counts exactly, so lowerBound is the exact hit count.
+# - $$ref is used inside `send` (cursor ids captured from an earlier reply). The format only shows
+#   $$ref in expectations; the runner must substitute it in requests too.
+# - Error bodies built by MessageUtils.createErrorBody are exactly {ok: 0 (int32), errmsg}
+#   (src/main/java/com/xgen/mongot/server/message/MessageUtils.java createErrorBody).
+
+scenarios:
+
+  # ---------------------------------------------------------------------------------------------
+  # search: success shapes
+  # ---------------------------------------------------------------------------------------------
+
+- id: cursors.search.single-batch-exhausted
+  title: A search whose hits fit in the first batch returns cursor id 0, the hits and SEARCH_META
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java
+  - src/main/java/com/xgen/mongot/cursor/serialization/MongotCursorBatch.java
+  - src/main/java/com/xgen/mongot/cursor/serialization/MongotCursorResult.java
+  - src/main/java/com/xgen/mongot/index/Variables.java
+  - src/main/java/com/xgen/mongot/index/MetaResults.java
+  - src/main/java/com/xgen/mongot/index/CountResult.java
+  - src/main/java/com/xgen/mongot/index/SearchResult.java
+  tags: [protocol]
+  setup: &movies
+    mongod: &mongodMovies
+      topology: replicaSet
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: &moviesDocs
+        - {_id: 1, title: "The Godfather", year: 1972, g: 1, genre: crime}
+        - {_id: 2, title: "The Godfather Part II", year: 1974, g: 1, genre: crime}
+        - {_id: 3, title: "Heat", year: 1995, g: 2, genre: crime}
+        - {_id: 4, title: "Toy Story", year: 1995, g: 2, genre: animation}
+        - {_id: 5, title: "Up", year: 2009, g: 3, genre: animation}
+    indexes: &idxMovies
+    - ns: test.movies
+      name: default
+      type: search
+      definition: &moviesDef {mappings: {dynamic: true, fields: {genre: {type: token}}}}
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send:
+        search: movies
+        $db: test
+        collectionUUID: &uMovies {$binary: {base64: "wP/uAAAAQACAAAAAAAAAAQ==", subType: "04"}}
+        query: {index: default, equals: {path: g, value: 1}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}         # MongotCursorResult.java:28 EXHAUSTED_CURSOR_ID
+          nextBatch: {$$unordered: [{_id: 1, $searchScore: 1.0}, {_id: 2, $searchScore: 1.0}]}
+          ns: test.movies                # NamespaceBuilder.java:8
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}
+        ok: 1                            # MongotCursorBatch.java:105, int32
+
+- id: cursors.search.searchbeta-alias
+  title: searchBeta is the same command; the reply is identical to search
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommandsRegister.java
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/SearchCommandDefinition.java
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {searchBeta: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 3}}}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [{_id: 5, $searchScore: 1.0}], ns: test.movies}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}
+        ok: 1
+
+- id: cursors.search.opmsg-transport
+  title: The same search over mongodb.CommandService (OP_MSG) gives the same body
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/CommandStreamMethods.java
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: command
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 2}}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: {$$unordered: [{_id: 3, $searchScore: 1.0}, {_id: 4, $searchScore: 1.0}]}
+          ns: test.movies
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}
+        ok: 1
+
+- id: cursors.search.no-hits
+  title: A query with no hits returns an empty batch, cursor id 0 and a zero count
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchBatchProducer.java
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneMetaResultsBuilder.java
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 99}}}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.movies}           # LuceneSearchBatchProducer.java:153 exhausted when no docs
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}
+        ok: 1
+
+- id: cursors.search.count-total
+  title: count type total is reported as SEARCH_META.count.total
+  source:
+  - src/main/java/com/xgen/mongot/index/query/counts/Count.java
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneFacetResultUtil.java
+  - src/main/java/com/xgen/mongot/index/CountResult.java
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send:
+        search: movies
+        $db: test
+        collectionUUID: *uMovies
+        query: {index: default, equals: {path: genre, value: crime}, count: {type: total}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: {$$unordered: [{_id: 1, $searchScore: 1.0}, {_id: 2, $searchScore: 1.0}, {_id: 3, $searchScore: 1.0}]}
+          ns: test.movies
+        vars: {SEARCH_META: {count: {total: {$numberLong: "3"}}}}               # LuceneFacetResultUtil.java:83
+        ok: 1
+
+- id: cursors.search.index-name-defaults-to-default
+  title: A query without "index" uses the index named "default"
+  source:
+  - src/main/java/com/xgen/mongot/index/query/Query.java
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {equals: {path: g, value: 3}}}             # Query.java:10
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [{_id: 5, $searchScore: 1.0}], ns: test.movies}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}
+        ok: 1
+
+- id: cursors.search.text-scores-golden
+  title: A scored text query returns the matching ids; scores and their order come from Lucene
+  source:
+  - src/main/java/com/xgen/mongot/index/SearchResult.java
+  tags: [protocol, golden]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, text: {path: title, query: godfather}}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: $$golden            # order and $searchScore are BM25 results; ids are 1 and 2
+          ns: test.movies
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}
+        ok: 1
+
+- id: cursors.search.unknown-top-level-fields-ignored
+  title: Unknown top-level request fields are ignored
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # Factory.create allowUnknownFields(true), line 768
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 3}}, lsid: {id: 1}, $readPreference: {mode: primary}, futureField: true}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [{_id: 5, $searchScore: 1.0}], ns: test.movies}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}
+        ok: 1
+
+- id: cursors.search.uuid-as-string
+  title: collectionUUID given as a UUID string is accepted like binary subtype 4
+  source:
+  - src/main/java/com/xgen/mongot/util/bson/parser/UuidField.java
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: "c0ffee00-0000-4000-8000-000000000001", query: {index: default, equals: {path: g, value: 3}}}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [{_id: 5, $searchScore: 1.0}], ns: test.movies}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}
+        ok: 1
+
+- id: cursors.search.cursor-options-unknown-fields-ignored
+  title: Unknown fields inside cursorOptions and optimizationFlags are ignored
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/SearchCommandDefinition.java       # lines 53-65 allowUnknownFields
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send:
+        search: movies
+        $db: test
+        collectionUUID: *uMovies
+        query: {index: default, equals: {path: g, value: 3}}
+        cursorOptions: {somethingNew: 1}
+        optimizationFlags: {somethingElse: true}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [{_id: 5, $searchScore: 1.0}], ns: test.movies}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}
+        ok: 1
+
+- id: cursors.search.sequence-tokens
+  title: requiresSearchSequenceToken adds a $searchSequenceToken string to every result
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/CursorOptionsDefinition.java
+  - src/main/java/com/xgen/mongot/index/SearchResult.java
+  - src/main/java/com/xgen/mongot/index/query/sort/SequenceToken.java
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send:
+        search: movies
+        $db: test
+        collectionUUID: *uMovies
+        query: {index: default, equals: {path: g, value: 3}}
+        cursorOptions: {requiresSearchSequenceToken: true}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+              # The token is base64 of a proto holding the Lucene doc id and score
+              # (SequenceToken.java:88, 191), so only its type is fixed by the code.
+          nextBatch: [{_id: 5, $searchScore: 1.0, $searchSequenceToken: {$$type: string}}]
+          ns: test.movies
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}
+        ok: 1
+
+- id: cursors.search.omit-document-results
+  title: optimizationFlags.omitSearchDocumentResults returns no documents but keeps SEARCH_META
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/OptimizationFlagsDefinition.java
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchIndexReader.java       # searchBatchProducer picks EmptySearchBatchProducer
+  - src/main/java/com/xgen/mongot/index/lucene/EmptySearchBatchProducer.java
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send:
+        search: movies
+        $db: test
+        collectionUUID: *uMovies
+        query: {index: default, equals: {path: genre, value: crime}}
+        optimizationFlags: {omitSearchDocumentResults: true}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.movies}           # EmptySearchBatchProducer.java:42,46-47
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "3"}}}}
+        ok: 1
+
+- id: cursors.search.searchmeta-facet
+  title: A $searchMeta-style facet query returns count and string facet buckets in SEARCH_META
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneMetaResultsBuilder.java
+  - src/main/java/com/xgen/mongot/index/MetaResults.java
+  - src/main/java/com/xgen/mongot/index/FacetInfo.java
+  - src/main/java/com/xgen/mongot/index/FacetBucket.java
+  - src/main/java/com/xgen/mongot/featureflag/FeatureFlags.java       # FACETING_OVER_TOKEN_FIELDS on in community
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send:
+        search: movies
+        $db: test
+        collectionUUID: *uMovies
+        query:
+          index: default
+          facet:
+            operator: {range: {path: year, gte: 1900}}
+            facets: {genres: {type: string, path: genre}}
+        optimizationFlags: {omitSearchDocumentResults: true}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.movies}
+        vars:
+          SEARCH_META:
+            count: {lowerBound: {$numberLong: "5"}}
+            facet:
+              genres:
+                buckets:
+                - {_id: crime, count: {$numberLong: "3"}}                 # FacetBucket.java count is int64
+                - {_id: animation, count: {$numberLong: "2"}}
+        ok: 1
+
+- id: cursors.search.deadline-ignored-in-community
+  title: A deadlineTimestampMs in the past is ignored because SEARCH_QUERY_TIMEOUT is off in community
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # buildQueryExecutionContext lines 316-324
+  - src/main/java/com/xgen/mongot/featureflag/dynamic/DynamicFeatureFlags.java       # line 110, default false
+  - src/main/java/com/xgen/mongot/featureflag/dynamic/DynamicFeatureFlagRegistry.java       # communityDefault does not enable it
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 3}}, deadlineTimestampMs: {$numberLong: "1"}}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [{_id: 5, $searchScore: 1.0}], ns: test.movies}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}
+        ok: 1
+
+- id: cursors.search.deadline-exceeded
+  title: With the search timeout flag on, a past deadline fails with code 50 MaxTimeMSExpired
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # lines 276-279
+  - src/main/java/com/xgen/mongot/index/query/DeadlineExceededException.java
+  - src/main/java/com/xgen/mongot/index/lucene/searcher/LuceneIndexSearcher.java
+  - src/main/java/com/xgen/mongot/util/mongodb/Errors.java       # line 34
+  tags: [error, needs-hook]
+    # needs-hook: dynamicFeatureFlags. Community has no way to turn on
+    # mongot.featureFlag.enableSearchQueryTimeout (DynamicFeatureFlagRegistry.communityDefault). The
+    # runner needs a test-only way to enable a dynamic feature flag at startup.
+  setup:
+    mongot:
+      dynamicFeatureFlags: {"mongot.featureFlag.enableSearchQueryTimeout": true}       # hook
+    mongod: *mongodMovies
+    indexes: *idxMovies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 3}}, deadlineTimestampMs: {$numberLong: "1"}}
+    expect:
+      reply: {ok: 0, code: 50, codeName: MaxTimeMSExpired, errmsg: "operation exceeded time limit"}         # DeadlineExceededException.java:11
+
+  # ---------------------------------------------------------------------------------------------
+  # search: request validation (parse errors come back in-band, stream stays open)
+  # ---------------------------------------------------------------------------------------------
+
+- id: cursors.search.missing-collection-uuid
+  title: A search without collectionUUID fails with a parse error
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/SearchCommandDefinition.java       # line 35
+  - src/main/java/com/xgen/mongot/util/bson/parser/BsonDocumentParser.java       # "is required", line 109
+  - src/main/java/com/xgen/mongot/util/bson/parser/BsonParseException.java
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java       # getErrorMessage, lines 273-277
+  tags: [protocol, error]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, query: {index: default, equals: {path: g, value: 3}}}
+    expect:
+      reply: {ok: 0, errmsg: "\"collectionUUID\" is required"}
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 3}}}
+    note: the stream is still usable after an in-band error
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [{_id: 5, $searchScore: 1.0}], ns: test.movies}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}
+        ok: 1
+
+- id: cursors.search.missing-query
+  title: A search without query fails with a parse error
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/SearchCommandDefinition.java       # line 41
+  tags: [protocol, error]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies}
+    expect:
+      reply: {ok: 0, errmsg: "\"query\" is required"}
+
+- id: cursors.search.missing-db
+  title: A search without $db fails with a parse error
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/SearchCommandDefinition.java       # line 32
+  tags: [protocol, error]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 3}}}
+    expect:
+      reply: {ok: 0, errmsg: "\"$db\" is required"}
+
+- id: cursors.search.search-and-searchbeta
+  title: A request carrying both search and searchBeta is rejected
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/SearchCommandDefinition.java       # line 78
+  - src/main/java/com/xgen/mongot/util/bson/parser/ParsedFieldGroup.java       # lines 35-36, root context has no path prefix
+  tags: [protocol, error]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, searchBeta: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 3}}}
+    expect:
+      reply: {ok: 0, errmsg: "only one of [search, searchBeta] may be present"}
+
+- id: cursors.search.query-not-document
+  title: query must be a document
+  source:
+  - src/main/java/com/xgen/mongot/util/bson/parser/BsonParseContext.java       # handleUnexpectedType "must be a %s"
+  - src/main/java/com/xgen/mongot/util/bson/parser/TypeDescription.java
+  tags: [protocol, error]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: "text"}
+    expect:
+      reply: {ok: 0, errmsg: "\"query\" must be a document"}
+
+- id: cursors.search.uuid-wrong-binary-subtype
+  title: collectionUUID as binary subtype 3 is rejected
+  source:
+  - src/main/java/com/xgen/mongot/util/bson/parser/UuidField.java       # BINARY with subtype != 4
+  tags: [protocol, error]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: {$binary: {base64: "wP/uAAAAQACAAAAAAAAAAQ==", subType: "03"}}, query: {index: default, equals: {path: g, value: 3}}}
+    expect:
+      reply: {ok: 0, errmsg: "\"collectionUUID\" must be a UUID"}
+
+- id: cursors.search.uuid-invalid-string
+  title: collectionUUID as a string that is not a UUID is rejected
+  source:
+  - src/main/java/com/xgen/mongot/util/bson/parser/UuidField.java       # fromString -> handleSemanticError(e.getMessage())
+  tags: [protocol, error]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: "not-a-uuid", query: {index: default, equals: {path: g, value: 3}}}
+    expect:
+          # The tail is java.util.UUID.fromString's IllegalArgumentException message, which is JDK
+          # text, not mongot code. Only the mongot-built prefix is pinned.
+      reply: {ok: 0, errmsg: {$$regex: "^\"collectionUUID\" "}}
+
+- id: cursors.search.intermediate-not-integer
+  title: intermediate must be an integer
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/SearchCommandDefinition.java       # line 51
+  - src/main/java/com/xgen/mongot/util/bson/parser/IntegerField.java
+  tags: [protocol, error]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 3}}, intermediate: "1"}
+    expect:
+      reply: {ok: 0, errmsg: "\"intermediate\" must be a integer"}         # TypeDescription.INTEGER = "integer"
+
+- id: cursors.search.deadline-not-number
+  title: deadlineTimestampMs must be a number
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/SearchCommandDefinition.java       # line 68
+  - src/main/java/com/xgen/mongot/util/bson/parser/LongField.java
+  tags: [protocol, error]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 3}}, deadlineTimestampMs: "soon"}
+    expect:
+      reply: {ok: 0, errmsg: "\"deadlineTimestampMs\" must be a number"}
+
+- id: cursors.search.cursor-options-both
+  title: cursorOptions with both docsRequested and batchSize is rejected by the constructor check
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/CursorOptionsDefinition.java       # lines 33-35
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java       # IllegalArgumentException escapes Factory.create
+  tags: [protocol, error]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 3}}, cursorOptions: {docsRequested: 10, batchSize: 10}}
+    expect:
+      reply: {ok: 0, errmsg: "docsRequested and batchSize may not both be specified"}
+
+- id: cursors.search.cursor-options-batchsize-zero
+  title: cursorOptions.batchSize 0 passes the field check but fails the positive check
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/CursorOptionsDefinition.java       # line 38
+  - src/main/java/com/xgen/mongot/util/Check.java       # argIsPositive message
+  tags: [protocol, error]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 3}}, cursorOptions: {batchSize: 0}}
+    expect:
+      reply: {ok: 0, errmsg: "batchSize must be positive but was 0"}
+
+- id: cursors.search.cursor-options-batchsize-negative
+  title: cursorOptions.batchSize below 0 fails the field validator with the nested path
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/CursorOptionsDefinition.java       # line 24
+  - src/main/java/com/xgen/mongot/util/bson/parser/NumericField.java       # "cannot be negative"
+  - src/main/java/com/xgen/mongot/util/bson/parser/ClassField.java       # child context keeps the "cursorOptions" prefix
+  tags: [protocol, error]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 3}}, cursorOptions: {batchSize: -1}}
+    expect:
+      reply: {ok: 0, errmsg: "\"cursorOptions.batchSize\" cannot be negative"}
+
+- id: cursors.search.cursor-options-docsrequested-negative
+  title: cursorOptions.docsRequested below 0 is rejected
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/CursorOptionsDefinition.java       # line 22
+  tags: [protocol, error]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 3}}, cursorOptions: {docsRequested: -5}}
+    expect:
+      reply: {ok: 0, errmsg: "\"cursorOptions.docsRequested\" cannot be negative"}
+
+- id: cursors.search.explain-unknown-field
+  title: explain does not accept unknown fields
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/SearchCommandDefinition.java       # lines 43-48 disallowUnknownFields
+  - src/main/java/com/xgen/mongot/util/bson/parser/BsonParseContext.java       # handleUnexpectedFields
+  tags: [protocol, error]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 3}}, explain: {verbosity: queryPlanner, foo: 1}}
+    expect:
+      reply: {ok: 0, errmsg: "\"explain\" unrecognized field \"foo\". Expected fields are: verbosity"}
+
+- id: cursors.search.explain-missing-verbosity
+  title: explain without verbosity is rejected
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/ExplainDefinition.java
+  tags: [protocol, error]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 3}}, explain: {}}
+    expect:
+      reply: {ok: 0, errmsg: "\"explain.verbosity\" is required"}
+
+- id: cursors.search.explain-bad-verbosity
+  title: explain with an unknown verbosity is rejected
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/ExplainDefinition.java
+  - src/main/java/com/xgen/mongot/util/bson/parser/EnumField.java       # "must be one of [%s]"
+  tags: [protocol, error]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 3}}, explain: {verbosity: everything}}
+    expect:
+          # The list is the sorted keys of EnumField's name map; the key spelling after camel-case
+          # normalisation is not visible from the call site, so only the prefix is pinned.
+      reply: {ok: 0, errmsg: {$$regex: "^\"explain\\.verbosity\" must be one of \\["}}
+
+- id: cursors.search.invalid-query-body
+  title: An invalid query body fails in run() with an in-band error and the stream stays usable
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # lines 274-275
+  tags: [protocol, error]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g}}}
+    expect:
+          # The message is owned by the query parser (query-model area); here only the envelope.
+      reply: {ok: 0, errmsg: {$$type: string}}
+
+- id: cursors.search.vector-operator-with-pagination
+  title: requiresSearchSequenceToken with a vectorSearch operator is rejected before the catalog is read
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # lines 461-475
+  tags: [protocol, error]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send:
+        search: movies
+        $db: test
+        collectionUUID: *uMovies
+        query: {index: nosuchindex, vectorSearch: {path: v, queryVector: [1.0, 0.0], exact: true, limit: 5}}
+        cursorOptions: {requiresSearchSequenceToken: true}
+    expect:
+      reply: {ok: 0, errmsg: "Pagination is not supported with the 'vectorSearch' operator. Use $skip and $limit stages instead."}
+
+  # ---------------------------------------------------------------------------------------------
+  # search: index resolution
+  # ---------------------------------------------------------------------------------------------
+
+- id: cursors.search.nonexistent-index
+  title: A search on an index that does not exist answers with an empty exhausted cursor and count total 0
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # getIndexFromCatalog lines 659-666
+  - src/main/java/com/xgen/mongot/cursor/MongotCursorManagerImpl.java       # lines 413-419 nullIndexManager
+  - src/main/java/com/xgen/mongot/cursor/CursorFactory.java       # getEmptyCursor line 200
+  - src/main/java/com/xgen/mongot/index/MetaResults.java       # EMPTY = totalCount(0), line 41
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: nosuchindex, equals: {path: g, value: 1}}}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.movies}
+        vars: {SEARCH_META: {count: {total: {$numberLong: "0"}}}}
+        ok: 1
+
+- id: cursors.search.wrong-collection-uuid
+  title: The index is keyed by collection UUID; another UUID finds no index and answers empty
+  source:
+  - src/main/java/com/xgen/mongot/catalog/DefaultIndexCatalog.java       # getIndex keyed by (index, db, uuid)
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: {$binary: {base64: "wP/uAAAAQACAAAAAAAAA/w==", subType: "04"}}, query: {index: default, equals: {path: g, value: 1}}}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.movies}
+        vars: {SEARCH_META: {count: {total: {$numberLong: "0"}}}}
+        ok: 1
+
+- id: cursors.search.wrong-database
+  title: The index is keyed by database too; the same UUID under another $db answers empty with that ns
+  source:
+  - src/main/java/com/xgen/mongot/catalog/DefaultIndexCatalog.java
+  - src/main/java/com/xgen/mongot/cursor/NamespaceBuilder.java
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: other, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 1}}}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: other.movies}
+        vars: {SEARCH_META: {count: {total: {$numberLong: "0"}}}}
+        ok: 1
+
+- id: cursors.search.search-on-vector-index
+  title: $search over a vectorSearch index is rejected
+  source:
+  - src/main/java/com/xgen/mongot/cursor/CursorFactory.java       # lines 88-93
+  tags: [protocol, error]
+  setup: &vecs
+    mongod:
+      topology: replicaSet
+      collections:
+      - ns: test.vecs
+        uuid: "c0ffee00-0000-4000-8000-000000000003"
+        docs:
+        - {_id: 1, v: [1.0, 0.0]}
+        - {_id: 2, v: [2.0, 0.0]}
+        - {_id: 3, v: [3.0, 0.0]}
+    indexes:
+    - ns: test.vecs
+      name: vidx
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean}]}
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: vecs, $db: test, collectionUUID: &uVecs {$binary: {base64: "wP/uAAAAQACAAAAAAAAAAw==", subType: "04"}}, query: {index: vidx, exists: {path: v}}}
+    expect:
+      reply: {ok: 0, errmsg: "Cannot execute $search over vectorSearch index 'vidx'"}
+
+- id: cursors.search.index-not-queryable-during-initial-sync
+  title: While its initial sync is held back, the index is reported unavailable in-band
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # getIndexFromCatalog line 668, error body line 312
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchIndex.java       # throwIfUnavailableForQuerying
+  - src/main/java/com/xgen/mongot/replication/mongodb/initialsync/CollectionScanCursorFactory.java
+  tags: [error, fault, replication]
+  setup:
+    mongod: *mongodMovies
+  steps:
+  - mongod:
+      fault:
+        match: {command: aggregate, ns: test.movies}         # initial sync collection scan (and change stream) on the source collection
+        times: always
+        delayMs: 120000
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: movies
+        collectionUUID: "c0ffee00-0000-4000-8000-000000000001"
+        $db: test
+        userCommand: {createSearchIndexes: movies, indexes: [{name: default, type: search, definition: *moviesDef}]}
+    expect:
+      reply: {ok: 1, indexesCreated: [{name: default, id: {$$type: string}}]}
+  - wait:
+      until:
+        client: {stream: w, method: search, send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 1}}}}
+            # NOT_STARTED or INITIAL_SYNC depending on how far the index got; the definition's
+            # toString sits between the fixed parts (LuceneSearchIndex.java throwIfUnavailableForQuerying).
+        expect: {reply: {ok: 0, errmsg: {$$regex: "^cannot query search index [\\s\\S]* while in state (NOT_STARTED|INITIAL_SYNC)$"}}}
+      timeoutMs: 30000
+
+- id: cursors.search.index-unavailable-with-envoy-headers-stays-in-band
+  title: With envoy headers but INDEX_UNAVAILABLE_RETRY off, an unavailable index is still an in-band error
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java       # shouldRetryViaEnvoy lines 290-306
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # lines 295-302
+  - src/main/java/com/xgen/mongot/featureflag/dynamic/DynamicFeatureFlags.java       # line 183 default false
+  tags: [error, fault, replication]
+  setup:
+    mongod: *mongodMovies
+  steps:
+  - mongod:
+      fault: {match: {command: aggregate, ns: test.movies}, times: always, delayMs: 120000}
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: movies
+        collectionUUID: "c0ffee00-0000-4000-8000-000000000001"
+        $db: test
+        userCommand: {createSearchIndexes: movies, indexes: [{name: default, type: search, definition: *moviesDef}]}
+    expect:
+      reply: {ok: 1, indexesCreated: [{name: default, id: {$$type: string}}]}
+  - wait:
+      until:
+        client:
+          stream: w
+          method: search
+          headers: {x-envoy-attempt-count: "1", x-envoy-max-attempt-count: "3"}
+          send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 1}}}
+        expect:
+          grpcStatus: OK
+          reply: {ok: 0, errmsg: {$$regex: "^cannot query search index [\\s\\S]* while in state (NOT_STARTED|INITIAL_SYNC)$"}}
+      timeoutMs: 30000
+
+- id: cursors.search.quarantined-index
+  title: A query naming a quarantined index gets the quarantine message in-band
+  source:
+  - src/main/java/com/xgen/mongot/config/manager/IncompatibleIndexes.java       # throwIfQuarantined, lines 123-136
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # lines 659-663, 293
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java       # attempt 1 of max 1: no retry status
+  tags: [error, restart, needs-hook]
+    # needs-hook: fixture. A data directory whose config journal holds an entry for index "default" on
+    # test.movies that cannot be parsed (QUARANTINE_UNPARSEABLE_INDEX is on in community). The format
+    # has replaceDataDir but no such fixture exists yet.
+  setup: *movies
+  steps:
+  - mongot: {replaceDataDir: quarantined-default-on-test-movies}         # hook: fixture
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 1}}}
+    expect:
+      grpcStatus: OK
+      reply: {ok: 0, errmsg: {$$regex: "^Index 'default' is unavailable: its definition cannot be parsed \\([\\s\\S]*\\)\\.$"}}
+
+- id: cursors.search.quarantined-index-envoy-retry
+  title: With envoy in the path and attempts left, a quarantined index ends the stream with UNAVAILABLE
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java       # lines 294-296, 315-316
+  - src/main/java/com/xgen/mongot/index/QuarantinedIndexException.java
+  - src/main/java/com/xgen/mongot/server/grpc/SearchEnvoyMetadataInterceptor.java
+  tags: [error, restart, needs-hook]
+    # needs-hook: fixture, same as cursors.search.quarantined-index.
+  setup: *movies
+  steps:
+  - mongot: {replaceDataDir: quarantined-default-on-test-movies}         # hook: fixture
+  - client:
+      stream: s1
+      method: search
+      headers: {x-envoy-attempt-count: "1", x-envoy-max-attempt-count: "2"}
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 1}}}
+    expect:
+      grpcStatus: UNAVAILABLE
+      grpcMessage: "Index is quarantined on this node"
+  - client:
+      stream: s2
+      method: search
+      headers: {x-envoy-attempt-count: "2", x-envoy-max-attempt-count: "2"}
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 1}}}
+    note: the last attempt falls back to the in-band error (ServerCallHandler.java:291)
+    expect:
+      grpcStatus: OK
+      reply: {ok: 0, errmsg: {$$regex: "^Index 'default' is unavailable: its definition cannot be parsed"}}
+
+- id: cursors.search.routed-from-another-shard
+  title: search-envoy-metadata routed_from_another_shard answers with an empty cursor without touching the index
+  source:
+  - src/main/java/com/xgen/mongot/cursor/MongotCursorManagerImpl.java       # lines 386-391
+  - src/proto/searchenvoy/search-envoy.proto
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      headers: {search-envoy-metadata-bin: "CAE="}         # SearchEnvoyMetadata{routed_from_another_shard: true}, field 1 varint 1
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 1}}}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.movies}
+        vars: {SEARCH_META: {count: {total: {$numberLong: "0"}}}}
+        ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # search: views
+  # ---------------------------------------------------------------------------------------------
+
+- id: cursors.view.query-with-viewname
+  title: A query on a view index with viewName sees only the view's documents and reports the view ns
+  source:
+  - src/main/java/com/xgen/mongot/catalog/DefaultIndexCatalog.java       # lines 56-64
+  - src/main/java/com/xgen/mongot/cursor/NamespaceBuilder.java
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/ViewPipeline.java
+  tags: [protocol, replication]
+  setup: &moviesWithView
+    mongod:
+      topology: replicaSet
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: *moviesDocs
+      views:
+      - ns: test.recent
+        viewOn: movies
+        pipeline: [$match: {$expr: {$gte: ["$year", 1995]}}]
+  steps:
+  - client: &createViewIndex
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: movies
+        collectionUUID: "c0ffee00-0000-4000-8000-000000000001"
+        $db: test
+            # ViewPipeline.forChangeStream requires $match to hold a single $expr (ViewPipeline.java:122)
+        view: {name: recent, effectivePipeline: [$match: {$expr: {$gte: ["$year", 1995]}}]}
+        userCommand: {createSearchIndexes: movies, indexes: [{name: viewidx, type: search, definition: *moviesDef}]}
+    expect:
+      reply: {ok: 1, indexesCreated: [{name: viewidx, id: {$$type: string}}]}
+  - wait:
+      until:
+        client: {stream: w, method: search, send: {search: movies, $db: test, collectionUUID: *uMovies, viewName: recent, query: {index: viewidx, equals: {path: genre, value: crime}}}}
+        expect: {reply: {cursor: {nextBatch: {$$len: 1}}}}
+      timeoutMs: 60000
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, viewName: recent, query: {index: viewidx, equals: {path: genre, value: crime}}}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [{_id: 3, $searchScore: 1.0}], ns: test.recent}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}
+        ok: 1
+
+- id: cursors.view.query-without-viewname
+  title: A query on a view index that omits viewName still finds it, with the collection ns
+  source:
+  - src/main/java/com/xgen/mongot/catalog/DefaultIndexCatalog.java       # view check only when viewName is present
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # lines 678-684 queriesAgainstViewSourceCollection
+  tags: [protocol, replication]
+  setup: *moviesWithView
+  steps:
+  - client: *createViewIndex
+    expect:
+      reply: {ok: 1, indexesCreated: [{name: viewidx, id: {$$type: string}}]}
+  - wait:
+      until:
+        client: {stream: w, method: search, send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: viewidx, equals: {path: genre, value: crime}}}}
+        expect: {reply: {cursor: {nextBatch: {$$len: 1}}}}
+      timeoutMs: 60000
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: viewidx, equals: {path: genre, value: crime}}}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [{_id: 3, $searchScore: 1.0}], ns: test.movies}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}
+        ok: 1
+
+- id: cursors.view.wrong-viewname
+  title: A view index queried with another viewName is not found and answers empty
+  source:
+  - src/main/java/com/xgen/mongot/catalog/DefaultIndexCatalog.java       # lines 59-63
+  tags: [protocol, replication]
+  setup: *moviesWithView
+  steps:
+  - client: *createViewIndex
+    expect:
+      reply: {ok: 1, indexesCreated: [{name: viewidx, id: {$$type: string}}]}
+  - wait:
+      until:
+        client: {stream: w, method: search, send: {search: movies, $db: test, collectionUUID: *uMovies, viewName: recent, query: {index: viewidx, equals: {path: genre, value: crime}}}}
+        expect: {reply: {cursor: {nextBatch: {$$len: 1}}}}
+      timeoutMs: 60000
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, viewName: older, query: {index: viewidx, equals: {path: genre, value: crime}}}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.older}
+        vars: {SEARCH_META: {count: {total: {$numberLong: "0"}}}}
+        ok: 1
+
+- id: cursors.view.viewname-on-collection-index
+  title: viewName on a query against a collection index (no view) finds nothing
+  source:
+  - src/main/java/com/xgen/mongot/catalog/DefaultIndexCatalog.java       # Optional.empty() != Optional.of(viewName)
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, viewName: recent, query: {index: default, equals: {path: g, value: 1}}}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.recent}
+        vars: {SEARCH_META: {count: {total: {$numberLong: "0"}}}}
+        ok: 1
+
+- id: cursors.view.change-stream-filters-new-docs
+  title: Documents inserted later reach the view index only when they pass the view pipeline
+  source:
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/ViewPipeline.java       # forChangeStream $match handling
+  tags: [replication]
+  setup: *moviesWithView
+  steps:
+  - client: *createViewIndex
+    expect:
+      reply: {ok: 1, indexesCreated: [{name: viewidx, id: {$$type: string}}]}
+  - wait:
+      until:
+        client: {stream: w, method: search, send: {search: movies, $db: test, collectionUUID: *uMovies, viewName: recent, query: {index: viewidx, equals: {path: genre, value: crime}}}}
+        expect: {reply: {cursor: {nextBatch: {$$len: 1}}}}
+      timeoutMs: 60000
+  - mongod: {insert: {ns: test.movies, docs: [{_id: 6, title: "Old Crime", year: 1950, g: 4, genre: crime}, {_id: 7, title: "New Crime", year: 2020, g: 4, genre: crime}]}}
+  - wait:
+      until:
+        client: {stream: w2, method: search, send: {search: movies, $db: test, collectionUUID: *uMovies, viewName: recent, query: {index: viewidx, equals: {path: genre, value: crime}}}}
+        expect: {reply: {cursor: {nextBatch: {$$len: 2}}}}
+      timeoutMs: 30000
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, viewName: recent, query: {index: viewidx, equals: {path: genre, value: crime}}}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: {$$unordered: [{_id: 3, $searchScore: 1.0}, {_id: 7, $searchScore: 1.0}]}, ns: test.recent}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}
+        ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # explain
+  # ---------------------------------------------------------------------------------------------
+
+- id: cursors.explain.query-planner-has-no-cursor
+  title: explain queryPlanner returns only explain and ok; no cursor, no vars
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # determinePopulateCursor lines 707-719, getBatch 539-548
+  tags: [protocol, golden]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 1}}, explain: {verbosity: queryPlanner}}
+    expect:
+      reply:
+        explain: $$golden                # plan shape and timings
+        ok: 1
+
+- id: cursors.explain.execution-stats-before-8-1
+  title: explain executionStats against mongod 8.0 returns no cursor (mongod would not kill it)
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # lines 721-723
+  - src/main/java/com/xgen/mongot/index/lucene/explain/tracing/Explain.java       # FIRST_VERSION_KILLS_CURSORS_EXPLAIN = 8.1.0
+  - src/main/java/com/xgen/mongot/util/mongodb/MongoDbDatabase.java       # buildInfo versionArray, lines 49-74
+  tags: [protocol, golden, fault, restart]
+  setup: *movies
+  steps:
+  - mongot: stop
+  - mongod:
+      fault:
+        match: {command: buildInfo}
+        times: always
+            # A success reply cannot come from failCommand; the proxy must serve it.
+        reply: {version: "8.0.0", versionArray: [8, 0, 0, 0], ok: 1.0}
+  - mongot: start
+  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 60000}
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 1}}, explain: {verbosity: executionStats}}
+    expect:
+      reply:
+        explain: $$golden                # execution stats and timings
+        ok: 1
+
+- id: cursors.explain.execution-stats-8-1
+  title: explain executionStats against mongod 8.1 returns cursor, vars and explain
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # lines 721-723
+  - src/main/java/com/xgen/mongot/cursor/serialization/MongotCursorBatch.java       # toBson field order cursor, vars, explain, ok
+  tags: [protocol, golden, fault, restart]
+  setup: *movies
+  steps:
+  - mongot: stop
+  - mongod:
+      fault:
+        match: {command: buildInfo}
+        times: always
+        reply: {version: "8.1.0", versionArray: [8, 1, 0, 0], ok: 1.0}
+  - mongot: start
+  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 60000}
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 1}}, explain: {verbosity: executionStats}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: {$$unordered: [{_id: 1, $searchScore: 1.0}, {_id: 2, $searchScore: 1.0}]}
+          ns: test.movies
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}
+        explain: $$golden                # execution stats and timings
+        ok: 1
+  - mongod:
+      expectReceived:
+        match: {command: buildInfo, ns: admin}
+        count: {$$gte: 1}
+        last: {buildInfo: true, $db: admin, $$rest: true}
+
+- id: cursors.explain.execution-stats-unknown-version
+  title: When buildInfo fails at startup the version is unknown and executionStats populates the cursor
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # line 723 orElse(true)
+  - src/main/java/com/xgen/mongot/util/mongodb/MongoDbMetadataClient.java       # refreshServerInfo
+  tags: [protocol, golden, fault, restart]
+  setup: *movies
+  steps:
+  - mongot: stop
+  - mongod:
+      fault: {match: {command: buildInfo}, times: always, reply: {ok: 0, code: 8000, codeName: InjectedFailure, errmsg: "injected"}}
+  - mongot: start
+  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 60000}
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 3}}, explain: {verbosity: allPlansExecution}}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [{_id: 5, $searchScore: 1.0}], ns: test.movies}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}
+        explain: $$golden
+        ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # intermediate (sharded) replies
+  # ---------------------------------------------------------------------------------------------
+
+- id: cursors.intermediate.v1-shape
+  title: intermediate 1 returns a meta cursor then a results cursor, each with its own ok, and no vars
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # getIntermediateBatch lines 556-642
+  - src/main/java/com/xgen/mongot/cursor/serialization/MongotIntermediateCursorBatch.java       # line 66 List.of(meta, results)
+  - src/main/java/com/xgen/mongot/cursor/serialization/MongotCursorResult.java       # type camel case
+  - src/main/java/com/xgen/mongot/index/CountMetaBatchProducer.java       # lines 57-61
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchIndexReader.java       # operator intermediate meta producer
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 1}}, intermediate: 1}
+    expect:
+      reply:
+        cursors:
+        - cursor:
+            id: {$numberLong: "0"}             # CountMetaBatchProducer is exhausted after one batch
+            nextBatch: [{type: count, count: {$numberLong: "2"}}]
+            ns: test.movies
+            type: meta
+          ok: 1
+        - cursor:
+            id: {$numberLong: "0"}
+            nextBatch: {$$unordered: [{_id: 1, $searchScore: 1.0}, {_id: 2, $searchScore: 1.0}]}
+            ns: test.movies
+            type: results
+          ok: 1
+        ok: 1
+
+- id: cursors.intermediate.unsupported-version
+  title: Only intermediate protocol version 1 is implemented
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # line 568, error body line 312
+  tags: [protocol, error]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 1}}, intermediate: 2}
+    expect:
+      reply: {ok: 0, errmsg: "Only protocolVersion 1 is currently implemented."}
+
+- id: cursors.intermediate.nonexistent-index
+  title: An intermediate query on a missing index returns an empty results cursor and a zero count meta cursor
+  source:
+  - src/main/java/com/xgen/mongot/cursor/CursorFactory.java       # getEmptyIntermediateCursors, line 221
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: nosuchindex, equals: {path: g, value: 1}}, intermediate: 1}
+    expect:
+      reply:
+        cursors:
+        - cursor: {id: {$numberLong: "0"}, nextBatch: [{type: count, count: {$numberLong: "0"}}], ns: test.movies, type: meta}
+          ok: 1
+        - cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.movies, type: results}
+          ok: 1
+        ok: 1
+
+- id: cursors.intermediate.vector-index-rejected
+  title: Intermediate cursors over a vectorSearch index are rejected
+  source:
+  - src/main/java/com/xgen/mongot/cursor/IndexCursorManagerImpl.java       # line 123
+  tags: [protocol, error]
+  setup: *vecs
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: vecs, $db: test, collectionUUID: *uVecs, query: {index: vidx, exists: {path: v}}, intermediate: 1}
+    expect:
+      reply: {ok: 0, errmsg: "Cannot create intermediate cursors over vectorSearch index 'vidx'"}
+
+- id: cursors.intermediate.getmore-results-cursor
+  title: The results cursor of an intermediate query pages with getMore; the meta cursor is already closed
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java
+  - src/main/java/com/xgen/mongot/cursor/batch/ExponentiallyIncreasingBatchSizeStrategy.java
+  tags: [protocol]
+  setup: &big150
+    mongod: &mongodBig150
+      topology: replicaSet
+      collections:
+      - ns: test.big
+        uuid: "c0ffee00-0000-4000-8000-000000000002"
+        docs: [{_id: 1, k: 1}, {_id: 2, k: 1}, {_id: 3, k: 1}, {_id: 4, k: 1}, {_id: 5, k: 1}, {_id: 6, k: 1}, {_id: 7, k: 1}, {_id: 8, k: 1}, {_id: 9, k: 1}, {_id: 10, k: 1}, {_id: 11, k: 1}, {_id: 12, k: 1}, {_id: 13, k: 1}, {_id: 14, k: 1}, {_id: 15, k: 1}, {_id: 16, k: 1}, {_id: 17, k: 1}, {_id: 18, k: 1}, {_id: 19, k: 1}, {_id: 20, k: 1}, {_id: 21, k: 1}, {_id: 22, k: 1}, {_id: 23, k: 1}, {_id: 24, k: 1}, {_id: 25, k: 1}, {_id: 26, k: 1}, {_id: 27, k: 1}, {_id: 28, k: 1}, {_id: 29, k: 1}, {_id: 30, k: 1}, {_id: 31, k: 1}, {_id: 32, k: 1}, {_id: 33, k: 1}, {_id: 34, k: 1}, {_id: 35, k: 1}, {_id: 36, k: 1}, {_id: 37, k: 1}, {_id: 38, k: 1}, {_id: 39, k: 1}, {_id: 40, k: 1}, {_id: 41, k: 1}, {_id: 42, k: 1}, {_id: 43, k: 1}, {_id: 44, k: 1}, {_id: 45, k: 1}, {_id: 46, k: 1}, {_id: 47, k: 1}, {_id: 48, k: 1}, {_id: 49, k: 1}, {_id: 50, k: 1}, {_id: 51, k: 1}, {_id: 52, k: 1}, {_id: 53, k: 1}, {_id: 54, k: 1}, {_id: 55, k: 1}, {_id: 56, k: 1}, {_id: 57, k: 1}, {_id: 58, k: 1}, {_id: 59, k: 1}, {_id: 60, k: 1}, {_id: 61, k: 1}, {_id: 62, k: 1}, {_id: 63, k: 1}, {_id: 64, k: 1}, {_id: 65, k: 1}, {_id: 66, k: 1}, {_id: 67, k: 1}, {_id: 68, k: 1}, {_id: 69, k: 1}, {_id: 70, k: 1}, {_id: 71, k: 1}, {_id: 72, k: 1}, {_id: 73, k: 1}, {_id: 74, k: 1}, {_id: 75, k: 1}, {_id: 76, k: 1}, {_id: 77, k: 1}, {_id: 78, k: 1}, {_id: 79, k: 1}, {_id: 80, k: 1}, {_id: 81, k: 1}, {_id: 82, k: 1}, {_id: 83, k: 1}, {_id: 84, k: 1}, {_id: 85, k: 1}, {_id: 86, k: 1}, {_id: 87, k: 1}, {_id: 88, k: 1}, {_id: 89, k: 1}, {_id: 90, k: 1}, {_id: 91, k: 1}, {_id: 92, k: 1}, {_id: 93, k: 1}, {_id: 94, k: 1}, {_id: 95, k: 1}, {_id: 96, k: 1}, {_id: 97, k: 1}, {_id: 98, k: 1}, {_id: 99, k: 1}, {_id: 100, k: 1}, {_id: 101, k: 1}, {_id: 102, k: 1}, {_id: 103, k: 1}, {_id: 104, k: 1}, {_id: 105, k: 1}, {_id: 106, k: 1}, {_id: 107, k: 1}, {_id: 108, k: 1}, {_id: 109, k: 1}, {_id: 110, k: 1}, {_id: 111, k: 1}, {_id: 112, k: 1}, {_id: 113, k: 1}, {_id: 114, k: 1}, {_id: 115, k: 1}, {_id: 116, k: 1}, {_id: 117, k: 1}, {_id: 118, k: 1}, {_id: 119, k: 1}, {_id: 120, k: 1}, {_id: 121, k: 1}, {_id: 122, k: 1}, {_id: 123, k: 1}, {_id: 124, k: 1}, {_id: 125, k: 1}, {_id: 126, k: 1}, {_id: 127, k: 1}, {_id: 128, k: 1}, {_id: 129, k: 1}, {_id: 130, k: 1}, {_id: 131, k: 1}, {_id: 132, k: 1}, {_id: 133, k: 1}, {_id: 134, k: 1}, {_id: 135, k: 1}, {_id: 136, k: 1}, {_id: 137, k: 1}, {_id: 138, k: 1}, {_id: 139, k: 1}, {_id: 140, k: 1}, {_id: 141, k: 1}, {_id: 142, k: 1}, {_id: 143, k: 1}, {_id: 144, k: 1}, {_id: 145, k: 1}, {_id: 146, k: 1}, {_id: 147, k: 1}, {_id: 148, k: 1}, {_id: 149, k: 1}, {_id: 150, k: 1}]
+    indexes: &idxBig
+    - {ns: test.big, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: big, $db: test, collectionUUID: &uBig {$binary: {base64: "wP/uAAAAQACAAAAAAAAAAg==", subType: "04"}}, query: {index: default, equals: {path: k, value: 1}}, intermediate: 1}
+    expect:
+      reply:
+        cursors:
+        - cursor: {id: {$numberLong: "0"}, nextBatch: [{type: count, count: {$numberLong: "150"}}], ns: test.big, type: meta}
+          ok: 1
+        - cursor: {id: {$$gt: {$numberLong: "0"}}, nextBatch: {$$len: 101}, ns: test.big, type: results}
+          ok: 1
+        ok: 1
+    capture: {rid: reply.cursors.1.cursor.id}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: rid}, $db: test, collection: big}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: {$$len: 49}, ns: test.big}             # getMore replies carry no type
+        ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # planShardedSearch
+  # ---------------------------------------------------------------------------------------------
+
+- id: cursors.plan.operator-default
+  title: planShardedSearch for a plain operator query returns the count-only merge pipeline
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/PlanShardedSearchCommand.java
+  - src/main/java/com/xgen/mongot/server/command/search/ShardedSearchPlanner.java
+  - src/main/java/com/xgen/mongot/server/command/search/definition/PlanShardedSearchCommandResponseDefinition.java
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client:
+      stream: s1
+      method: command
+      send: {planShardedSearch: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 1}}}
+    expect:
+      reply: &planCountOnlyLowerBound
+        ok: 1
+        metaPipeline:
+        - $group: {_id: {type: "$type", tag: "$tag", bucket: "$bucket"}, value: {$sum: "$count"}}
+        - $facet: {count: [$match: {_id.type: {$eq: count}}]}
+        - $replaceWith: {count: {lowerBound: {$first: "$count.value"}}}
+        sortSpec: {$searchScore: -1}
+        protocolVersion: 1
+
+- id: cursors.plan.no-index-access
+  title: planShardedSearch needs no index, collection or collectionUUID
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/PlanShardedSearchCommandDefinition.java       # collectionUUID optional
+  - src/main/java/com/xgen/mongot/server/command/search/PlanShardedSearchCommand.java
+  tags: [protocol]
+  steps:
+  - client:
+      stream: s1
+      method: command
+      send: {planShardedSearch: nowhere, $db: nodb, query: {index: whatever, equals: {path: g, value: 1}}}
+    expect:
+      reply: *planCountOnlyLowerBound
+
+- id: cursors.plan.count-total
+  title: count type total changes the replaceWith key to total
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/ShardedSearchPlanner.java       # countType, getReplaceWithStage
+  tags: [protocol]
+  steps:
+  - client:
+      stream: s1
+      method: command
+      send: {planShardedSearch: movies, $db: test, query: {index: default, equals: {path: g, value: 1}, count: {type: total}}}
+    expect:
+      reply:
+        ok: 1
+        metaPipeline:
+        - $group: {_id: {type: "$type", tag: "$tag", bucket: "$bucket"}, value: {$sum: "$count"}}
+        - $facet: {count: [$match: {_id.type: {$eq: count}}]}
+        - $replaceWith: {count: {total: {$first: "$count.value"}}}
+        sortSpec: {$searchScore: -1}
+        protocolVersion: 1
+
+- id: cursors.plan.string-facet
+  title: A string facet adds a $facet branch with sort and limit and a bucket $map in replaceWith
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/ShardedSearchPlanner.java       # buildStringFacetBucket, getBuckets
+  - src/main/java/com/xgen/mongot/index/query/collectors/FacetDefinition.java       # numBuckets default 10
+  tags: [protocol]
+  steps:
+  - client:
+      stream: s1
+      method: command
+      send:
+        planShardedSearch: movies
+        $db: test
+        query: {index: default, facet: {operator: {range: {path: year, gte: 1900}}, facets: {genres: {type: string, path: genre}}}}
+    expect:
+      reply:
+        ok: 1
+        metaPipeline:
+        - $group: {_id: {type: "$type", tag: "$tag", bucket: "$bucket"}, value: {$sum: "$count"}}
+        - $facet:
+            count: [$match: {_id.type: {$eq: count}}]
+            genres:
+            - $match: {_id.type: {$eq: facet}, _id.tag: {$eq: genres}}
+            - $sort: {value: -1, _id: 1}
+            - $limit: 10
+        - $replaceWith:
+            count: {lowerBound: {$first: "$count.value"}}
+            facet:
+              genres:
+                buckets:
+                  $map: {input: "$genres", as: bucket, in: {_id: "$$bucket._id.bucket", count: "$$bucket.value"}}
+        sortSpec: {$searchScore: -1}
+        protocolVersion: 1
+
+- id: cursors.plan.sort-needs-sharded-sort
+  title: A sort query is rejected unless searchFeatures.shardedSort is 1
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/ShardedSearchPlanner.java       # validateQueryAndConstructSortSpec
+  - src/main/java/com/xgen/mongot/server/command/search/PlanShardedSearchCommand.java       # ShardedSearchPlannerException -> createErrorBody
+  tags: [protocol, error]
+  steps:
+  - client:
+      stream: s1
+      method: command
+      send: {planShardedSearch: movies, $db: test, query: {index: default, equals: {path: g, value: 1}, sort: {year: -1}}}
+    expect:
+      reply: {ok: 0, errmsg: "Sharded sort is not supported for this MongoDB deployment"}
+
+- id: cursors.plan.sort-with-sharded-sort
+  title: With shardedSort 1 the sortSpec uses $searchSortValues._<n> keys
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/ShardedSearchPlanner.java       # constructSortSpec
+  tags: [protocol]
+  steps:
+  - client:
+      stream: s1
+      method: command
+      send: {planShardedSearch: movies, $db: test, query: {index: default, equals: {path: g, value: 1}, sort: {year: -1, title: 1}}, searchFeatures: {shardedSort: 1}}
+    expect:
+      reply:
+        ok: 1
+        metaPipeline:
+        - $group: {_id: {type: "$type", tag: "$tag", bucket: "$bucket"}, value: {$sum: "$count"}}
+        - $facet: {count: [$match: {_id.type: {$eq: count}}]}
+        - $replaceWith: {count: {lowerBound: {$first: "$count.value"}}}
+        sortSpec: {$searchSortValues._0: -1, $searchSortValues._1: 1}
+        protocolVersion: 1
+
+- id: cursors.plan.sort-beta-v1-keeps-score-sort
+  title: sortBetaV1 never produces a sharded sort spec
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/ShardedSearchPlanner.java       # SortBetaV1 -> DEFAULT_SORT_SPEC
+  tags: [protocol]
+  steps:
+  - client:
+      stream: s1
+      method: command
+      send: {planShardedSearch: movies, $db: test, query: {index: default, equals: {path: g, value: 1}, sortBetaV1: {year: -1}}}
+    expect:
+      reply: *planCountOnlyLowerBound
+
+- id: cursors.plan.sharded-sort-invalid
+  title: searchFeatures.shardedSort must be 0 or 1
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/PlanShardedSearchCommandDefinition.java       # SHARDED_SORT validate
+  tags: [protocol, error]
+  steps:
+  - client:
+      stream: s1
+      method: command
+      send: {planShardedSearch: movies, $db: test, query: {index: default, equals: {path: g, value: 1}}, searchFeatures: {shardedSort: 2}}
+    expect:
+      reply: {ok: 0, errmsg: "\"searchFeatures.shardedSort\" shardedSort must be set to 0 or 1"}
+
+- id: cursors.plan.missing-query
+  title: planShardedSearch without query is rejected
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/PlanShardedSearchCommandDefinition.java
+  tags: [protocol, error]
+  steps:
+  - client:
+      stream: s1
+      method: command
+      send: {planShardedSearch: movies, $db: test}
+    expect:
+      reply: {ok: 0, errmsg: "\"query\" is required"}
+
+  # ---------------------------------------------------------------------------------------------
+  # getMore and batch sizing
+  # ---------------------------------------------------------------------------------------------
+
+- id: cursors.getmore.default-batch-growth
+  title: Without batch options batches are 101 then grow by n^1.03 per batch (101, 115, 132, ...)
+  source:
+  - src/main/java/com/xgen/mongot/cursor/batch/BatchSizeStrategySelector.java
+  - src/main/java/com/xgen/mongot/cursor/batch/ExponentiallyIncreasingBatchSizeStrategy.java       # line 21
+  - src/main/java/com/xgen/mongot/cursor/MongotCursor.java       # adjust before every batch, line 80
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchBatchProducer.java       # first batch uses the initial topDocs
+  - src/main/java/com/xgen/mongot/server/command/search/GetMoreCommand.java
+  tags: [protocol]
+    # Strategy: created at 101, the first batch reuses the 101 docs of the initial search while the
+    # strategy adjusts to 115; the first getMore adjusts to 132 and fetches 132; the second adjusts
+    # to 152 and gets the remaining 67, fewer than asked, so the cursor is exhausted.
+  setup: &big300
+    mongod: &mongodBig300
+      topology: replicaSet
+      collections:
+      - ns: test.big
+        uuid: "c0ffee00-0000-4000-8000-000000000002"
+        docs: [{_id: 1, k: 1}, {_id: 2, k: 1}, {_id: 3, k: 1}, {_id: 4, k: 1}, {_id: 5, k: 1}, {_id: 6, k: 1}, {_id: 7, k: 1}, {_id: 8, k: 1}, {_id: 9, k: 1}, {_id: 10, k: 1}, {_id: 11, k: 1}, {_id: 12, k: 1}, {_id: 13, k: 1}, {_id: 14, k: 1}, {_id: 15, k: 1}, {_id: 16, k: 1}, {_id: 17, k: 1}, {_id: 18, k: 1}, {_id: 19, k: 1}, {_id: 20, k: 1}, {_id: 21, k: 1}, {_id: 22, k: 1}, {_id: 23, k: 1}, {_id: 24, k: 1}, {_id: 25, k: 1}, {_id: 26, k: 1}, {_id: 27, k: 1}, {_id: 28, k: 1}, {_id: 29, k: 1}, {_id: 30, k: 1}, {_id: 31, k: 1}, {_id: 32, k: 1}, {_id: 33, k: 1}, {_id: 34, k: 1}, {_id: 35, k: 1}, {_id: 36, k: 1}, {_id: 37, k: 1}, {_id: 38, k: 1}, {_id: 39, k: 1}, {_id: 40, k: 1}, {_id: 41, k: 1}, {_id: 42, k: 1}, {_id: 43, k: 1}, {_id: 44, k: 1}, {_id: 45, k: 1}, {_id: 46, k: 1}, {_id: 47, k: 1}, {_id: 48, k: 1}, {_id: 49, k: 1}, {_id: 50, k: 1}, {_id: 51, k: 1}, {_id: 52, k: 1}, {_id: 53, k: 1}, {_id: 54, k: 1}, {_id: 55, k: 1}, {_id: 56, k: 1}, {_id: 57, k: 1}, {_id: 58, k: 1}, {_id: 59, k: 1}, {_id: 60, k: 1}, {_id: 61, k: 1}, {_id: 62, k: 1}, {_id: 63, k: 1}, {_id: 64, k: 1}, {_id: 65, k: 1}, {_id: 66, k: 1}, {_id: 67, k: 1}, {_id: 68, k: 1}, {_id: 69, k: 1}, {_id: 70, k: 1}, {_id: 71, k: 1}, {_id: 72, k: 1}, {_id: 73, k: 1}, {_id: 74, k: 1}, {_id: 75, k: 1}, {_id: 76, k: 1}, {_id: 77, k: 1}, {_id: 78, k: 1}, {_id: 79, k: 1}, {_id: 80, k: 1}, {_id: 81, k: 1}, {_id: 82, k: 1}, {_id: 83, k: 1}, {_id: 84, k: 1}, {_id: 85, k: 1}, {_id: 86, k: 1}, {_id: 87, k: 1}, {_id: 88, k: 1}, {_id: 89, k: 1}, {_id: 90, k: 1}, {_id: 91, k: 1}, {_id: 92, k: 1}, {_id: 93, k: 1}, {_id: 94, k: 1}, {_id: 95, k: 1}, {_id: 96, k: 1}, {_id: 97, k: 1}, {_id: 98, k: 1}, {_id: 99, k: 1}, {_id: 100, k: 1}, {_id: 101, k: 1}, {_id: 102, k: 1}, {_id: 103, k: 1}, {_id: 104, k: 1}, {_id: 105, k: 1}, {_id: 106, k: 1}, {_id: 107, k: 1}, {_id: 108, k: 1}, {_id: 109, k: 1}, {_id: 110, k: 1}, {_id: 111, k: 1}, {_id: 112, k: 1}, {_id: 113, k: 1}, {_id: 114, k: 1}, {_id: 115, k: 1}, {_id: 116, k: 1}, {_id: 117, k: 1}, {_id: 118, k: 1}, {_id: 119, k: 1}, {_id: 120, k: 1}, {_id: 121, k: 1}, {_id: 122, k: 1}, {_id: 123, k: 1}, {_id: 124, k: 1}, {_id: 125, k: 1}, {_id: 126, k: 1}, {_id: 127, k: 1}, {_id: 128, k: 1}, {_id: 129, k: 1}, {_id: 130, k: 1}, {_id: 131, k: 1}, {_id: 132, k: 1}, {_id: 133, k: 1}, {_id: 134, k: 1}, {_id: 135, k: 1}, {_id: 136, k: 1}, {_id: 137, k: 1}, {_id: 138, k: 1}, {_id: 139, k: 1}, {_id: 140, k: 1}, {_id: 141, k: 1}, {_id: 142, k: 1}, {_id: 143, k: 1}, {_id: 144, k: 1}, {_id: 145, k: 1}, {_id: 146, k: 1}, {_id: 147, k: 1}, {_id: 148, k: 1}, {_id: 149, k: 1}, {_id: 150, k: 1}, {_id: 151, k: 1}, {_id: 152, k: 1}, {_id: 153, k: 1}, {_id: 154, k: 1}, {_id: 155, k: 1}, {_id: 156, k: 1}, {_id: 157, k: 1}, {_id: 158, k: 1}, {_id: 159, k: 1}, {_id: 160, k: 1}, {_id: 161, k: 1}, {_id: 162, k: 1}, {_id: 163, k: 1}, {_id: 164, k: 1}, {_id: 165, k: 1}, {_id: 166, k: 1}, {_id: 167, k: 1}, {_id: 168, k: 1}, {_id: 169, k: 1}, {_id: 170, k: 1}, {_id: 171, k: 1}, {_id: 172, k: 1}, {_id: 173, k: 1}, {_id: 174, k: 1}, {_id: 175, k: 1}, {_id: 176, k: 1}, {_id: 177, k: 1}, {_id: 178, k: 1}, {_id: 179, k: 1}, {_id: 180, k: 1}, {_id: 181, k: 1}, {_id: 182, k: 1}, {_id: 183, k: 1}, {_id: 184, k: 1}, {_id: 185, k: 1}, {_id: 186, k: 1}, {_id: 187, k: 1}, {_id: 188, k: 1}, {_id: 189, k: 1}, {_id: 190, k: 1}, {_id: 191, k: 1}, {_id: 192, k: 1}, {_id: 193, k: 1}, {_id: 194, k: 1}, {_id: 195, k: 1}, {_id: 196, k: 1}, {_id: 197, k: 1}, {_id: 198, k: 1}, {_id: 199, k: 1}, {_id: 200, k: 1}, {_id: 201, k: 1}, {_id: 202, k: 1}, {_id: 203, k: 1}, {_id: 204, k: 1}, {_id: 205, k: 1}, {_id: 206, k: 1}, {_id: 207, k: 1}, {_id: 208, k: 1}, {_id: 209, k: 1}, {_id: 210, k: 1}, {_id: 211, k: 1}, {_id: 212, k: 1}, {_id: 213, k: 1}, {_id: 214, k: 1}, {_id: 215, k: 1}, {_id: 216, k: 1}, {_id: 217, k: 1}, {_id: 218, k: 1}, {_id: 219, k: 1}, {_id: 220, k: 1}, {_id: 221, k: 1}, {_id: 222, k: 1}, {_id: 223, k: 1}, {_id: 224, k: 1}, {_id: 225, k: 1}, {_id: 226, k: 1}, {_id: 227, k: 1}, {_id: 228, k: 1}, {_id: 229, k: 1}, {_id: 230, k: 1}, {_id: 231, k: 1}, {_id: 232, k: 1}, {_id: 233, k: 
+              1}, {_id: 234, k: 1}, {_id: 235, k: 1}, {_id: 236, k: 1}, {_id: 237, k: 1}, {_id: 238, k: 1}, {_id: 239, k: 1}, {_id: 240, k: 1}, {_id: 241, k: 1}, {_id: 242, k: 1}, {_id: 243, k: 1}, {_id: 244, k: 1}, {_id: 245, k: 1}, {_id: 246, k: 1}, {_id: 247, k: 1}, {_id: 248, k: 1}, {_id: 249, k: 1}, {_id: 250, k: 1}, {_id: 251, k: 1}, {_id: 252, k: 1}, {_id: 253, k: 1}, {_id: 254, k: 1}, {_id: 255, k: 1}, {_id: 256, k: 1}, {_id: 257, k: 1}, {_id: 258, k: 1}, {_id: 259, k: 1}, {_id: 260, k: 1}, {_id: 261, k: 1}, {_id: 262, k: 1}, {_id: 263, k: 1}, {_id: 264, k: 1}, {_id: 265, k: 1}, {_id: 266, k: 1}, {_id: 267, k: 1}, {_id: 268, k: 1}, {_id: 269, k: 1}, {_id: 270, k: 1}, {_id: 271, k: 1}, {_id: 272, k: 1}, {_id: 273, k: 1}, {_id: 274, k: 1}, {_id: 275, k: 1}, {_id: 276, k: 1}, {_id: 277, k: 1}, {_id: 278, k: 1}, {_id: 279, k: 1}, {_id: 280, k: 1}, {_id: 281, k: 1}, {_id: 282, k: 1}, {_id: 283, k: 1}, {_id: 284, k: 1}, {_id: 285, k: 1}, {_id: 286, k: 1}, {_id: 287, k: 1}, {_id: 288, k: 1}, {_id: 289, k: 1}, {_id: 290, k: 1}, {_id: 291, k: 1}, {_id: 292, k: 1}, {_id: 293, k: 1}, {_id: 294, k: 1}, {_id: 295, k: 1}, {_id: 296, k: 1}, {_id: 297, k: 1}, {_id: 298, k: 1}, {_id: 299, k: 1}, {_id: 300, k: 1}]
+    indexes: *idxBig
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: big, $db: test, collectionUUID: *uBig, query: {index: default, equals: {path: k, value: 1}}}
+    expect:
+      reply:
+        cursor: {id: {$$gt: {$numberLong: "0"}}, nextBatch: {$$len: 101}, ns: test.big}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "300"}}}}
+        ok: 1
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply:
+        cursor: {id: {$$ref: cid}, nextBatch: {$$len: 132}, ns: test.big}
+        ok: 1
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: {$$len: 67}, ns: test.big}
+        ok: 1
+
+- id: cursors.getmore.exactly-101
+  title: Exactly 101 hits leave the cursor open after the first batch; the next getMore is empty with id 0
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneOperatorSearchManager.java       # line 48 luceneExhausted = length < batchSize
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchBatchProducer.java       # updateExhausted
+  tags: [protocol]
+  setup:
+    mongod:
+      topology: replicaSet
+      collections:
+      - ns: test.big
+        uuid: "c0ffee00-0000-4000-8000-000000000002"
+        docs: [{_id: 1, k: 1}, {_id: 2, k: 1}, {_id: 3, k: 1}, {_id: 4, k: 1}, {_id: 5, k: 1}, {_id: 6, k: 1}, {_id: 7, k: 1}, {_id: 8, k: 1}, {_id: 9, k: 1}, {_id: 10, k: 1}, {_id: 11, k: 1}, {_id: 12, k: 1}, {_id: 13, k: 1}, {_id: 14, k: 1}, {_id: 15, k: 1}, {_id: 16, k: 1}, {_id: 17, k: 1}, {_id: 18, k: 1}, {_id: 19, k: 1}, {_id: 20, k: 1}, {_id: 21, k: 1}, {_id: 22, k: 1}, {_id: 23, k: 1}, {_id: 24, k: 1}, {_id: 25, k: 1}, {_id: 26, k: 1}, {_id: 27, k: 1}, {_id: 28, k: 1}, {_id: 29, k: 1}, {_id: 30, k: 1}, {_id: 31, k: 1}, {_id: 32, k: 1}, {_id: 33, k: 1}, {_id: 34, k: 1}, {_id: 35, k: 1}, {_id: 36, k: 1}, {_id: 37, k: 1}, {_id: 38, k: 1}, {_id: 39, k: 1}, {_id: 40, k: 1}, {_id: 41, k: 1}, {_id: 42, k: 1}, {_id: 43, k: 1}, {_id: 44, k: 1}, {_id: 45, k: 1}, {_id: 46, k: 1}, {_id: 47, k: 1}, {_id: 48, k: 1}, {_id: 49, k: 1}, {_id: 50, k: 1}, {_id: 51, k: 1}, {_id: 52, k: 1}, {_id: 53, k: 1}, {_id: 54, k: 1}, {_id: 55, k: 1}, {_id: 56, k: 1}, {_id: 57, k: 1}, {_id: 58, k: 1}, {_id: 59, k: 1}, {_id: 60, k: 1}, {_id: 61, k: 1}, {_id: 62, k: 1}, {_id: 63, k: 1}, {_id: 64, k: 1}, {_id: 65, k: 1}, {_id: 66, k: 1}, {_id: 67, k: 1}, {_id: 68, k: 1}, {_id: 69, k: 1}, {_id: 70, k: 1}, {_id: 71, k: 1}, {_id: 72, k: 1}, {_id: 73, k: 1}, {_id: 74, k: 1}, {_id: 75, k: 1}, {_id: 76, k: 1}, {_id: 77, k: 1}, {_id: 78, k: 1}, {_id: 79, k: 1}, {_id: 80, k: 1}, {_id: 81, k: 1}, {_id: 82, k: 1}, {_id: 83, k: 1}, {_id: 84, k: 1}, {_id: 85, k: 1}, {_id: 86, k: 1}, {_id: 87, k: 1}, {_id: 88, k: 1}, {_id: 89, k: 1}, {_id: 90, k: 1}, {_id: 91, k: 1}, {_id: 92, k: 1}, {_id: 93, k: 1}, {_id: 94, k: 1}, {_id: 95, k: 1}, {_id: 96, k: 1}, {_id: 97, k: 1}, {_id: 98, k: 1}, {_id: 99, k: 1}, {_id: 100, k: 1}, {_id: 101, k: 1}]
+    indexes: *idxBig
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: big, $db: test, collectionUUID: *uBig, query: {index: default, equals: {path: k, value: 1}}}
+    expect:
+      reply:
+        cursor: {id: {$$gt: {$numberLong: "0"}}, nextBatch: {$$len: 101}, ns: test.big}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "101"}}}}
+        ok: 1
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.big}
+        ok: 1
+
+- id: cursors.getmore.batchsize-adjustable
+  title: batchSize sets the first batch; a getMore batchSize changes it and later getMores keep it
+  source:
+  - src/main/java/com/xgen/mongot/cursor/batch/AdjustableBatchSizeStrategy.java       # computeNextBatchSize
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/BatchOptionsDefinition.java
+  tags: [protocol]
+    # 60 hits: 10, then 25, then 25 (exactly the rest; 25 is not fewer than 25 so the cursor stays
+    # open), then an empty exhausted batch.
+  setup: &big60
+    mongod:
+      topology: replicaSet
+      collections:
+      - ns: test.big
+        uuid: "c0ffee00-0000-4000-8000-000000000002"
+        docs: [{_id: 1, k: 1}, {_id: 2, k: 1}, {_id: 3, k: 1}, {_id: 4, k: 1}, {_id: 5, k: 1}, {_id: 6, k: 1}, {_id: 7, k: 1}, {_id: 8, k: 1}, {_id: 9, k: 1}, {_id: 10, k: 1}, {_id: 11, k: 1}, {_id: 12, k: 1}, {_id: 13, k: 1}, {_id: 14, k: 1}, {_id: 15, k: 1}, {_id: 16, k: 1}, {_id: 17, k: 1}, {_id: 18, k: 1}, {_id: 19, k: 1}, {_id: 20, k: 1}, {_id: 21, k: 1}, {_id: 22, k: 1}, {_id: 23, k: 1}, {_id: 24, k: 1}, {_id: 25, k: 1}, {_id: 26, k: 1}, {_id: 27, k: 1}, {_id: 28, k: 1}, {_id: 29, k: 1}, {_id: 30, k: 1}, {_id: 31, k: 1}, {_id: 32, k: 1}, {_id: 33, k: 1}, {_id: 34, k: 1}, {_id: 35, k: 1}, {_id: 36, k: 1}, {_id: 37, k: 1}, {_id: 38, k: 1}, {_id: 39, k: 1}, {_id: 40, k: 1}, {_id: 41, k: 1}, {_id: 42, k: 1}, {_id: 43, k: 1}, {_id: 44, k: 1}, {_id: 45, k: 1}, {_id: 46, k: 1}, {_id: 47, k: 1}, {_id: 48, k: 1}, {_id: 49, k: 1}, {_id: 50, k: 1}, {_id: 51, k: 1}, {_id: 52, k: 1}, {_id: 53, k: 1}, {_id: 54, k: 1}, {_id: 55, k: 1}, {_id: 56, k: 1}, {_id: 57, k: 1}, {_id: 58, k: 1}, {_id: 59, k: 1}, {_id: 60, k: 1}]
+    indexes: *idxBig
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: big, $db: test, collectionUUID: *uBig, query: {index: default, equals: {path: k, value: 1}}, cursorOptions: {batchSize: 10}}
+    expect:
+      reply:
+        cursor: {id: {$$gt: {$numberLong: "0"}}, nextBatch: {$$len: 10}, ns: test.big}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "60"}}}}
+        ok: 1
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big, cursorOptions: {batchSize: 25}}
+    expect:
+      reply: {cursor: {id: {$$ref: cid}, nextBatch: {$$len: 25}, ns: test.big}, ok: 1}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply: {cursor: {id: {$$ref: cid}, nextBatch: {$$len: 25}, ns: test.big}, ok: 1}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply: {cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.big}, ok: 1}
+
+- id: cursors.getmore.batchsize-default-then-explicit
+  title: A cursor opened without options keeps the exponential strategy even when getMore sends batchSize
+  source:
+  - src/main/java/com/xgen/mongot/cursor/batch/BatchSizeStrategySelector.java       # strategy chosen once, at creation
+  - src/main/java/com/xgen/mongot/cursor/batch/ExponentiallyIncreasingBatchSizeStrategy.java       # adjust ignores options
+  tags: [protocol]
+  setup: *big300
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: big, $db: test, collectionUUID: *uBig, query: {index: default, equals: {path: k, value: 1}}}
+    expect:
+      reply:
+        cursor: {id: {$$gt: {$numberLong: "0"}}, nextBatch: {$$len: 101}, ns: test.big}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "300"}}}}
+        ok: 1
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big, cursorOptions: {batchSize: 5}}
+    expect:
+      reply: {cursor: {id: {$$ref: cid}, nextBatch: {$$len: 132}, ns: test.big}, ok: 1}
+
+- id: cursors.getmore.docsrequested-oversubscription
+  title: docsRequested is multiplied by 1.064 and rounded up, with a floor of 10
+  source:
+  - src/main/java/com/xgen/mongot/cursor/batch/AdjustableBatchSizeStrategy.java       # lines 13, 55-60
+  - src/main/java/com/xgen/mongot/cursor/batch/BatchSizeStrategy.java       # MINIMUM_BATCH_SIZE 10
+  tags: [protocol]
+    # 60 hits: docsRequested 20 -> ceil(21.28) = 22; getMore docsRequested 5 -> ceil(5.32) = 6 -> 10;
+    # getMore docsRequested 0 -> 0 -> 10; then 18 left, docsRequested 100 -> 107 -> 18, exhausted.
+  setup: *big60
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: big, $db: test, collectionUUID: *uBig, query: {index: default, equals: {path: k, value: 1}}, cursorOptions: {docsRequested: 20}}
+    expect:
+      reply:
+        cursor: {id: {$$gt: {$numberLong: "0"}}, nextBatch: {$$len: 22}, ns: test.big}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "60"}}}}
+        ok: 1
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big, cursorOptions: {docsRequested: 5}}
+    expect:
+      reply: {cursor: {id: {$$ref: cid}, nextBatch: {$$len: 10}, ns: test.big}, ok: 1}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big, cursorOptions: {docsRequested: 0}}
+    expect:
+      reply: {cursor: {id: {$$ref: cid}, nextBatch: {$$len: 10}, ns: test.big}, ok: 1}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big, cursorOptions: {docsRequested: 100}}
+    expect:
+      reply: {cursor: {id: {$numberLong: "0"}, nextBatch: {$$len: 18}, ns: test.big}, ok: 1}
+
+- id: cursors.getmore.docsrequested-stored-source
+  title: With returnStoredSource, docsRequested is not oversubscribed and results carry storedSource instead of _id
+  source:
+  - src/main/java/com/xgen/mongot/cursor/batch/AdjustableBatchSizeStrategy.java       # line 56
+  - src/main/java/com/xgen/mongot/index/SearchResult.java
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchBatchProducer.java       # id only when storedSource is empty
+  tags: [protocol]
+  setup:
+    mongod:
+      topology: replicaSet
+      collections:
+      - ns: test.big
+        uuid: "c0ffee00-0000-4000-8000-000000000002"
+        docs: [{_id: 1, k: 1}, {_id: 2, k: 1}, {_id: 3, k: 1}, {_id: 4, k: 1}, {_id: 5, k: 1}, {_id: 6, k: 1}, {_id: 7, k: 1}, {_id: 8, k: 1}, {_id: 9, k: 1}, {_id: 10, k: 1}, {_id: 11, k: 1}, {_id: 12, k: 1}, {_id: 13, k: 1}, {_id: 14, k: 1}, {_id: 15, k: 1}, {_id: 16, k: 1}, {_id: 17, k: 1}, {_id: 18, k: 1}, {_id: 19, k: 1}, {_id: 20, k: 1}, {_id: 21, k: 1}, {_id: 22, k: 1}, {_id: 23, k: 1}, {_id: 24, k: 1}, {_id: 25, k: 1}, {_id: 26, k: 1}, {_id: 27, k: 1}, {_id: 28, k: 1}, {_id: 29, k: 1}, {_id: 30, k: 1}, {_id: 31, k: 1}, {_id: 32, k: 1}, {_id: 33, k: 1}, {_id: 34, k: 1}, {_id: 35, k: 1}, {_id: 36, k: 1}, {_id: 37, k: 1}, {_id: 38, k: 1}, {_id: 39, k: 1}, {_id: 40, k: 1}, {_id: 41, k: 1}, {_id: 42, k: 1}, {_id: 43, k: 1}, {_id: 44, k: 1}, {_id: 45, k: 1}, {_id: 46, k: 1}, {_id: 47, k: 1}, {_id: 48, k: 1}, {_id: 49, k: 1}, {_id: 50, k: 1}, {_id: 51, k: 1}, {_id: 52, k: 1}, {_id: 53, k: 1}, {_id: 54, k: 1}, {_id: 55, k: 1}, {_id: 56, k: 1}, {_id: 57, k: 1}, {_id: 58, k: 1}, {_id: 59, k: 1}, {_id: 60, k: 1}]
+    indexes:
+    - {ns: test.big, name: default, type: search, definition: {mappings: {dynamic: true}, storedSource: true}}
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: big, $db: test, collectionUUID: *uBig, query: {index: default, equals: {path: k, value: 1}, returnStoredSource: true}, cursorOptions: {docsRequested: 20}}
+    expect:
+      reply:
+        cursor:
+          id: {$$gt: {$numberLong: "0"}}
+          nextBatch: {$$len: 20}
+          ns: test.big
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "60"}}}}
+        ok: 1
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big, cursorOptions: {batchSize: 1}}
+    expect:
+      reply:
+        cursor:
+          id: {$$ref: cid}
+              # storedSource: true keeps the whole source document; no top-level _id when storedSource is present
+          nextBatch: [{$searchScore: 1.0, storedSource: {_id: {$$type: int}, k: 1}}]
+          ns: test.big
+        ok: 1
+
+- id: cursors.getmore.options-both
+  title: getMore cursorOptions with both docsRequested and batchSize is rejected by the parser group check
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/BatchOptionsDefinition.java       # line 38
+  - src/main/java/com/xgen/mongot/util/bson/parser/ParsedFieldGroup.java       # "at most one of [%s] may be present"
+  tags: [protocol, error]
+  setup: *big150
+  steps:
+  - client: &openBig150
+      stream: s1
+      method: search
+      send: {search: big, $db: test, collectionUUID: *uBig, query: {index: default, equals: {path: k, value: 1}}}
+    expect: &openBig150Expect
+      reply:
+        cursor: {id: {$$gt: {$numberLong: "0"}}, nextBatch: {$$len: 101}, ns: test.big}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "150"}}}}
+        ok: 1
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big, cursorOptions: {docsRequested: 5, batchSize: 5}}
+    expect:
+      reply: {ok: 0, errmsg: "\"cursorOptions\" at most one of [docsRequested, batchSize] may be present"}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    note: the rejected getMore did not touch the cursor
+    expect:
+      reply: {cursor: {id: {$numberLong: "0"}, nextBatch: {$$len: 49}, ns: test.big}, ok: 1}
+
+- id: cursors.getmore.options-negative
+  title: getMore cursorOptions.batchSize below 0 is rejected
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/BatchOptionsDefinition.java       # line 22
+  tags: [protocol, error]
+  setup: *big150
+  steps:
+  - client: *openBig150
+    expect: *openBig150Expect
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big, cursorOptions: {batchSize: -3}}
+    expect:
+      reply: {ok: 0, errmsg: "\"cursorOptions.batchSize\" cannot be negative"}
+
+- id: cursors.getmore.id-zero
+  title: getMore with cursor id 0 is rejected by the parser before any stream check
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/GetMoreCommandDefinition.java       # line 14 mustBePositive
+  - src/main/java/com/xgen/mongot/util/bson/parser/NumericField.java       # "must be positive"
+  tags: [protocol, error]
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$numberLong: "0"}, $db: test, collection: big}
+    expect:
+      reply: {ok: 0, errmsg: "\"getMore\" must be positive"}
+
+- id: cursors.getmore.id-negative
+  title: getMore with a negative cursor id is rejected
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/GetMoreCommandDefinition.java
+  tags: [protocol, error]
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$numberLong: "-7"}, $db: test, collection: big}
+    expect:
+      reply: {ok: 0, errmsg: "\"getMore\" must be positive"}
+
+- id: cursors.getmore.id-not-number
+  title: getMore with a string cursor id is rejected
+  source:
+  - src/main/java/com/xgen/mongot/util/bson/parser/LongField.java       # TypeDescription.NUMBER
+  tags: [protocol, error]
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: "12", $db: test, collection: big}
+    expect:
+      reply: {ok: 0, errmsg: "\"getMore\" must be a number"}
+
+- id: cursors.getmore.id-int32-accepted
+  title: getMore accepts the cursor id as int32 when it fits (the long field parser widens int32)
+  source:
+  - src/main/java/com/xgen/mongot/util/bson/parser/LongField.java       # INT32 branch
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java       # ownership check compares longs
+  tags: [protocol]
+    # Cursor ids start at a random value in [1, Long.MAX_VALUE] (CursorIdSupplier.java), so an id
+    # that fits in int32 cannot be produced on demand. Only the parser part is checkable: a small
+    # int32 id on a stream with a cursor gets past parsing to the ownership check.
+  setup: *big150
+  steps:
+  - client: *openBig150
+    expect: *openBig150Expect
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: 3, $db: test, collection: big}
+    expect:
+      reply: {ok: 0, errmsg: "getMore addresses a cursor that was not created by this gRPC stream"}
+
+- id: cursors.getmore.no-cursor-on-stream
+  title: getMore on a stream that created no cursor fails with "gRPC stream is broken"
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java       # lines 192-194
+  tags: [protocol, error]
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$numberLong: "12345"}, $db: test, collection: big}
+    expect:
+      reply: {ok: 0, errmsg: "gRPC stream is broken"}
+
+- id: cursors.getmore.foreign-cursor
+  title: A cursor can only be continued on the stream that created it
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java       # lines 199-204
+  tags: [protocol, error]
+  setup: *big150
+  steps:
+  - client: *openBig150
+    expect: *openBig150Expect
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s2
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    note: s2 created nothing
+    expect:
+      reply: {ok: 0, errmsg: "gRPC stream is broken"}
+  - client:
+      stream: s2
+      method: search
+      send: {search: big, $db: test, collectionUUID: *uBig, query: {index: default, equals: {path: k, value: 1}}}
+    expect: *openBig150Expect
+  - client:
+      stream: s2
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply: {ok: 0, errmsg: "getMore addresses a cursor that was not created by this gRPC stream"}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    note: the owner can still use it
+    expect:
+      reply: {cursor: {id: {$numberLong: "0"}, nextBatch: {$$len: 49}, ns: test.big}, ok: 1}
+
+- id: cursors.getmore.second-search-replaces-stream-cursors
+  title: A second search on a stream replaces the stream's cursor list, so the first cursor is no longer addressable
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java       # lines 212-216 overwrite, 199-204 check
+  tags: [protocol, error]
+  setup: *big150
+  steps:
+  - client: *openBig150
+    expect: *openBig150Expect
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s1
+      method: search
+      send: {search: big, $db: test, collectionUUID: *uBig, query: {index: default, equals: {path: k, value: 1}}}
+    expect: *openBig150Expect
+    capture: {cid2: reply.cursor.id}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply: {ok: 0, errmsg: "getMore addresses a cursor that was not created by this gRPC stream"}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid2}, $db: test, collection: big}
+    expect:
+      reply: {cursor: {id: {$numberLong: "0"}, nextBatch: {$$len: 49}, ns: test.big}, ok: 1}
+
+- id: cursors.getmore.empty-search-also-replaces-stream-cursors
+  title: A search on a missing index creates an (empty) cursor too, so it also replaces the stream's cursor list
+  source:
+  - src/main/java/com/xgen/mongot/cursor/NullIndexCursorManager.java       # createCursor registers an id
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # line 503 createdCursorIds.add
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java       # lines 212-216
+  tags: [protocol, error]
+  setup: *big150
+  steps:
+  - client: *openBig150
+    expect: *openBig150Expect
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s1
+      method: search
+      send: {search: big, $db: test, collectionUUID: *uBig, query: {index: nosuchindex, equals: {path: k, value: 1}}}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.big}
+        vars: {SEARCH_META: {count: {total: {$numberLong: "0"}}}}
+        ok: 1
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply: {ok: 0, errmsg: "getMore addresses a cursor that was not created by this gRPC stream"}
+
+- id: cursors.getmore.failed-search-keeps-stream-cursors
+  title: A search that fails before creating a cursor leaves the stream's cursor list untouched
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java       # list replaced only when the command created ids
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # query parse error before newCursor
+  tags: [protocol]
+  setup: *big150
+  steps:
+  - client: *openBig150
+    expect: *openBig150Expect
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s1
+      method: search
+      send: {search: big, $db: test, collectionUUID: *uBig, query: {index: default, equals: {path: k}}}
+    expect:
+      reply: {ok: 0, errmsg: {$$type: string}}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply: {cursor: {id: {$numberLong: "0"}, nextBatch: {$$len: 49}, ns: test.big}, ok: 1}
+
+- id: cursors.getmore.after-exhaustion
+  title: "getMore on a cursor that already returned id 0 fails with \"cursorId: <id>\""
+  source:
+  - src/main/java/com/xgen/mongot/cursor/IndexCursorManagerImpl.java       # exhausted batch -> doKillCursor
+  - src/main/java/com/xgen/mongot/cursor/MongotCursorManagerImpl.java       # checkCursorExhausted
+  - src/main/java/com/xgen/mongot/server/command/search/GetMoreCommand.java       # lines 103-104
+  - src/main/java/com/xgen/mongot/cursor/MongotCursorNotFoundException.java       # line 12
+  tags: [protocol, error]
+  setup: *big150
+  steps:
+  - client: *openBig150
+    expect: *openBig150Expect
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply: {cursor: {id: {$numberLong: "0"}, nextBatch: {$$len: 49}, ns: test.big}, ok: 1}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+          # The message is "cursorId: " + the captured id. The format has no way to build a string
+          # from a captured value, so the shape is pinned with a regex.
+      reply: {ok: 0, errmsg: {$$regex: "^cursorId: [0-9]+$"}}
+
+- id: cursors.getmore.idle-expiry
+  title: A cursor idle longer than cursorIdleTimeMs is killed by the idle killer
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/AdvancedConfigs.java       # advancedConfigs.cursor, line 63
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityCursorConfig.java
+  - src/main/java/com/xgen/mongot/cursor/MongotCursorManagerImpl.java       # lines 114-120
+  - src/main/java/com/xgen/mongot/cursor/IndexCursorManagerImpl.java       # line 244
+  tags: [protocol, error]
+  setup:
+    mongot:
+      config: {advancedConfigs: {cursor: {idleCursorHandlingRateMs: 250, cursorIdleTimeMs: 1000}}}
+    mongod: *mongodBig150
+    indexes: *idxBig
+  steps:
+  - client: *openBig150
+    expect: *openBig150Expect
+    capture: {cid: reply.cursor.id}
+  - wait: {ms: 2000}                   # > cursorIdleTimeMs + idleCursorHandlingRateMs
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply: {ok: 0, errmsg: {$$regex: "^cursorId: [0-9]+$"}}
+
+- id: cursors.getmore.activity-keeps-cursor-alive
+  title: Each getMore resets the idle clock, so a cursor used more often than cursorIdleTimeMs survives
+  source:
+  - src/main/java/com/xgen/mongot/cursor/MongotCursor.java       # lastOperationTime set on every batch
+  - src/main/java/com/xgen/mongot/cursor/IndexCursorManagerImpl.java       # killIdleCursorsSince
+  tags: [protocol]
+  setup:
+    mongot:
+      config: {advancedConfigs: {cursor: {idleCursorHandlingRateMs: 250, cursorIdleTimeMs: 3000}}}
+    mongod: *mongodBig300
+    indexes: *idxBig
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: big, $db: test, collectionUUID: *uBig, query: {index: default, equals: {path: k, value: 1}}}
+    expect:
+      reply:
+        cursor: {id: {$$gt: {$numberLong: "0"}}, nextBatch: {$$len: 101}, ns: test.big}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "300"}}}}
+        ok: 1
+    capture: {cid: reply.cursor.id}
+  - wait: {ms: 2000}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply: {cursor: {id: {$$ref: cid}, nextBatch: {$$len: 132}, ns: test.big}, ok: 1}
+  - wait: {ms: 2000}                   # 4 s since creation, 2 s since last use
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply: {cursor: {id: {$numberLong: "0"}, nextBatch: {$$len: 67}, ns: test.big}, ok: 1}
+
+- id: cursors.getmore.snapshot-ignores-later-inserts
+  title: An open cursor keeps reading the searcher it was created on; documents inserted later do not appear
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchBatchProducer.java       # holds searcherReference until close
+  tags: [protocol, replication]
+  setup: *big150
+  steps:
+  - client: *openBig150
+    expect: *openBig150Expect
+    capture: {cid: reply.cursor.id}
+  - mongod: {insert: {ns: test.big, docs: [{_id: 1001, k: 1}, {_id: 1002, k: 1}, {_id: 1003, k: 1}]}}
+  - wait:
+      until:
+        client: {stream: w, method: search, send: {search: big, $db: test, collectionUUID: *uBig, query: {index: default, equals: {path: k, value: 1}, count: {type: total}}}}
+        expect: {reply: {vars: {SEARCH_META: {count: {total: {$numberLong: "153"}}}}}}
+      timeoutMs: 30000
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply: {cursor: {id: {$numberLong: "0"}, nextBatch: {$$len: 49}, ns: test.big}, ok: 1}
+
+- id: cursors.getmore.snapshot-ignores-later-deletes
+  title: Deleting documents after the cursor opened does not shrink the cursor's remaining results
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchBatchProducer.java
+  tags: [protocol, replication]
+  setup: *big150
+  steps:
+  - client: *openBig150
+    expect: *openBig150Expect
+    capture: {cid: reply.cursor.id}
+  - mongod: {delete: {ns: test.big, filter: {_id: {$gte: 1}}}}
+  - wait:
+      until:
+        client: {stream: w, method: search, send: {search: big, $db: test, collectionUUID: *uBig, query: {index: default, equals: {path: k, value: 1}}}}
+        expect: {reply: {cursor: {nextBatch: []}}}
+      timeoutMs: 30000
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply: {cursor: {id: {$numberLong: "0"}, nextBatch: {$$len: 49}, ns: test.big}, ok: 1}
+
+- id: cursors.getmore.survives-primary-stepdown
+  title: Open cursors are local to mongot and keep working across a replica set primary change
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/GetMoreCommand.java       # getMore never contacts mongod
+  tags: [protocol, replication]
+  setup: *big150
+  steps:
+  - client: *openBig150
+    expect: *openBig150Expect
+    capture: {cid: reply.cursor.id}
+  - mongod: {stepDown: {}}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply: {cursor: {id: {$numberLong: "0"}, nextBatch: {$$len: 49}, ns: test.big}, ok: 1}
+
+- id: cursors.getmore.index-drop-kills-cursor
+  title: Dropping the index kills its open cursors
+  source:
+  - src/main/java/com/xgen/mongot/cursor/MongotCursorManagerImpl.java       # killIndexCursors
+  - src/main/java/com/xgen/mongot/cursor/IndexCursorManagerImpl.java       # killAll
+  tags: [protocol, error, replication]
+  setup: *big150
+  steps:
+  - client: *openBig150
+    expect: *openBig150Expect
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: m
+      method: manage
+      send: {manageSearchIndex: big, collectionUUID: "c0ffee00-0000-4000-8000-000000000002", $db: test, userCommand: {dropSearchIndex: big, name: default}}
+    expect:
+      reply: {ok: 1}
+  - wait:
+      until:
+        client: {stream: w, method: search, send: {search: big, $db: test, collectionUUID: *uBig, query: {index: default, equals: {path: k, value: 1}}}}
+            # the dropped index is gone from the catalog: empty cursor with count total 0
+        expect: {reply: {vars: {SEARCH_META: {count: {total: {$numberLong: "0"}}}}}}
+      timeoutMs: 30000
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply: {ok: 0, errmsg: {$$regex: "^cursorId: [0-9]+$"}}
+
+- id: cursors.getmore.restart-forgets-cursors
+  title: After a mongot restart, a new stream cannot continue a cursor id from before the restart
+  source:
+  - src/main/java/com/xgen/mongot/cursor/CursorIdSupplier.java       # ids are not persisted
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java       # lines 192-194
+  tags: [protocol, error, restart]
+  setup: *big150
+  steps:
+  - client: *openBig150
+    expect: *openBig150Expect
+    capture: {cid: reply.cursor.id}
+  - mongot: restart
+  - wait: {index: {ns: test.big, name: default, status: READY}, timeoutMs: 60000}
+  - client:
+      stream: s2
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply: {ok: 0, errmsg: "gRPC stream is broken"}
+
+- id: cursors.getmore.cursor-ids-distinct
+  title: Cursor ids are positive, distinct, and consecutive cursors get increasing ids unless they wrap
+  source:
+  - src/main/java/com/xgen/mongot/cursor/CursorIdSupplier.java       # nextId increments within [1, Long.MAX_VALUE]
+  tags: [protocol]
+  setup: *big150
+  steps:
+  - client: *openBig150
+    expect: *openBig150Expect
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s2
+      method: search
+      send: {search: big, $db: test, collectionUUID: *uBig, query: {index: default, equals: {path: k, value: 1}}}
+    expect:
+      reply:
+            # The start is random, so wrap-around after Long.MAX_VALUE is possible in theory; the
+            # narrowest true statement is that the ids differ.
+        cursor: {id: {$$ne: {$$ref: cid}}, nextBatch: {$$len: 101}, ns: test.big}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "150"}}}}
+        ok: 1
+
+- id: cursors.getmore.size-soft-limit
+  title: Batches stop before 16 MiB minus the reply envelope; four 4 MB stored documents fit, a fifth does not
+  source:
+  - src/main/java/com/xgen/mongot/cursor/CursorConfig.java       # DEFAULT_BSON_SIZE_SOFT_LIMIT 16777216
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # lines 533-537 soft limit minus empty batch size
+  - src/main/java/com/xgen/mongot/server/command/search/GetMoreCommand.java       # lines 78-81
+  - src/main/java/com/xgen/mongot/util/bson/BsonArrayBuilder.java
+  tags: [protocol, needs-hook]
+    # needs-hook: generated values. Each document needs a 4,000,000 character string; YAML cannot
+    # hold that literally. Hook: {$$repeat: {string: "x", times: N}} expanded by the runner.
+    # Five such results (about 20 MB) exceed 16,777,216 bytes; four (about 16,000,200) fit under the
+    # limit minus the envelope (MongotCursorBatch.calculateEmptyBatchSize), so the first batch has 4.
+  setup:
+    mongod:
+      topology: replicaSet
+      collections:
+      - ns: test.blobs
+        uuid: "c0ffee00-0000-4000-8000-000000000004"
+        docs:
+        - {_id: 1, k: 1, s: {$$repeat: {string: "x", times: 4000000}}}
+        - {_id: 2, k: 1, s: {$$repeat: {string: "x", times: 4000000}}}
+        - {_id: 3, k: 1, s: {$$repeat: {string: "x", times: 4000000}}}
+        - {_id: 4, k: 1, s: {$$repeat: {string: "x", times: 4000000}}}
+        - {_id: 5, k: 1, s: {$$repeat: {string: "x", times: 4000000}}}
+        - {_id: 6, k: 1, s: {$$repeat: {string: "x", times: 4000000}}}
+    indexes:
+    - {ns: test.blobs, name: default, type: search, definition: {mappings: {dynamic: false, fields: {k: {type: number}}}, storedSource: true}}
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: blobs, $db: test, collectionUUID: {$binary: {base64: "wP/uAAAAQACAAAAAAAAABA==", subType: "04"}}, query: {index: default, equals: {path: k, value: 1}, returnStoredSource: true}}
+    expect:
+      reply:
+        cursor: {id: {$$gt: {$numberLong: "0"}}, nextBatch: {$$len: 4}, ns: test.blobs}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "6"}}}}
+        ok: 1
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: blobs}
+    expect:
+      reply: {cursor: {id: {$numberLong: "0"}, nextBatch: {$$len: 2}, ns: test.blobs}, ok: 1}
+
+- id: cursors.getmore.halfclose-after-cursor
+  title: Half-closing a stream with an open cursor gets a clean server half-close
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/CommandManager.java
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java       # onCompleted
+  tags: [protocol]
+  setup: *big150
+  steps:
+  - client: *openBig150
+    expect: *openBig150Expect
+    capture: {cid: reply.cursor.id}
+  - client: {stream: s1, halfClose: true}
+  - client: {stream: s1, expectClosed: {grpcStatus: OK}}
+
+- id: cursors.getmore.shadow-stream-kills-cursors
+  title: On an envoy shadow stream (:authority host ending in -shadow) cursors are killed right after the reply
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/SearchEnvoyMetadataInterceptor.java       # isShadowAuthority
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java       # lines 165-168
+  tags: [protocol, error, needs-hook]
+    # needs-hook: authority. The client must be able to set the HTTP/2 :authority pseudo-header per
+    # stream (for example a channel authority override); `headers` only carries regular metadata.
+  setup: *big150
+  steps:
+  - client:
+      stream: s1
+      method: search
+      authority: "mongot-shadow:27028"       # hook
+      send: {search: big, $db: test, collectionUUID: *uBig, query: {index: default, equals: {path: k, value: 1}}}
+    expect: *openBig150Expect
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply: {ok: 0, errmsg: {$$regex: "^cursorId: [0-9]+$"}}
+
+  # ---------------------------------------------------------------------------------------------
+  # killCursors
+  # ---------------------------------------------------------------------------------------------
+
+- id: cursors.kill.reports-killed
+  title: killCursors reports every requested id as killed, with ok as a double
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/KillCursorsCommand.java       # run()
+  - src/main/java/com/xgen/mongot/util/mongodb/serialization/KillCursorsResponseProxy.java       # lines 48-52
+  tags: [protocol]
+  setup: *big150
+  steps:
+  - client: *openBig150
+    expect: *openBig150Expect
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s1
+      method: search
+      send: {killCursors: big, cursors: [$$ref: cid], $db: test}
+    expect:
+      reply: &killedCid {ok: 1.0, cursorsKilled: [$$ref: cid], cursorsNotFound: [], cursorsAlive: [], cursorsUnknown: []}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply: {ok: 0, errmsg: {$$regex: "^cursorId: [0-9]+$"}}
+
+- id: cursors.kill.exhausted-still-reported
+  title: Killing an already exhausted cursor still reports it as killed
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/KillCursorsCommand.java
+  - src/main/java/com/xgen/mongot/cursor/MongotCursorManagerImpl.java       # killCursor falls back to nullIndexManager
+  tags: [protocol]
+  setup: *big150
+  steps:
+  - client: *openBig150
+    expect: *openBig150Expect
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply: {cursor: {id: {$numberLong: "0"}, nextBatch: {$$len: 49}, ns: test.big}, ok: 1}
+  - client:
+      stream: s1
+      method: search
+      send: {killCursors: big, cursors: [$$ref: cid], $db: test}
+    expect:
+      reply: *killedCid
+  - client:
+      stream: s1
+      method: search
+      send: {killCursors: big, cursors: [$$ref: cid], $db: test}
+    note: killing twice is the same
+    expect:
+      reply: *killedCid
+
+- id: cursors.kill.over-opmsg
+  title: killCursors over OP_MSG has the same body
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/KillCursorsCommand.java
+  tags: [protocol]
+  setup: *big150
+  steps:
+  - client:
+      stream: s1
+      method: command
+      send: {search: big, $db: test, collectionUUID: *uBig, query: {index: default, equals: {path: k, value: 1}}}
+    expect: *openBig150Expect
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s1
+      method: command
+      send: {killCursors: big, cursors: [$$ref: cid], $db: test}
+    expect:
+      reply: *killedCid
+
+- id: cursors.kill.empty-list
+  title: killCursors with an empty list on a stream with cursors succeeds and reports nothing
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java       # containsAll of an empty list is true
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/KillCursorsCommandDefinition.java
+  tags: [protocol]
+  setup: *big150
+  steps:
+  - client: *openBig150
+    expect: *openBig150Expect
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s1
+      method: search
+      send: {killCursors: big, cursors: [], $db: test}
+    expect:
+      reply: {ok: 1.0, cursorsKilled: [], cursorsNotFound: [], cursorsAlive: [], cursorsUnknown: []}
+
+- id: cursors.kill.foreign-id
+  title: killCursors for an id this stream did not create fails and kills nothing
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java       # lines 199-204
+  tags: [protocol, error]
+  setup: *big150
+  steps:
+  - client: *openBig150
+    expect: *openBig150Expect
+    capture: {cid: reply.cursor.id}
+  - client:
+      stream: s2
+      method: search
+      send: {search: big, $db: test, collectionUUID: *uBig, query: {index: default, equals: {path: k, value: 1}}}
+    expect: *openBig150Expect
+    capture: {cid2: reply.cursor.id}
+  - client:
+      stream: s2
+      method: search
+      send: {killCursors: big, cursors: [$$ref: cid2, $$ref: cid], $db: test}
+    note: one foreign id fails the whole command
+    expect:
+      reply: {ok: 0, errmsg: "killCursors addresses a cursor that was not created by this gRPC stream"}
+  - client:
+      stream: s1
+      method: search
+      send: {getMore: {$$ref: cid}, $db: test, collection: big}
+    expect:
+      reply: {cursor: {id: {$numberLong: "0"}, nextBatch: {$$len: 49}, ns: test.big}, ok: 1}
+  - client:
+      stream: s2
+      method: search
+      send: {getMore: {$$ref: cid2}, $db: test, collection: big}
+    expect:
+      reply: {cursor: {id: {$numberLong: "0"}, nextBatch: {$$len: 49}, ns: test.big}, ok: 1}
+
+- id: cursors.kill.no-cursor-on-stream
+  title: killCursors on a stream that created no cursor fails with "gRPC stream is broken"
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java       # lines 192-194
+  tags: [protocol, error]
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {killCursors: big, cursors: [$numberLong: "42"], $db: test}
+    expect:
+      reply: {ok: 0, errmsg: "gRPC stream is broken"}
+
+- id: cursors.kill.zero-id
+  title: killCursors ids must be positive; the error names the array element
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/KillCursorsCommandDefinition.java       # line 12
+  - src/main/java/com/xgen/mongot/util/bson/parser/ListField.java       # arrayElement context
+  - src/main/java/com/xgen/mongot/util/bson/parser/BsonParseContext.java       # arrayElement path "cursors[1]"
+  tags: [protocol, error]
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {killCursors: big, cursors: [$numberLong: "5", $numberLong: "0"], $db: test}
+    expect:
+      reply: {ok: 0, errmsg: "\"cursors[1]\" must be positive"}
+
+- id: cursors.kill.missing-cursors
+  title: killCursors without cursors is rejected
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/KillCursorsCommandDefinition.java
+  tags: [protocol, error]
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {killCursors: big, $db: test}
+    expect:
+      reply: {ok: 0, errmsg: "\"cursors\" is required"}
+
+  # ---------------------------------------------------------------------------------------------
+  # vectorSearch envelope
+  # ---------------------------------------------------------------------------------------------
+
+- id: cursors.vector.exhausted-single-batch
+  title: vectorSearch on a vector index answers in one batch with cursor id 0 and no vars
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/DeprecatedVectorSearchCommand.java       # delegates for VECTOR indexes
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchCommand.java       # getExhaustedBatch, createExhaustedCursorBatch
+  tags: [protocol, golden]
+  setup: *vecs
+  steps:
+  - client:
+      stream: s1
+      method: vectorSearch
+      send: &vecQuery {vectorSearch: vecs, $db: test, collectionUUID: *uVecs, index: vidx, path: v, queryVector: [0.0, 0.0], exact: true, limit: 10}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+              # exact euclidean distance from [0,0]: 1 < 2 < 3, so the order is fixed; the score
+              # value is Lucene's similarity function.
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: $$golden}
+          - {_id: 2, $vectorSearchScore: $$golden}
+          - {_id: 3, $vectorSearchScore: $$golden}
+          ns: test.vecs
+        ok: 1
+
+- id: cursors.vector.no-cursor-created
+  title: The exhausted vectorSearch path creates no cursor, so a getMore on that stream finds it broken
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchCommand.java       # getExhaustedBatch does not use cursors
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java       # lines 192-194
+  tags: [protocol, error]
+  setup: *vecs
+  steps:
+  - client:
+      stream: s1
+      method: vectorSearch
+      send: *vecQuery
+    expect:
+      reply: {cursor: {id: {$numberLong: "0"}, nextBatch: {$$len: 3}, ns: test.vecs}, ok: 1}
+  - client:
+      stream: s1
+      method: vectorSearch
+      send: {getMore: {$numberLong: "1"}, $db: test, collection: vecs}
+    expect:
+      reply: {ok: 0, errmsg: "gRPC stream is broken"}
+
+- id: cursors.vector.nonexistent-index
+  title: vectorSearch on a missing index answers with an empty exhausted cursor and no vars
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/DeprecatedVectorSearchCommand.java       # not delegated; getBatch with NullIndexCursorManager
+  tags: [protocol]
+  setup: *vecs
+  steps:
+  - client:
+      stream: s1
+      method: vectorSearch
+      send: {vectorSearch: vecs, $db: test, collectionUUID: *uVecs, index: nosuchindex, path: v, queryVector: [0.0, 0.0], exact: true, limit: 10}
+    expect:
+      reply: {cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.vecs}, ok: 1}
+
+- id: cursors.vector.missing-collection-uuid
+  title: vectorSearch without collectionUUID is a protocol error
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/VectorSearchCommandDefinition.java
+  tags: [protocol, error]
+  setup: *vecs
+  steps:
+  - client:
+      stream: s1
+      method: vectorSearch
+      send: {vectorSearch: vecs, $db: test, index: vidx, path: v, queryVector: [0.0, 0.0], exact: true, limit: 10}
+    expect:
+      reply: {ok: 0, errmsg: "\"collectionUUID\" is required"}
+
+- id: cursors.vector.envelope-error-beats-query-error
+  title: An envelope error is reported even when the vector query is also invalid
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/VectorSearchCommandDefinition.java       # VectorSearchQueryOrUserError defers user errors
+  tags: [protocol, error]
+  setup: *vecs
+  steps:
+  - client:
+      stream: s1
+      method: vectorSearch
+      send: {vectorSearch: vecs, $db: test, path: v, queryVector: [0.0, 0.0], exact: true, limit: 10}
+    expect:
+      reply: {ok: 0, errmsg: "\"collectionUUID\" is required"}
+
+- id: cursors.vector.query-error-in-run
+  title: A user error in the vector query is reported from run() as an in-band error
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/DeprecatedVectorSearchCommand.java       # getQuery rethrows the captured BsonParseException
+  - src/main/java/com/xgen/mongot/index/query/VectorSearchQuery.java       # index is required
+  tags: [protocol, error]
+  setup: *vecs
+  steps:
+  - client:
+      stream: s1
+      method: vectorSearch
+      send: {vectorSearch: vecs, $db: test, collectionUUID: *uVecs, path: v, queryVector: [0.0, 0.0], exact: true, limit: 10}
+    expect:
+      reply: {ok: 0, errmsg: "\"index\" is required"}
+
+- id: cursors.vector.cursor-options-need-stored-source
+  title: cursorOptions on a vectorSearch without returnStoredSource are rejected
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchCommand.java       # validateQueryAndCursorOptions
+  tags: [protocol, error]
+  setup: *vecs
+  steps:
+  - client:
+      stream: s1
+      method: vectorSearch
+      send: {vectorSearch: vecs, $db: test, collectionUUID: *uVecs, index: vidx, path: v, queryVector: [0.0, 0.0], exact: true, limit: 10, cursorOptions: {batchSize: 5}}
+    expect:
+      reply: {ok: 0, errmsg: "cursor options are only supported for vector search when returnStoredSource is true"}
+
+- id: cursors.vector.pagination-rejected
+  title: requiresSearchSequenceToken on vectorSearch is rejected
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchCommand.java       # validateQueryAndCursorOptions
+  tags: [protocol, error]
+  setup: *vecs
+  steps:
+  - client:
+      stream: s1
+      method: vectorSearch
+      send: {vectorSearch: vecs, $db: test, collectionUUID: *uVecs, index: vidx, path: v, queryVector: [0.0, 0.0], exact: true, limit: 10, cursorOptions: {requiresSearchSequenceToken: true}}
+    expect:
+      reply: {ok: 0, errmsg: "Pagination is not supported with the 'vectorSearch' command. Use $skip and $limit stages instead."}
+
+- id: cursors.vector.cursor-options-not-checked-on-missing-index
+  title: On a missing index the deprecated path answers empty without validating cursorOptions
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/DeprecatedVectorSearchCommand.java       # only delegates to VectorSearchCommand for VECTOR indexes
+  tags: [protocol]
+  setup: *vecs
+  steps:
+  - client:
+      stream: s1
+      method: vectorSearch
+      send: {vectorSearch: vecs, $db: test, collectionUUID: *uVecs, index: nosuchindex, path: v, queryVector: [0.0, 0.0], exact: true, limit: 10, cursorOptions: {requiresSearchSequenceToken: true}}
+    expect:
+      reply: {cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.vecs}, ok: 1}
+
+- id: cursors.vector.explain-query-planner
+  title: vectorSearch explain queryPlanner returns explain and ok only
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchCommand.java       # createExhaustedCursorBatch with populateCursorResult false
+  tags: [protocol, golden]
+  setup: *vecs
+  steps:
+  - client:
+      stream: s1
+      method: vectorSearch
+      send: {vectorSearch: vecs, $db: test, collectionUUID: *uVecs, index: vidx, path: v, queryVector: [0.0, 0.0], exact: true, limit: 10, explain: {verbosity: queryPlanner}}
+    expect:
+      reply:
+        explain: $$golden
+        ok: 1
+
+- id: cursors.vector.routed-from-another-shard
+  title: vectorSearch with routed_from_another_shard answers with an empty exhausted batch
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchCommand.java       # isEnvoyMetadataPresent branch
+  tags: [protocol]
+  setup: *vecs
+  steps:
+  - client:
+      stream: s1
+      method: vectorSearch
+      headers: {search-envoy-metadata-bin: "CAE="}
+      send: *vecQuery
+    expect:
+      reply: {cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.vecs}, ok: 1}
+
+- id: cursors.vector.viewname-in-ns
+  title: vectorSearch with viewName on a missing index reports the view in ns
+  source:
+  - src/main/java/com/xgen/mongot/cursor/NamespaceBuilder.java
+  tags: [protocol]
+  setup: *vecs
+  steps:
+  - client:
+      stream: s1
+      method: vectorSearch
+      send: {vectorSearch: vecs, $db: test, collectionUUID: *uVecs, viewName: vview, index: nosuchindex, path: v, queryVector: [0.0, 0.0], exact: true, limit: 10}
+    expect:
+      reply: {cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.vview}, ok: 1}
+
+  # ---------------------------------------------------------------------------------------------
+  # materializeVectorSearch envelope
+  # ---------------------------------------------------------------------------------------------
+
+- id: cursors.materialize.query-vector-passthrough
+  title: materializeVectorSearch returns the rewritten vectorSearch command with the vector as binData subtype 9
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/MaterializeVectorSearchCommand.java       # buildResponse
+  - src/main/java/com/xgen/mongot/util/bson/BsonVectorParser.java       # encodeFloatVector, dtype 0x27, padding 0
+  - src/main/java/com/xgen/mongot/featureflag/dynamic/DynamicFeatureFlagRegistry.java       # AUTO_EMBEDDING_MATERIALIZE_VECTOR_SEARCH on in community
+  tags: [protocol]
+  setup: *vecs
+  steps:
+  - client:
+      stream: s1
+      method: command
+      send: {materializeVectorSearch: vecs, $db: test, index: vidx, path: v, queryVector: [1.0, 0.0], exact: true, limit: 10}
+    expect:
+      reply:
+        ok: 1
+            # Fields from VectorSearchQuery.toBson (index, path, criteria) belong to the vector-query
+            # area; this scenario pins the envelope: name, $db, no collectionUUID, the vector.
+        command:
+          $$partial:
+            vectorSearch: vecs
+            $db: test
+            collectionUUID: $$absent
+            queryVector: {$binary: {base64: "JwAAAIA/AAAAAA==", subType: "09"}}           # 0x27 0x00 then float32 LE 1.0, 0.0
+        model: $$absent                  # no text was embedded
+
+- id: cursors.materialize.index-not-found
+  title: materializeVectorSearch for an unknown index fails with code 27 IndexNotFound
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/MaterializeVectorSearchCommand.java       # INDEX_NOT_FOUND branch
+  - src/main/java/com/xgen/mongot/util/mongodb/Errors.java       # line 29
+  tags: [protocol, error]
+  setup: *vecs
+  steps:
+  - client:
+      stream: s1
+      method: command
+      send: {materializeVectorSearch: vecs, $db: test, index: nosuchindex, path: v, queryVector: [1.0, 0.0], exact: true, limit: 10}
+    expect:
+      reply: {ok: 0, code: 27, codeName: IndexNotFound, errmsg: "Index 'nosuchindex' not found for collection 'test.vecs'"}
+
+- id: cursors.materialize.addressed-by-collection-name
+  title: materializeVectorSearch resolves the index by collection name, so a wrong name is not found
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/MaterializeVectorSearchCommand.java       # matchesRequest uses getLastObservedCollectionName
+  tags: [protocol, error]
+  setup: *vecs
+  steps:
+  - client:
+      stream: s1
+      method: command
+      send: {materializeVectorSearch: other, $db: test, index: vidx, path: v, queryVector: [1.0, 0.0], exact: true, limit: 10}
+    expect:
+      reply: {ok: 0, code: 27, codeName: IndexNotFound, errmsg: "Index 'vidx' not found for collection 'test.other'"}
+
+- id: cursors.materialize.missing-db
+  title: materializeVectorSearch without $db is rejected
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/MaterializeVectorSearchCommandDefinition.java
+  tags: [protocol, error]
+  steps:
+  - client:
+      stream: s1
+      method: command
+      send: {materializeVectorSearch: vecs, index: vidx, path: v, queryVector: [1.0, 0.0], exact: true, limit: 10}
+    expect:
+      reply: {ok: 0, errmsg: "\"$db\" is required"}
+
+  # ---------------------------------------------------------------------------------------------
+  # replication visible through search
+  # ---------------------------------------------------------------------------------------------
+
+- id: cursors.replication.insert-becomes-searchable
+  title: A document inserted on the primary becomes searchable through the change stream
+  source:
+  - src/main/java/com/xgen/mongot/util/mongodb/ChangeStreamAggregateCommand.java
+  tags: [replication]
+  setup: *movies
+  steps:
+  - mongod: {insert: {ns: test.movies, docs: [{_id: 6, title: "Heat 2", year: 2026, g: 3, genre: crime}]}}
+  - wait:
+      until:
+        client: {stream: w, method: search, send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 3}}}}
+        expect: {reply: {cursor: {nextBatch: {$$len: 2}}}}
+      timeoutMs: 30000
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 3}}}
+    expect:
+      reply:
+        cursor: {id: {$numberLong: "0"}, nextBatch: {$$unordered: [{_id: 5, $searchScore: 1.0}, {_id: 6, $searchScore: 1.0}]}, ns: test.movies}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}
+        ok: 1
+  - mongod:
+      expectReceived:
+        match: {command: aggregate, pipeline0: $changeStream}
+        count: {$$gte: 1}
+
+- id: cursors.replication.dropped-collection-answers-empty
+  title: After the source collection is dropped, the index answers with an empty cursor and count total 0
+  source:
+  - src/main/java/com/xgen/mongot/cursor/CursorFactory.java       # doesNotExist -> getEmptyCursor
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchIndex.java       # DOES_NOT_EXIST is queryable
+  tags: [replication]
+  setup: *movies
+  steps:
+  - mongod: {dropCollection: {ns: test.movies}}
+  - wait:
+      until:
+        client: {stream: w, method: search, send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 1}}}}
+        expect:
+          reply:
+            cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.movies}
+            vars: {SEARCH_META: {count: {total: {$numberLong: "0"}}}}
+            ok: 1
+      timeoutMs: 60000

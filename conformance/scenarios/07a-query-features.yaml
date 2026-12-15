@@ -1,0 +1,2649 @@
+# Query features, part A: reply envelope, scoring and score modifiers, count, sort.
+#
+# Line comments of the form `path:line` are relative to src/main/java/com/xgen/mongot/.
+# Most scenarios use constant, boost or function scores with integer or power-of-two inputs so that
+# $searchScore can be written by hand. Ties are always broken by an explicit sort on the unique
+# field `n`, because Lucene doc-id order after a real initial sync is not deterministic.
+# YAML anchors (&name / *name) and merge keys (<<:) are used to share fixtures; they are plain YAML.
+area: query
+description: >
+  $search features that sit around operators: the reply envelope and SEARCH_META, scoring
+  (boost, constant, function expressions, dismax, compound sums), count, and sort.
+scenarios:
+
+  # ---------------------------------------------------------------------------------------------
+  # Envelope
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.envelope.basic-shape
+    title: A sorted search returns cursor, vars.SEARCH_META and ok in the documented shape
+    source:
+      - src/main/java/com/xgen/mongot/cursor/serialization/MongotCursorBatch.java
+      - src/main/java/com/xgen/mongot/cursor/serialization/MongotCursorResult.java
+      - src/main/java/com/xgen/mongot/index/SearchResult.java
+      - src/main/java/com/xgen/mongot/index/MetaResults.java
+      - src/main/java/com/xgen/mongot/index/Variables.java
+    tags: [protocol]
+    setup: &items_setup
+      mongod:
+        topology: replicaSet
+        collections:
+          - &items_coll
+            ns: test.items
+            uuid: "c0ffee07-0000-4000-8000-000000000001"
+            docs:
+              - { _id: 1, n: 1, title: "red apple pie", genre: "dessert", price: 3.5, qty: 10, d: { $date: { $numberLong: "1577836800000" } }, flag: true, tags: [ "sweet", "baked" ] }
+              - { _id: 2, n: 2, title: "green apple", genre: "fruit", price: 1.25, qty: 20, d: { $date: { $numberLong: "1609459200000" } }, flag: false }
+              - { _id: 3, n: 3, title: "banana bread", genre: "dessert", price: 4.0, qty: 5, d: { $date: { $numberLong: "1640995200000" } }, tags: [ "baked" ] }
+              - { _id: 4, n: 4, title: "cherry", genre: "fruit", price: 2.0, qty: 0, d: { $date: { $numberLong: "1685577600000" } } }
+              - { _id: 5, n: 5, title: "apple cider", genre: "drink", price: 6.75, d: { $date: { $numberLong: "1704067200000" } } }
+              - { _id: 6, n: 6, title: "orange juice", genre: "drink", price: 3.0, qty: 15 }
+              - { _id: 7, n: 7, title: "plain water" }
+              - { _id: 8, n: 8, title: "apple apple apple", genre: "fruit", price: 0.5, qty: 30, d: { $date: { $numberLong: "1577750400000" } }, tags: [ "sweet" ] }
+      indexes:
+        - &items_idx
+          ns: test.items
+          name: default
+          type: search
+          definition:
+            mappings:
+              dynamic: false
+              fields:
+                title: { type: string }
+                genre: [ { type: token }, { type: string } ]
+                n: { type: number }
+                price: { type: number }
+                qty: { type: number, representation: int64 }
+                d: { type: date }
+                flag: { type: boolean }
+                tags: { type: token }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: &items_env { search: items, $db: test, collectionUUID: { $uuid: "c0ffee07-0000-4000-8000-000000000001" } }
+            query: { range: { path: n, lte: 2 }, sort: { n: 1 } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }          # cursor/serialization/MongotCursorResult.java:28 EXHAUSTED_CURSOR_ID
+              ns: test.items
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }   # index/query/counts/Count.java:18 default lowerBound
+            ok: 1
+
+  - id: query.envelope.sort-values-are-per-document
+    title: $searchSortValues carries each document's own sort key as a double for a double-represented number
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/document/single/IndexableFieldFactory.java
+      - src/main/java/com/xgen/mongot/index/SearchSortValues.java
+    tags: [protocol]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { range: { path: n, lte: 3 }, sort: { n: -1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # index/lucene/document/single/IndexableFieldFactory.java:851 double representation sorts as NUMBER_DOUBLE_V2
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.envelope.no-sort-no-sort-values
+    title: Without a sort, results carry only _id and $searchScore
+    source:
+      - src/main/java/com/xgen/mongot/index/SearchResult.java
+    tags: [protocol]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 4 } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { _id: 4, $searchScore: 1.0 } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.envelope.no-match
+    title: A query that matches nothing returns an exhausted empty cursor and count 0
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchBatchProducer.java
+    tags: [protocol]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 99 } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }   # index/lucene/LuceneSearchBatchProducer.java:153
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "0" } } } }
+            ok: 1
+
+  - id: query.envelope.missing-index-empty-cursor
+    title: A search on an index name that does not exist returns an empty cursor with count.total 0
+    source:
+      - src/main/java/com/xgen/mongot/cursor/NullIndexCursorManager.java
+      - src/main/java/com/xgen/mongot/cursor/CursorFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/EmptySearchBatchProducer.java
+      - src/main/java/com/xgen/mongot/index/MetaResults.java
+    tags: [protocol]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { index: nope, exists: { path: n }, count: { type: lowerBound } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars: { SEARCH_META: { count: { total: { $numberLong: "0" } } } }   # index/MetaResults.java:41 EMPTY is a total count, even when lowerBound was asked
+            ok: 1
+
+  - id: query.envelope.default-index-name
+    title: Omitting query.index uses the index named "default"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/Query.java
+    tags: [protocol]
+    setup:
+      mongod: { topology: replicaSet, collections: [ *items_coll ] }
+      indexes:
+        - { <<: *items_idx, name: other }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1 } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars: { SEARCH_META: { count: { total: { $numberLong: "0" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { index: other, equals: { path: n, value: 1 } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { _id: 1, $searchScore: 1.0 } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.envelope.batch-size-and-getmore
+    title: cursorOptions.batchSize caps each batch and getMore continues in sort order until exhausted
+    source:
+      - src/main/java/com/xgen/mongot/cursor/batch/AdjustableBatchSizeStrategy.java
+      - src/main/java/com/xgen/mongot/cursor/batch/BatchSizeStrategySelector.java
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchBatchProducer.java
+      - src/main/java/com/xgen/mongot/server/command/search/GetMoreCommand.java
+    tags: [protocol]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, cursorOptions: { batchSize: 3 }, query: { exists: { path: n }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $$ne: { $numberLong: "0" } }
+              ns: test.items
+              nextBatch:   # cursor/batch/AdjustableBatchSizeStrategy.java:44 batchSize used as is
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "8" } } } }
+            ok: 1
+        capture: { cid: reply.cursor.id }
+      - client:
+          stream: s1
+          method: search
+          send: { getMore: { $$ref: cid }, collection: items, $db: test }
+        expect:
+          reply:
+            cursor:
+              id: { $$ref: cid }
+              ns: test.items
+              nextBatch:
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: 5.0 } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: 6.0 } }
+            ok: 1          # GetMore replies carry no vars: server/command/search/GetMoreCommand.java:91
+      - client:
+          stream: s1
+          method: search
+          send: { getMore: { $$ref: cid }, collection: items, $db: test }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }    # index/lucene/LuceneSearchBatchProducer.java:447 2 < 3 means Lucene is exhausted
+              ns: test.items
+              nextBatch:
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: 7.0 } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: 8.0 } }
+            ok: 1
+
+  - id: query.envelope.getmore-adjusts-batch-size
+    title: A getMore with its own cursorOptions.batchSize changes the size of that batch
+    source:
+      - src/main/java/com/xgen/mongot/cursor/batch/AdjustableBatchSizeStrategy.java
+      - src/main/java/com/xgen/mongot/server/command/search/definition/request/GetMoreCommandDefinition.java
+    tags: [protocol]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, cursorOptions: { batchSize: 2 }, query: { exists: { path: n }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $$ne: { $numberLong: "0" } }
+              ns: test.items
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "8" } } } }
+            ok: 1
+        capture: { cid: reply.cursor.id }
+      - client:
+          stream: s1
+          method: search
+          send: { getMore: { $$ref: cid }, collection: items, $db: test, cursorOptions: { batchSize: 10 } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: 5.0 } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: 6.0 } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: 7.0 } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: 8.0 } }
+            ok: 1
+
+  - id: query.envelope.docs-requested-minimum-batch
+    title: cursorOptions.docsRequested below 10 still returns at least 10 documents in the first batch
+    source:
+      - src/main/java/com/xgen/mongot/cursor/batch/AdjustableBatchSizeStrategy.java
+      - src/main/java/com/xgen/mongot/cursor/batch/BatchSizeStrategy.java
+    tags: [protocol]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, cursorOptions: { docsRequested: 2 }, query: { exists: { path: n }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }      # cursor/batch/BatchSizeStrategy.java:25 MINIMUM_BATCH_SIZE 10 > 8 documents
+              ns: test.items
+              nextBatch: { $$len: 8 }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "8" } } } }
+            ok: 1
+
+  - id: query.envelope.omit-search-document-results
+    title: optimizationFlags.omitSearchDocumentResults returns an empty exhausted batch but still fills SEARCH_META
+    source:
+      - src/main/java/com/xgen/mongot/server/command/search/definition/request/OptimizationFlagsDefinition.java
+      - src/main/java/com/xgen/mongot/index/lucene/EmptySearchBatchProducer.java
+    tags: [protocol]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, optimizationFlags: { omitSearchDocumentResults: true }, query: { range: { path: price, gte: 2 }, count: { type: total } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars: { SEARCH_META: { count: { total: { $numberLong: "5" } } } }
+            ok: 1
+
+  - id: query.envelope.omit-results-skips-returnscope-check
+    title: With omitSearchDocumentResults, returnScope without returnStoredSource is not rejected at parse time
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQuery.java
+    tags: [protocol]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, optimizationFlags: { omitSearchDocumentResults: true }, query: { exists: { path: tags.x }, returnScope: { path: tags } } }
+        expect:
+          # index/query/SearchQuery.java:372 the returnStoredSource check is skipped. The query then
+          # fails later because tags is not an embeddedDocuments field with storedSource.
+          reply:
+            ok: 0
+            errmsg: "returnScope path 'tags' must be indexed as embeddedDocument with a non-empty storedSource definition"   # index/lucene/query/LuceneSearchQueryFactoryDistributor.java:791
+
+  # ---------------------------------------------------------------------------------------------
+  # Scoring
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.score.constant-exact
+    title: score.constant replaces every matching document's score with the given value
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/ConstantScore.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { text: { path: title, query: apple, score: { constant: { value: 3 } } }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # index/lucene/query/LuceneQueryScorer.java:120 BoostQuery(ConstantScoreQuery, 3)
+                - { _id: 1, $searchScore: 3.0, $searchSortValues: { _0: 1.0 } }
+                - { _id: 2, $searchScore: 3.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 5, $searchScore: 3.0, $searchSortValues: { _0: 5.0 } }
+                - { _id: 8, $searchScore: 3.0, $searchSortValues: { _0: 8.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+
+  - id: query.score.constant-zero
+    title: score.constant value 0 is allowed and gives every match a score of 0
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/ConstantScore.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { range: { path: n, lte: 2, score: { constant: { value: 0 } } }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 1, $searchScore: 0.0, $searchSortValues: { _0: 1.0 } }
+                - { _id: 2, $searchScore: 0.0, $searchSortValues: { _0: 2.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+
+  - id: query.score.constant-fractional
+    title: A fractional constant is stored as a 32-bit float and returned as a double
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/ConstantScore.java
+      - src/main/java/com/xgen/mongot/index/SearchResult.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { constant: { value: 0.1 } } } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              # float 0.1f widened to double; index/SearchResult.java:35 $searchScore is a float field
+              nextBatch: [ { _id: 1, $searchScore: { $numberDouble: "0.10000000149011612" } } ]
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.score.equals-default-is-one
+    title: equals, range and exists score every match 1.0 by default
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: qty }, sort: { n: -1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: 8.0 } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: 6.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: 4.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "6" } } } }
+            ok: 1
+
+  - id: query.score.boost-value
+    title: score.boost.value multiplies the operator score
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/ValueBoostScore.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: genre, value: drink, score: { boost: { value: 2.5 } } } , sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 5, $searchScore: 2.5, $searchSortValues: { _0: 5.0 } }
+                - { _id: 6, $searchScore: 2.5, $searchSortValues: { _0: 6.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+
+  - id: query.score.boost-path
+    title: score.boost.path multiplies the operator score by the document's numeric field value
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/PathBoostScore.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: genre, value: fruit, score: { boost: { path: qty } } } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # index/lucene/query/LuceneFunctionScoreQueryFactory.java:49 boostByValue; ordered by score
+                - { _id: 8, $searchScore: 30.0 }
+                - { _id: 2, $searchScore: 20.0 }
+                - { _id: 4, $searchScore: 0.0 }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.score.boost-path-undefined
+    title: score.boost.undefined is used for documents that do not have the boost path
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/PathBoostScore.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: genre, value: drink, score: { boost: { path: qty, undefined: 40 } } } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 5, $searchScore: 40.0 }   # no qty: undefined
+                - { _id: 6, $searchScore: 15.0 }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+
+  - id: query.score.boost-path-undefined-default-zero
+    title: Without score.boost.undefined, documents missing the boost path score 0
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/PathBoostScore.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: genre, value: drink, score: { boost: { path: qty } } } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # index/query/scores/PathBoostScore.java:16 default 0.0
+                - { _id: 6, $searchScore: 15.0 }
+                - { _id: 5, $searchScore: 0.0 }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+
+  - id: query.score.function-path
+    title: A function score with a path expression scores each document by its field value
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/expressions/PathExpression.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { range: { path: n, lte: 4, score: { function: { path: price } } } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 3, $searchScore: 4.0 }
+                - { _id: 1, $searchScore: 3.5 }
+                - { _id: 4, $searchScore: 2.0 }
+                - { _id: 2, $searchScore: 1.25 }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+
+  - id: query.score.function-path-undefined
+    title: A path expression document with undefined supplies the value for documents without the field
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/expressions/PathExpression.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { range: { path: n, gte: 5, lte: 7, score: { function: { path: { value: qty, undefined: 7 } } } }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 5, $searchScore: 7.0, $searchSortValues: { _0: 5.0 } }
+                - { _id: 6, $searchScore: 15.0, $searchSortValues: { _0: 6.0 } }
+                - { _id: 7, $searchScore: 7.0, $searchSortValues: { _0: 7.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.score.function-int64-path
+    title: A path expression over an int64-represented field reads the long value
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { range: { path: qty, gte: 10, score: { function: { path: qty } } } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # index/lucene/query/LuceneFunctionScoreQueryFactory.java:133 INT64 branch
+                - { _id: 8, $searchScore: 30.0 }
+                - { _id: 2, $searchScore: 20.0 }
+                - { _id: 6, $searchScore: 15.0 }
+                - { _id: 1, $searchScore: 10.0 }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+
+  - id: query.score.function-multiply-add-constant
+    title: multiply and add combine path and constant expressions
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/expressions/MultiplyExpression.java
+      - src/main/java/com/xgen/mongot/index/query/scores/expressions/AddExpression.java
+      - src/main/java/com/xgen/mongot/index/query/scores/expressions/ConstantExpression.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            query:
+              range:
+                path: n
+                lte: 3
+                score: { function: { add: [ { multiply: [ { path: n }, { constant: 10 } ] }, { constant: 0.5 } ] } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 3, $searchScore: 30.5 }
+                - { _id: 2, $searchScore: 20.5 }
+                - { _id: 1, $searchScore: 10.5 }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.score.function-relevance
+    title: The score expression reads the operator's own score
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/expressions/ScoreExpression.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 2, score: { function: { multiply: [ { score: relevance }, { constant: 3 } ] } } } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { _id: 2, $searchScore: 3.0 } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.score.function-log
+    title: log is base 10
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/values/LogValuesSource.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { function: { log: { constant: 1000 } } } } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { _id: 1, $searchScore: 3.0 } ] }   # index/lucene/query/values/LogValuesSource.java:36
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.score.function-log1p
+    title: log1p is log10(1 + x)
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/values/LogValuesSource.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { function: { log1p: { constant: 99 } } } } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { _id: 1, $searchScore: 2.0 } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.score.function-log-of-zero
+    title: log of 0 is undefined and the document scores 0
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/values/LogValuesSource.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 4, score: { function: { log: { path: qty } } } } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { _id: 4, $searchScore: 0.0 } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.score.function-gauss
+    title: gauss is 1 at the origin and equals decay at one scale away
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/expressions/GaussianDecayExpression.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/values/GaussianDecayValuesSource.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            query:
+              range:
+                path: price
+                gte: 3.0
+                lte: 4.0
+                score: { function: { gauss: { path: { value: price }, origin: 3.5, scale: 0.5, decay: 0.5 } } }
+              sort: { s: { $meta: searchScore }, n: 1 }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # index/lucene/query/values/GaussianDecayValuesSource.java:48 exp(d^2 / (scale^2 / ln decay))
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0, _1: 1.0 } }
+                - { _id: 3, $searchScore: 0.5, $searchSortValues: { _0: 0.5, _1: 3.0 } }
+                - { _id: 6, $searchScore: 0.5, $searchSortValues: { _0: 0.5, _1: 6.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.score.function-gauss-offset
+    title: gauss offset widens the band that scores 1
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/values/GaussianDecayValuesSource.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            query:
+              range:
+                path: price
+                gte: 3.0
+                lte: 4.0
+                score: { function: { gauss: { path: { value: price }, origin: 3.5, scale: 1, offset: 0.5 } } }
+              sort: { n: 1 }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # max(0, |x - origin| - offset) is 0 for all three
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: 6.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.score.function-path-not-numeric
+    title: A path expression on a field that is not indexed as a number fails the query
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n, score: { function: { path: title } } } } }
+        expect:
+          reply:
+            ok: 0
+            errmsg: "path expression for function score requires path \"title\" to be indexed as numeric"   # index/lucene/query/LuceneFunctionScoreQueryFactory.java:128
+
+  - id: query.score.boost-path-not-numeric
+    title: A boost path that is not indexed as a number fails the query with the path expression message
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n, score: { boost: { path: genre } } } } }
+        expect:
+          reply:
+            ok: 0
+            errmsg: "path expression for function score requires path \"genre\" to be indexed as numeric"
+
+  - id: query.score.compound-sums-clauses
+    title: compound sums must and should clause scores and filter clauses add nothing
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/CompoundQueryFactory.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            query:
+              compound:
+                must: [ { equals: { path: genre, value: fruit, score: { constant: { value: 2 } } } } ]
+                should: [ { range: { path: qty, gte: 20, score: { constant: { value: 5 } } } } ]
+                filter: [ { exists: { path: price } } ]
+              sort: { s: { $meta: searchScore }, n: 1 }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 2, $searchScore: 7.0, $searchSortValues: { _0: 7.0, _1: 2.0 } }
+                - { _id: 8, $searchScore: 7.0, $searchSortValues: { _0: 7.0, _1: 8.0 } }
+                - { _id: 4, $searchScore: 2.0, $searchSortValues: { _0: 2.0, _1: 4.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.score.compound-filter-only-scores-zero
+    title: A compound with only filter clauses scores every match 0
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/CompoundQueryFactory.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { compound: { filter: [ { equals: { path: genre, value: drink } } ] }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 5, $searchScore: 0.0, $searchSortValues: { _0: 5.0 } }
+                - { _id: 6, $searchScore: 0.0, $searchSortValues: { _0: 6.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+
+  - id: query.score.compound-level-boost
+    title: score.boost on the compound multiplies the summed clause scores
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            query:
+              compound:
+                must: [ { equals: { path: genre, value: fruit, score: { constant: { value: 2 } } } } ]
+                should: [ { range: { path: qty, gte: 20, score: { constant: { value: 5 } } } } ]
+                score: { boost: { value: 2 } }
+              sort: { s: { $meta: searchScore }, n: 1 }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 2, $searchScore: 14.0, $searchSortValues: { _0: 14.0, _1: 2.0 } }
+                - { _id: 8, $searchScore: 14.0, $searchSortValues: { _0: 14.0, _1: 8.0 } }
+                - { _id: 4, $searchScore: 4.0, $searchSortValues: { _0: 4.0, _1: 4.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.score.compound-level-constant
+    title: score.constant on the compound overrides the clause scores
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            query:
+              compound:
+                must: [ { equals: { path: genre, value: fruit, score: { constant: { value: 2 } } } } ]
+                score: { constant: { value: 9 } }
+              sort: { n: 1 }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 2, $searchScore: 9.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 4, $searchScore: 9.0, $searchSortValues: { _0: 4.0 } }
+                - { _id: 8, $searchScore: 9.0, $searchSortValues: { _0: 8.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.score.compound-must-not-excludes
+    title: mustNot removes documents and does not change the scores of the rest
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/CompoundQueryFactory.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            query:
+              compound:
+                must: [ { equals: { path: genre, value: fruit, score: { constant: { value: 2 } } } } ]
+                mustNot: [ { range: { path: qty, gte: 25 } } ]
+              sort: { n: 1 }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 2, $searchScore: 2.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 4, $searchScore: 2.0, $searchSortValues: { _0: 4.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+
+  - id: query.score.compound-minimum-should-match
+    title: minimumShouldMatch keeps only documents that match enough should clauses and sums their scores
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/CompoundOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/CompoundQueryFactory.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            query:
+              compound:
+                should:
+                  - { equals: { path: genre, value: fruit } }
+                  - { range: { path: qty, gte: 20 } }
+                  - { range: { path: price, lt: 1 } }
+                minimumShouldMatch: 2
+              sort: { n: 1 }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 2, $searchScore: 2.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 8, $searchScore: 3.0, $searchSortValues: { _0: 8.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+
+  - id: query.score.dismax-tiebreaker-zero
+    title: dismax with tieBreakerScore 0 scores each document by its best should clause
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/DismaxScore.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/CompoundQueryFactory.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            query:
+              compound:
+                should:
+                  - { equals: { path: genre, value: fruit, score: { constant: { value: 2 } } } }
+                  - { range: { path: qty, gte: 20, score: { constant: { value: 5 } } } }
+                score: { dismax: { tieBreakerScore: 0 } }
+              sort: { s: { $meta: searchScore }, n: 1 }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # index/lucene/query/CompoundQueryFactory.java:174 DisjunctionMaxQuery
+                - { _id: 2, $searchScore: 5.0, $searchSortValues: { _0: 5.0, _1: 2.0 } }
+                - { _id: 8, $searchScore: 5.0, $searchSortValues: { _0: 5.0, _1: 8.0 } }
+                - { _id: 4, $searchScore: 2.0, $searchSortValues: { _0: 2.0, _1: 4.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.score.dismax-tiebreaker-half
+    title: dismax adds tieBreakerScore times the other matching clause scores
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/CompoundQueryFactory.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            query:
+              compound:
+                should:
+                  - { equals: { path: genre, value: fruit, score: { constant: { value: 2 } } } }
+                  - { range: { path: qty, gte: 20, score: { constant: { value: 5 } } } }
+                score: { dismax: { tieBreakerScore: 0.5 } }
+              sort: { s: { $meta: searchScore }, n: 1 }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 2, $searchScore: 6.0, $searchSortValues: { _0: 6.0, _1: 2.0 } }
+                - { _id: 8, $searchScore: 6.0, $searchSortValues: { _0: 6.0, _1: 8.0 } }
+                - { _id: 4, $searchScore: 2.0, $searchSortValues: { _0: 2.0, _1: 4.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.score.dismax-default-tiebreaker
+    title: dismax without tieBreakerScore defaults to 1, which sums the clause scores
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/DismaxScore.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            query:
+              compound:
+                should:
+                  - { equals: { path: genre, value: fruit, score: { constant: { value: 2 } } } }
+                  - { range: { path: qty, gte: 20, score: { constant: { value: 5 } } } }
+                score: { dismax: {} }
+              sort: { s: { $meta: searchScore }, n: 1 }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 2, $searchScore: 7.0, $searchSortValues: { _0: 7.0, _1: 2.0 } }
+                - { _id: 8, $searchScore: 7.0, $searchSortValues: { _0: 7.0, _1: 8.0 } }
+                - { _id: 4, $searchScore: 2.0, $searchSortValues: { _0: 2.0, _1: 4.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.score.text-relevance-golden
+    title: Plain text relevance scores and the order they produce match the Java mongot
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+    tags: [golden]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { text: { path: title, query: apple } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: { $$golden: true }, $searchScore: { $$golden: true } }
+                - { _id: { $$golden: true }, $searchScore: { $$golden: true } }
+                - { _id: { $$golden: true }, $searchScore: { $$golden: true } }
+                - { _id: { $$golden: true }, $searchScore: { $$golden: true } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # Score validation
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.score.error.empty-score
+    title: An empty score document names the three allowed score types
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/util/bson/parser/ParsedFieldGroup.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: {} } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score\" one of [boost, constant, function] must be present" }   # index/query/scores/Score.java:76
+
+  - id: query.score.error.two-score-types
+    title: Two score types at once are rejected
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { boost: { value: 1 }, constant: { value: 1 } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score\" only one of [boost, constant, function] may be present" }
+
+  - id: query.score.error.dismax-outside-compound
+    title: dismax is only parsed on compound, so elsewhere it looks like a missing score type
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { dismax: { tieBreakerScore: 0.5 } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score\" one of [boost, constant, function] must be present" }
+
+  - id: query.score.error.embedded-outside-embeddeddocument
+    title: embedded is only parsed on embeddedDocument, so elsewhere it looks like a missing score type
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { embedded: { aggregate: sum } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score\" one of [boost, constant, function] must be present" }
+
+  - id: query.score.error.boost-value-and-path
+    title: boost with both value and path is rejected
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { boost: { value: 2, path: qty } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.boost\" only one of [value, path] may be present" }
+
+  - id: query.score.error.boost-empty
+    title: boost with neither value nor path is rejected
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { boost: {} } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.boost\" one of [value, path] must be present" }
+
+  - id: query.score.error.boost-value-and-undefined
+    title: boost.undefined is only allowed with boost.path
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { boost: { value: 680, undefined: 4898 } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.boost\" \"undefined\" cannot be present when \"value\" is present" }   # index/query/scores/Score.java:131
+
+  - id: query.score.error.boost-value-zero
+    title: boost.value must be strictly positive
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/ValueBoostScore.java
+      - src/main/java/com/xgen/mongot/util/bson/parser/NumericField.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { boost: { value: 0 } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.boost.value\" must be positive" }   # util/bson/parser/NumericField.java:67
+
+  - id: query.score.error.boost-value-negative
+    title: A negative boost.value is rejected as not positive
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/ValueBoostScore.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { boost: { value: -1 } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.boost.value\" must be positive" }
+
+  - id: query.score.error.boost-value-nan
+    title: A NaN boost.value fails the finiteness check before the sign check
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/ValueBoostScore.java
+      - src/main/java/com/xgen/mongot/util/bson/parser/FloatField.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { boost: { value: { $numberDouble: "NaN" } } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.boost.value\" must be finite" }   # util/bson/parser/FloatField.java:62
+
+  - id: query.score.error.boost-value-string
+    title: A string boost.value is rejected with the number type name
+    source:
+      - src/main/java/com/xgen/mongot/util/bson/parser/FloatField.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { boost: { value: "2" } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.boost.value\" must be a number" }   # util/bson/parser/FloatField.java:108
+
+  - id: query.score.error.boost-value-float-overflow
+    title: A boost.value larger than a 32-bit float can hold is rejected as an overflow
+    source:
+      - src/main/java/com/xgen/mongot/util/bson/parser/FloatField.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { boost: { value: 1.0e+300 } } } } }
+        expect:
+          # util/bson/parser/FloatField.java:100 handleOverflow(FLOAT); the exact overflow wording
+          # lives in BsonParseContext.handleOverflow, which this suite does not pin.
+          reply: { ok: 0, errmsg: { $$regex: "^\"equals\\.score\\.boost\\.value\" .*32 bit floating point number" } }
+
+  - id: query.score.error.boost-path-not-string
+    title: boost.path must be a string
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/PathBoostScore.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { boost: { path: { $numberDouble: "NaN" } } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.boost.path\" must be a string" }
+
+  - id: query.score.error.boost-undefined-not-finite
+    title: boost.undefined must be finite
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/PathBoostScore.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { boost: { path: qty, undefined: { $numberDouble: "Infinity" } } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.boost.undefined\" must be finite" }
+
+  - id: query.score.error.boost-unknown-field
+    title: Unknown fields in boost are listed with the expected fields
+    source:
+      - src/main/java/com/xgen/mongot/util/bson/parser/BsonParseContext.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { boost: { value: 2, factor: 3 } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.boost\" unrecognized field \"factor\". Expected fields are: path, undefined, value" }   # util/bson/parser/BsonParseContext.java:90
+
+  - id: query.score.error.constant-missing-value
+    title: constant.value is required
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/ConstantScore.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { constant: {} } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.constant.value\" is required" }
+
+  - id: query.score.error.constant-null-value
+    title: A null constant.value is treated as missing
+    source:
+      - src/main/java/com/xgen/mongot/util/bson/parser/BsonParseContext.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { constant: { value: null } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.constant.value\" is required" }   # util/bson/parser/BsonParseContext.java:67
+
+  - id: query.score.error.constant-negative
+    title: constant.value cannot be negative
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/ConstantScore.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { constant: { value: -1 } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.constant.value\" cannot be negative" }
+
+  - id: query.score.error.constant-nan
+    title: constant.value must be finite
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/ConstantScore.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { constant: { value: { $numberDouble: "NaN" } } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.constant.value\" must be finite" }
+
+  - id: query.score.error.dismax-tiebreaker-out-of-range
+    title: dismax.tieBreakerScore must be within [0, 1]
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/DismaxScore.java
+      - src/main/java/com/xgen/mongot/util/bson/parser/NumericField.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { compound: { should: [ { exists: { path: n } } ], score: { dismax: { tieBreakerScore: 2 } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"compound.score.dismax.tieBreakerScore\" must be within bounds [0.0..1.0]" }   # util/bson/parser/NumericField.java:75
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { compound: { should: [ { exists: { path: n } } ], score: { dismax: { tieBreakerScore: -1 } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"compound.score.dismax.tieBreakerScore\" must be within bounds [0.0..1.0]" }
+
+  - id: query.score.error.dismax-with-must
+    title: dismax cannot be combined with must, mustNot or filter
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/CompoundOperator.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { compound: { should: [ { exists: { path: n } } ], filter: [ { exists: { path: n } } ], score: { dismax: {} } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"compound\" cannot use dismax when must, mustNot, or filter is present" }   # index/query/operators/CompoundOperator.java:175
+
+  - id: query.score.error.dismax-without-should
+    title: dismax requires a should clause
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/CompoundOperator.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { compound: { must: [ { exists: { path: n } } ], score: { dismax: {} } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"compound\" should clause must not be empty when using dismax score" }   # index/query/operators/CompoundOperator.java:171
+
+  - id: query.score.error.function-empty
+    title: An empty function names all eight expression types in declaration order
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/expressions/Expression.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { function: {} } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.function\" one of [add, constant, gauss, log, log1p, multiply, path, score] must be present" }   # index/query/scores/expressions/Expression.java:81
+
+  - id: query.score.error.function-add-one-argument
+    title: add needs at least two arguments
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/expressions/AddExpression.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { function: { add: [ { constant: 1 } ] } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.function.add\" add expression must have at least two arguments" }   # index/query/scores/expressions/AddExpression.java:23
+
+  - id: query.score.error.function-multiply-one-argument
+    title: multiply needs at least two arguments
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/expressions/MultiplyExpression.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { function: { multiply: [ { constant: 1 } ] } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.function.multiply\" multiply expression must have at least two arguments" }
+
+  - id: query.score.error.function-score-not-relevance
+    title: The score expression only accepts "relevance"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/expressions/ScoreExpression.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { function: { score: bm25 } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.function.score\" score field must have value \"relevance\"" }   # index/query/scores/expressions/ScoreExpression.java:21
+
+  - id: query.score.error.function-path-wrong-type
+    title: A path expression must be a string or a document
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/expressions/PathExpression.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { function: { path: 5 } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.function.path\" must be a document or string" }   # index/query/scores/expressions/PathExpression.java:14
+
+  - id: query.score.error.function-constant-not-finite
+    title: A constant expression must be finite
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/expressions/ConstantExpression.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { function: { constant: { $numberDouble: "-Infinity" } } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.function.constant\" must be finite" }
+
+  - id: query.score.error.gauss-scale-zero
+    title: gauss.scale must be nonzero
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/expressions/GaussianDecayExpression.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { function: { gauss: { path: { value: price }, origin: 1, scale: 0 } } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.function.gauss.scale\" must be nonzero" }   # index/query/scores/expressions/GaussianDecayExpression.java:32
+
+  - id: query.score.error.gauss-decay-bounds
+    title: gauss.decay must be strictly between 0 and 1
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/expressions/GaussianDecayExpression.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { function: { gauss: { path: { value: price }, origin: 1, scale: 1, decay: 1 } } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.function.gauss.decay\" must be between 0 and 1 (exclusive)" }   # index/query/scores/expressions/GaussianDecayExpression.java:45
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { function: { gauss: { path: { value: price }, origin: 1, scale: 1, decay: 0 } } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.function.gauss.decay\" must be between 0 and 1 (exclusive)" }
+
+  - id: query.score.error.gauss-missing-origin
+    title: gauss.origin is required
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/expressions/GaussianDecayExpression.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { function: { gauss: { path: { value: price }, scale: 1 } } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"equals.score.function.gauss.origin\" is required" }
+
+  - id: query.score.error.span-non-boost
+    title: span only accepts a boost score
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { span: { term: { path: title, query: apple }, score: { constant: { value: 2 } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "Only 'boost' score is allowed for a span query" }   # index/lucene/query/LuceneQueryScorer.java:81
+
+  # ---------------------------------------------------------------------------------------------
+  # Count
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.count.total
+    title: count.type total returns the exact number of matches under count.total
+    source:
+      - src/main/java/com/xgen/mongot/index/query/counts/Count.java
+      - src/main/java/com/xgen/mongot/index/CountResult.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: price }, count: { type: total }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: { $$len: 7 } }
+            vars: { SEARCH_META: { count: { total: { $numberLong: "7" } } } }
+            ok: 1
+
+  - id: query.count.total-exceeds-batch
+    title: count.total is exact even when the first batch holds fewer documents
+    source:
+      - src/main/java/com/xgen/mongot/index/query/counts/Count.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, cursorOptions: { batchSize: 2 }, query: { exists: { path: n }, count: { type: total }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor: { id: { $$ne: { $numberLong: "0" } }, ns: test.items, nextBatch: { $$len: 2 } }
+            vars: { SEARCH_META: { count: { total: { $numberLong: "8" } } } }
+            ok: 1
+
+  - id: query.count.lower-bound-exact-below-threshold
+    title: count.lowerBound is exact when the match count is below the threshold
+    source:
+      - src/main/java/com/xgen/mongot/index/query/counts/Count.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: qty }, count: { type: lowerBound, threshold: 100 }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: { $$len: 6 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "6" } } } }
+            ok: 1
+
+  - id: query.count.lower-bound-above-threshold
+    title: With a small threshold and batch size, count.lowerBound is at least the threshold and at most the true count
+    source:
+      - src/main/java/com/xgen/mongot/index/query/counts/Count.java
+      - src/main/java/com/xgen/mongot/index/lucene/AbstractLuceneSearchManager.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, cursorOptions: { batchSize: 2 }, query: { exists: { path: n }, count: { threshold: 1 } } }
+        expect:
+          # Lucene counts at least max(threshold, numHits) = 2 hits before it may stop counting
+          # (index/lucene/AbstractLuceneSearchManager.java:60). The exact value depends on Lucene's
+          # early termination, so only the bounds are fixed.
+          reply:
+            cursor: { id: { $$ne: { $numberLong: "0" } }, ns: test.items, nextBatch: { $$len: 2 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$gte: { $numberLong: "2" }, $$lte: { $numberLong: "8" } } } } }
+            ok: 1
+
+  - id: query.count.threshold-zero
+    title: count.threshold 0 is accepted
+    source:
+      - src/main/java/com/xgen/mongot/index/query/counts/Count.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { equals: { path: n, value: 3 }, count: { threshold: 0 } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { _id: 3, $searchScore: 1.0 } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.count.error.unknown-type
+    title: count.type only accepts lowerBound and total
+    source:
+      - src/main/java/com/xgen/mongot/index/query/counts/Count.java
+      - src/main/java/com/xgen/mongot/util/bson/parser/EnumField.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, count: { type: exact } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"count.type\" must be one of [lowerBound, total]" }   # util/bson/parser/EnumField.java:254
+
+  - id: query.count.error.negative-threshold
+    title: count.threshold cannot be negative
+    source:
+      - src/main/java/com/xgen/mongot/index/query/counts/Count.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, count: { threshold: -1 } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"count.threshold\" cannot be negative" }   # index/query/counts/Count.java:21
+
+  - id: query.count.error-threshold-not-integral
+    title: A fractional count.threshold is rejected as not an integer
+    source:
+      - src/main/java/com/xgen/mongot/util/bson/parser/IntegerField.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, count: { threshold: 1.5 } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"count.threshold\" must be an integer" }   # util/bson/parser/IntegerField.java:110
+
+  - id: query.count.error-threshold-string
+    title: A string count.threshold is rejected with the integer type name
+    source:
+      - src/main/java/com/xgen/mongot/util/bson/parser/IntegerField.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, count: { threshold: "10" } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"count.threshold\" must be a integer" }   # util/bson/parser/IntegerField.java:116 with BsonParseContext.java:71 "must be a %s"
+
+  - id: query.count.error-not-document
+    title: count must be a document
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQuery.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, count: total } }
+        expect:
+          reply: { ok: 0, errmsg: "\"count\" must be a document" }
+
+  - id: query.count.error-unknown-field
+    title: Unknown fields in count are listed with the expected fields
+    source:
+      - src/main/java/com/xgen/mongot/index/query/counts/Count.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, count: { type: total, limit: 5 } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"count\" unrecognized field \"limit\". Expected fields are: threshold, type" }
+
+  # ---------------------------------------------------------------------------------------------
+  # Sort
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.sort.number-asc-nodata-lowest
+    title: Ascending number sort puts missing values first by default
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortOptions.java
+      - src/main/java/com/xgen/mongot/index/query/sort/NullEmptySortPosition.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { price: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # index/query/sort/SortOptions.java:107 noData defaults to LOWEST
+                # The missing-value sort key is one of null, MinKey or MaxKey depending on noData
+                # (index/lucene/query/sort/comparator/FieldComparatorBsonWrapper.java:17); the
+                # matcher has no MinKey type, so it is left open.
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: { $$any: true } } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: 0.5 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 1.25 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 3.5 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: 6.75 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "8" } } } }
+            ok: 1
+
+  - id: query.sort.number-desc-nodata-lowest
+    title: Descending number sort puts missing values last with the default noData
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortOptions.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { price: -1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: 6.75 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 4.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 3.5 } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 1.25 } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: 0.5 } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: { $$any: true } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "8" } } } }
+            ok: 1
+
+  - id: query.sort.number-asc-nodata-highest
+    title: noData highest puts missing values last in an ascending sort
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/NullEmptySortPosition.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { price: { order: 1, noData: highest } } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: 0.5 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 1.25 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 3.5 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: 6.75 } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: { $$any: true } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "8" } } } }
+            ok: 1
+
+  - id: query.sort.number-desc-nodata-highest
+    title: noData highest puts missing values first in a descending sort
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/NullEmptySortPosition.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { price: { order: -1, noData: highest } } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: { $$any: true } } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: 6.75 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 4.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 3.5 } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 1.25 } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: 0.5 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "8" } } } }
+            ok: 1
+
+  - id: query.sort.int64-values-and-tiebreak
+    title: An int64-represented field sorts with long sort values, and a second key breaks ties between missing values
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/document/single/IndexableFieldFactory.java
+      - src/main/java/com/xgen/mongot/index/query/sort/SortSpec.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { qty: 1, n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # index/lucene/document/single/IndexableFieldFactory.java:850 INT64 representation sorts as NUMBER_INT64_V2
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $$any: true }, _1: 5.0 } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: { $$any: true }, _1: 7.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "0" }, _1: 4.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "5" }, _1: 3.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "10" }, _1: 1.0 } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "15" }, _1: 6.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "20" }, _1: 2.0 } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "30" }, _1: 8.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "8" } } } }
+            ok: 1
+
+  - id: query.sort.date-desc
+    title: Date sort returns BSON dates as sort values
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { d: -1, n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1704067200000" } }, _1: 5.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1685577600000" } }, _1: 4.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1640995200000" } }, _1: 3.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1609459200000" } }, _1: 2.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1577836800000" } }, _1: 1.0 } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1577750400000" } }, _1: 8.0 } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: { $$any: true }, _1: 6.0 } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: { $$any: true }, _1: 7.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "8" } } } }
+            ok: 1
+
+  - id: query.sort.token-asc
+    title: Token sort orders strings by their indexed value and returns them as strings
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { genre: 1, n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: { $$any: true }, _1: 7.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: dessert, _1: 1.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: dessert, _1: 3.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: drink, _1: 5.0 } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: drink, _1: 6.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: fruit, _1: 2.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: fruit, _1: 4.0 } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: fruit, _1: 8.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "8" } } } }
+            ok: 1
+
+  - id: query.sort.multi-key
+    title: A compound sort applies keys in document order
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortSpec.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { genre: 1, price: -1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # index/query/sort/SortSpec.java:36 key order is the compound order
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: { $$any: true }, _1: { $$any: true } } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: dessert, _1: 4.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: dessert, _1: 3.5 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: drink, _1: 6.75 } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: drink, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: fruit, _1: 2.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: fruit, _1: 1.25 } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: fruit, _1: 0.5 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "8" } } } }
+            ok: 1
+
+  - id: query.sort.key-order-matters
+    title: Swapping the order of sort keys changes the result order
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortSpec.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { range: { path: n, lte: 4 }, sort: { genre: -1, n: -1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: fruit, _1: 4.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: fruit, _1: 2.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: dessert, _1: 3.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: dessert, _1: 1.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { range: { path: n, lte: 4 }, sort: { n: -1, genre: -1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: 4.0, _1: fruit } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 3.0, _1: dessert } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0, _1: fruit } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0, _1: dessert } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+
+  - id: query.sort.array-asc-uses-min
+    title: An ascending sort on an array field uses the smallest element
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortOptions.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: tags }, sort: { tags: 1, n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # index/query/sort/SortOptions.java:106 ASC selects MIN
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: baked, _1: 1.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: baked, _1: 3.0 } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: sweet, _1: 8.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.sort.array-desc-uses-max
+    title: A descending sort on an array field uses the largest element
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortOptions.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: tags }, sort: { tags: -1, n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # index/query/sort/SortOptions.java:106 DESC selects MAX
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: sweet, _1: 1.0 } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: sweet, _1: 8.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: baked, _1: 3.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.sort.boolean
+    title: Boolean fields are sortable, false before true
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: flag }, sort: { flag: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # index/lucene/query/sort/LuceneSortFactory.java:94 boolean doc values
+                # The BSON type of a boolean sort value is not pinned by the code read for this suite.
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $$type: bool } } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $$type: bool } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+
+  - id: query.sort.score-meta-desc-default
+    title: $meta searchScore sorts by score descending by default and emits the score as a double sort value
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/MetaSortOptions.java
+      - src/main/java/com/xgen/mongot/index/query/sort/SortOptions.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n, score: { function: { path: price } } }, sort: { s: { $meta: searchScore }, n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # index/query/sort/SortOptions.java:100 default order comes from $meta
+                - { _id: 5, $searchScore: 6.75, $searchSortValues: { _0: 6.75, _1: 5.0 } }
+                - { _id: 3, $searchScore: 4.0, $searchSortValues: { _0: 4.0, _1: 3.0 } }
+                - { _id: 1, $searchScore: 3.5, $searchSortValues: { _0: 3.5, _1: 1.0 } }
+                - { _id: 6, $searchScore: 3.0, $searchSortValues: { _0: 3.0, _1: 6.0 } }
+                - { _id: 4, $searchScore: 2.0, $searchSortValues: { _0: 2.0, _1: 4.0 } }
+                - { _id: 2, $searchScore: 1.25, $searchSortValues: { _0: 1.25, _1: 2.0 } }
+                - { _id: 8, $searchScore: 0.5, $searchSortValues: { _0: 0.5, _1: 8.0 } }
+                - { _id: 7, $searchScore: 0.0, $searchSortValues: { _0: 0.0, _1: 7.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "8" } } } }
+            ok: 1
+
+  - id: query.sort.score-meta-asc
+    title: $meta searchScore with order 1 sorts by score ascending
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortOptions.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { range: { path: n, lte: 4, score: { function: { path: price } } }, sort: { s: { $meta: searchScore, order: 1 } } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 2, $searchScore: 1.25, $searchSortValues: { _0: 1.25 } }
+                - { _id: 4, $searchScore: 2.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 1, $searchScore: 3.5, $searchSortValues: { _0: 3.5 } }
+                - { _id: 3, $searchScore: 4.0, $searchSortValues: { _0: 4.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+
+  - id: query.sort.score-after-field
+    title: A score key after a field key breaks ties in the field
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortSpec.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: genre, score: { function: { path: n } } }, sort: { genre: 1, s: { $meta: searchScore } } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 3, $searchScore: 3.0, $searchSortValues: { _0: dessert, _1: 3.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: dessert, _1: 1.0 } }
+                - { _id: 6, $searchScore: 6.0, $searchSortValues: { _0: drink, _1: 6.0 } }
+                - { _id: 5, $searchScore: 5.0, $searchSortValues: { _0: drink, _1: 5.0 } }
+                - { _id: 8, $searchScore: 8.0, $searchSortValues: { _0: fruit, _1: 8.0 } }
+                - { _id: 4, $searchScore: 4.0, $searchSortValues: { _0: fruit, _1: 4.0 } }
+                - { _id: 2, $searchScore: 2.0, $searchSortValues: { _0: fruit, _1: 2.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "7" } } } }
+            ok: 1
+
+  - id: query.sort.order-truncated-to-int
+    title: A fractional sort order is truncated to an int, so 1.9 means ascending
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortOrder.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { range: { path: n, lte: 2 }, sort: { n: 1.9 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # index/query/sort/SortOrder.java:33 asNumber().intValue()
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+
+  - id: query.sort.long-order-value
+    title: The sort order may be an int64
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortOrder.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { range: { path: n, lte: 2 }, sort: { n: { $numberLong: "-1" } } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+
+  - id: query.sort.mixed-types-asc
+    title: A field holding several BSON types sorts by MQL type brackets, then by value
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/SortUtil.java
+    tags: []
+    setup: &mixed_setup
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.mixed
+            uuid: "c0ffee07-0000-4000-8000-000000000002"
+            docs:
+              - { _id: 1, n: 1, v: 5 }
+              - { _id: 2, n: 2, v: "abc" }
+              - { _id: 3, n: 3, v: { $oid: "65a000000000000000000001" } }
+              - { _id: 4, n: 4, v: true }
+              - { _id: 5, n: 5, v: { $date: { $numberLong: "1577836800000" } } }
+              - { _id: 6, n: 6 }
+              - { _id: 7, n: 7, v: -1.5 }
+              - { _id: 8, n: 8, v: "Abc" }
+      indexes:
+        - ns: test.mixed
+          name: default
+          type: search
+          definition:
+            mappings:
+              dynamic: false
+              fields:
+                n: { type: number }
+                v: [ { type: number }, { type: token }, { type: objectId }, { type: boolean }, { type: date } ]
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: &mixed_env { search: mixed, $db: test, collectionUUID: { $uuid: "c0ffee07-0000-4000-8000-000000000002" } }
+            query: { exists: { path: n }, sort: { v: 1 } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.mixed
+              nextBatch:   # index/lucene/query/sort/mixed/SortUtil.java:62 null 10, number 30, string 60, objectId 100, bool 110, date 120
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: { $$any: true } } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: -1.5 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 5.0 } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: "Abc" } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: "abc" } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $$type: objectId } } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $$type: bool } } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1577836800000" } } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "8" } } } }
+            ok: 1
+
+  - id: query.sort.mixed-types-desc
+    title: Descending mixed-type sort reverses the brackets and keeps missing values last
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/SortUtil.java
+    tags: []
+    setup: *mixed_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *mixed_env, query: { exists: { path: n }, sort: { v: -1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.mixed
+              nextBatch:
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1577836800000" } } } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $$type: bool } } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $$type: objectId } } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: "abc" } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: "Abc" } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 5.0 } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: -1.5 } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: { $$any: true } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "8" } } } }
+            ok: 1
+
+  - id: query.sort.token-normalizer-lowercase
+    title: A lowercase token normalizer makes sort case-insensitive and lowercases the sort value
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/TokenFieldDefinition.java
+    tags: []
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.names
+            uuid: "c0ffee07-0000-4000-8000-000000000003"
+            docs:
+              - { _id: 1, n: 1, name: "bravo" }
+              - { _id: 2, n: 2, name: "Alpha" }
+              - { _id: 3, n: 3, name: "alpha" }
+              - { _id: 4, n: 4, name: "Charlie" }
+      indexes:
+        - ns: test.names
+          name: default
+          type: search
+          definition: { mappings: { dynamic: false, fields: { n: { type: number }, name: { type: token, normalizer: lowercase } } } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { search: names, $db: test, collectionUUID: { $uuid: "c0ffee07-0000-4000-8000-000000000003" }, query: { exists: { path: n }, sort: { name: 1, n: -1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.names
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: alpha, _1: 3.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: alpha, _1: 2.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: bravo, _1: 1.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: charlie, _1: 4.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+
+  - id: query.sort.dynamic-number
+    title: A dynamically indexed number is sortable
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/FieldDefinition.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java
+    tags: []
+    setup:
+      mongod: { topology: replicaSet, collections: [ *items_coll ] }
+      indexes:
+        - { ns: test.items, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { range: { path: n, gte: 6 }, sort: { n: -1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # index/definition/FieldDefinition.java:63 dynamic numbers use the default double representation
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: 8.0 } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: 7.0 } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: 6.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.sort.unsorted-with-sequence-token-has-no-sort-values
+    title: An unsorted query with sequence tokens still has no $searchSortValues
+    source:
+      - src/main/java/com/xgen/mongot/index/SearchResult.java
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchBatchProducer.java
+    tags: [protocol]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, cursorOptions: { requiresSearchSequenceToken: true }, query: { equals: { path: n, value: 2 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch: [ { _id: 2, $searchScore: 1.0, $searchSequenceToken: { $$type: string } } ]   # index/SearchResult.java:63
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # Sort validation
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.sort.error.not-indexed
+    title: Sorting on a path that has no field definition fails the query
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { nope: 1 } } }
+        expect:
+          reply: { ok: 0, errmsg: "nope is not indexed as sortable" }   # index/lucene/query/sort/LuceneSortFactory.java:108
+
+  - id: query.sort.error.not-document
+    title: sort must be a document
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortSpec.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: 5 } }
+        expect:
+          reply: { ok: 0, errmsg: "\"sort\" must be a document" }
+
+  - id: query.sort.error.empty
+    title: An empty sort is rejected
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortSpec.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: {} } }
+        expect:
+          reply: { ok: 0, errmsg: "\"sort\" Sort spec must have at least one sort field defined" }   # index/query/sort/SortSpec.java:44
+
+  - id: query.sort.error.bad-order-number
+    title: A numeric sort direction other than 1 or -1 is rejected, reported on the sort document
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortOrder.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { n: 3 } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"sort\" sort order must be 1 or -1" }   # index/query/sort/SortOrder.java:48
+
+  - id: query.sort.error.zero-order
+    title: A sort direction of 0 is rejected
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortOrder.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { n: 0.5 } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"sort\" sort order must be 1 or -1" }
+
+  - id: query.sort.error.string-direction
+    title: A string sort direction is rejected with the custom type description
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortOptions.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { n: descending } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"sort\" must be a Expected number or document" }   # index/query/sort/SortOptions.java:73
+
+  - id: query.sort.error.order-out-of-range-in-document
+    title: A bad order inside a sort options document is reported on the order field
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortOptions.java
+      - src/main/java/com/xgen/mongot/index/query/sort/SortOrder.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { n: { order: 3 } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"sort.order\" sort order must be 1 or -1" }
+
+  - id: query.sort.error.missing-order
+    title: A sort options document needs order unless it is a $meta sort
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortOptions.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { n: { noData: highest } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"sort\" \"order\" is required" }   # index/query/sort/SortOptions.java:89
+
+  - id: query.sort.error.empty-options
+    title: An empty sort options document reports the missing order
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortOptions.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { n: {} } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"sort\" \"order\" is required" }
+
+  - id: query.sort.error.meta-with-nodata
+    title: noData cannot be combined with $meta
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortOptions.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { s: { $meta: searchScore, noData: lowest } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"sort\" at most one of [$meta, noData] may be present" }   # index/query/sort/SortOptions.java:95
+
+  - id: query.sort.error.meta-with-embedded-document
+    title: embeddedDocument cannot be combined with $meta
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortOptions.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { s: { $meta: searchScore, embeddedDocument: { path: items } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"sort\" at most one of [$meta, embeddedDocument] may be present" }   # index/query/sort/SortOptions.java:97
+
+  - id: query.sort.error.bad-nodata
+    title: noData only accepts highest and lowest
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/NullEmptySortPosition.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { n: { order: 1, noData: default } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"sort.noData\" must be one of [highest, lowest]" }
+
+  - id: query.sort.error.bad-meta
+    title: $meta only accepts searchScore
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/MetaSortField.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { s: { $meta: textScore } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"sort.$meta\" must be one of [searchScore]" }
+
+  - id: query.sort.error.unknown-option
+    title: Unknown keys in a sort options document are listed with the expected keys
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortOptions.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { n: { order: 1, invalid: 1 } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"sort\" unrecognized field \"invalid\". Expected fields are: $meta, embeddedDocument, noData, order" }
+
+  - id: query.sort.error.sort-and-sortbetav1
+    title: sort and sortBetaV1 cannot both be present
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQuery.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { n: 1 }, sortBetaV1: { n: 1 } } }
+        expect:
+          reply: { ok: 0, errmsg: "at most one of [sortBetaV1, sort] may be present" }   # index/query/SearchQuery.java:112
+
+  - id: query.sort.error.sortbetav1-meta
+    title: sortBetaV1 rejects $meta sorts
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SortBetaV1.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sortBetaV1: { s: { $meta: searchScore } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"sortBetaV1\" Sort on meta fields is not supported in sortBetaV1" }   # index/query/sort/SortBetaV1.java:27
+
+  - id: query.sort.error.sortbetav1-needs-beta-type
+    title: sortBetaV1 needs a sortable beta field type; a regular number field is not enough
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sortBetaV1: { n: 1 } } }
+        expect:
+          reply: { ok: 0, errmsg: "n is not indexed as sortable" }   # index/lucene/query/sort/LuceneSortFactory.java:120
+
+  - id: query.sort.error.knnbeta-with-sortbetav1
+    title: knnBeta cannot be combined with sortBetaV1
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQuery.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { knnBeta: { path: v, vector: [ 1.0, 2.0 ], k: 2 }, sortBetaV1: { n: 1 } } }
+        expect:
+          reply: { ok: 0, errmsg: "knnBeta is not allowed to be used with the sort option" }   # index/query/SearchQuery.java:329
+
+  - id: query.sort.error.vectorsearch-operator-with-sort
+    title: The vectorSearch operator inside $search rejects sort
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQuery.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { vectorSearch: { path: v, queryVector: [ 1.0, 2.0 ], numCandidates: 10, limit: 2 }, sort: { n: 1 } } }
+        expect:
+          reply: { ok: 0, errmsg: "Sort option is not supported with the 'vectorSearch' operator. Use $sort stage instead." }   # index/query/SearchQuery.java:343
+
+  - id: query.sort.error.scope-not-a-parent
+    title: An embeddedDocument-scoped sort key must be a child of the scope path
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/MongotSortField.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { price: { order: 1, embeddedDocument: { path: items } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"sort.price\" must be a child of embeddedDocument.path \"items\"" }   # index/query/sort/MongotSortField.java:24
