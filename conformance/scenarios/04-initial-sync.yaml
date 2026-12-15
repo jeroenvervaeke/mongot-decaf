@@ -1334,13 +1334,22 @@ scenarios:
     mongod:
       topology: replicaSet
       collections:
-      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, tag: seed}, {_id: 2, tag: seed}, {_id: 3, tag: seed}]}
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: *docs300}
   steps:
-      # Three documents: the first getMore on test.movies is the change stream's.
-  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, delayMs: 8000}}
+      # The scan holds its one getMore while all 300 documents are updated, so the initial-sync
+      # change stream needs a getMore after its first batch (BufferlessInitialSyncManager.java:661,
+      # BufferlessChangeStreamApplier.java:331-337). That getMore is held for 8 s and the kill lands
+      # inside it. With three documents and no writes there is no such getMore, and the first one
+      # on the collection belongs to steady state.
+  - *delay-scan-getmore
   - *create-dynamic
   - *wait-scan-getmore
+  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, delayMs: 8000}}
+  - mongod: {update: {ns: test.movies, filter: {}, update: {$set: {touched: true}}, multi: true}}
   - mongod: {insert: {ns: test.movies, docs: [{_id: 1001, tag: late}, {_id: 1002, tag: late}, {_id: 1003, tag: late}]}}
+  - wait:
+      until: {mongod: {expectReceived: {match: {command: getMore, ns: test.movies}, count: {$$gte: 2}}}}
+      timeoutMs: 30000
   - *wait-commit
   - mongot: kill
   - *wait-ready
@@ -1351,7 +1360,7 @@ scenarios:
         match: {command: aggregate, ns: test.movies, pipeline0: $changeStream, pipeline: [$changeStream: {$$partial: {startAtOperationTime: {$$type: timestamp}}}, $$rest: true]}
         count: 2
   - *search-late
-  - *search-3-seed
+  - *count-300
 
 - id: initial-sync.resume.repeated-kills
   title: Two kills at different points of the scan still converge to a complete index
@@ -2144,14 +2153,20 @@ scenarios:
     mongod:
       topology: replicaSet
       collections:
-      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, tag: seed}, {_id: 2, tag: seed}, {_id: 3, tag: seed}]}
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: *docs300}
   steps:
-      # Three documents: the first getMore on test.movies is the change stream's.
-  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, reply: {ok: 0, code: 286, codeName: ChangeStreamHistoryLost, errmsg: "injected"}}}
+      # The scan holds its one getMore while all 300 documents are updated. The scan's end opTime
+      # (BufferlessInitialSyncManager.java:661) is then past what one change stream batch covers,
+      # so the initial-sync change stream issues a getMore (BufferlessChangeStreamApplier.java:331-337).
+      # Without writes during the scan it never does, and the first getMore is steady state's.
+  - *delay-scan-getmore
   - *create-dynamic
+  - *wait-scan-getmore
+  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, reply: {ok: 0, code: 286, codeName: ChangeStreamHistoryLost, errmsg: "injected"}}}
+  - mongod: {update: {ns: test.movies, filter: {}, update: {$set: {touched: true}}, multi: true}}
   - *wait-ready-after-backoff
   - mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, count: 2}}
-  - *search-3-seed
+  - *count-300
 
 - id: initial-sync.fault.change-stream-getmore-codes-requiring-resync-280
   title: Non-retryable codes on an initial-sync change stream getMore resync from scratch after 30 s (code 280)
@@ -2165,14 +2180,20 @@ scenarios:
     mongod:
       topology: replicaSet
       collections:
-      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, tag: seed}, {_id: 2, tag: seed}, {_id: 3, tag: seed}]}
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: *docs300}
   steps:
-      # Three documents: the first getMore on test.movies is the change stream's.
-  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, reply: {ok: 0, code: 280, codeName: ChangeStreamFatalError, errmsg: "injected"}}}
+      # The scan holds its one getMore while all 300 documents are updated. The scan's end opTime
+      # (BufferlessInitialSyncManager.java:661) is then past what one change stream batch covers,
+      # so the initial-sync change stream issues a getMore (BufferlessChangeStreamApplier.java:331-337).
+      # Without writes during the scan it never does, and the first getMore is steady state's.
+  - *delay-scan-getmore
   - *create-dynamic
+  - *wait-scan-getmore
+  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, reply: {ok: 0, code: 280, codeName: ChangeStreamFatalError, errmsg: "injected"}}}
+  - mongod: {update: {ns: test.movies, filter: {}, update: {$set: {touched: true}}, multi: true}}
   - *wait-ready-after-backoff
   - mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, count: 2}}
-  - *search-3-seed
+  - *count-300
 
 - id: initial-sync.fault.change-stream-getmore-codes-requiring-resync-136
   title: Non-retryable codes on an initial-sync change stream getMore resync from scratch after 30 s (code 136)
@@ -2186,14 +2207,20 @@ scenarios:
     mongod:
       topology: replicaSet
       collections:
-      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, tag: seed}, {_id: 2, tag: seed}, {_id: 3, tag: seed}]}
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: *docs300}
   steps:
-      # Three documents: the first getMore on test.movies is the change stream's.
-  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, reply: {ok: 0, code: 136, codeName: CappedPositionLost, errmsg: "injected"}}}
+      # The scan holds its one getMore while all 300 documents are updated. The scan's end opTime
+      # (BufferlessInitialSyncManager.java:661) is then past what one change stream batch covers,
+      # so the initial-sync change stream issues a getMore (BufferlessChangeStreamApplier.java:331-337).
+      # Without writes during the scan it never does, and the first getMore is steady state's.
+  - *delay-scan-getmore
   - *create-dynamic
+  - *wait-scan-getmore
+  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, reply: {ok: 0, code: 136, codeName: CappedPositionLost, errmsg: "injected"}}}
+  - mongod: {update: {ns: test.movies, filter: {}, update: {$set: {touched: true}}, multi: true}}
   - *wait-ready-after-backoff
   - mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, count: 2}}
-  - *search-3-seed
+  - *count-300
 
 - id: initial-sync.fault.change-stream-getmore-codes-requiring-resync-175
   title: Non-retryable codes on an initial-sync change stream getMore resync from scratch after 30 s (code 175)
@@ -2207,14 +2234,20 @@ scenarios:
     mongod:
       topology: replicaSet
       collections:
-      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, tag: seed}, {_id: 2, tag: seed}, {_id: 3, tag: seed}]}
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: *docs300}
   steps:
-      # Three documents: the first getMore on test.movies is the change stream's.
-  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, reply: {ok: 0, code: 175, codeName: QueryPlanKilled, errmsg: "injected"}}}
+      # The scan holds its one getMore while all 300 documents are updated. The scan's end opTime
+      # (BufferlessInitialSyncManager.java:661) is then past what one change stream batch covers,
+      # so the initial-sync change stream issues a getMore (BufferlessChangeStreamApplier.java:331-337).
+      # Without writes during the scan it never does, and the first getMore is steady state's.
+  - *delay-scan-getmore
   - *create-dynamic
+  - *wait-scan-getmore
+  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, reply: {ok: 0, code: 175, codeName: QueryPlanKilled, errmsg: "injected"}}}
+  - mongod: {update: {ns: test.movies, filter: {}, update: {$set: {touched: true}}, multi: true}}
   - *wait-ready-after-backoff
   - mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, count: 2}}
-  - *search-3-seed
+  - *count-300
 
 - id: initial-sync.fault.change-stream-getmore-codes-requiring-resync-43
   title: Non-retryable codes on an initial-sync change stream getMore resync from scratch after 30 s (code 43)
@@ -2228,14 +2261,20 @@ scenarios:
     mongod:
       topology: replicaSet
       collections:
-      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, tag: seed}, {_id: 2, tag: seed}, {_id: 3, tag: seed}]}
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: *docs300}
   steps:
-      # Three documents: the first getMore on test.movies is the change stream's.
-  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, reply: {ok: 0, code: 43, codeName: CursorNotFound, errmsg: "injected"}}}
+      # The scan holds its one getMore while all 300 documents are updated. The scan's end opTime
+      # (BufferlessInitialSyncManager.java:661) is then past what one change stream batch covers,
+      # so the initial-sync change stream issues a getMore (BufferlessChangeStreamApplier.java:331-337).
+      # Without writes during the scan it never does, and the first getMore is steady state's.
+  - *delay-scan-getmore
   - *create-dynamic
+  - *wait-scan-getmore
+  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, reply: {ok: 0, code: 43, codeName: CursorNotFound, errmsg: "injected"}}}
+  - mongod: {update: {ns: test.movies, filter: {}, update: {$set: {touched: true}}, multi: true}}
   - *wait-ready-after-backoff
   - mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, count: 2}}
-  - *search-3-seed
+  - *count-300
 
 - id: initial-sync.fault.change-stream-getmore-codes-requiring-resync-26
   title: Non-retryable codes on an initial-sync change stream getMore resync from scratch after 30 s (code 26)
@@ -2249,14 +2288,20 @@ scenarios:
     mongod:
       topology: replicaSet
       collections:
-      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, tag: seed}, {_id: 2, tag: seed}, {_id: 3, tag: seed}]}
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: *docs300}
   steps:
-      # Three documents: the first getMore on test.movies is the change stream's.
-  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, reply: {ok: 0, code: 26, codeName: NamespaceNotFound, errmsg: "injected"}}}
+      # The scan holds its one getMore while all 300 documents are updated. The scan's end opTime
+      # (BufferlessInitialSyncManager.java:661) is then past what one change stream batch covers,
+      # so the initial-sync change stream issues a getMore (BufferlessChangeStreamApplier.java:331-337).
+      # Without writes during the scan it never does, and the first getMore is steady state's.
+  - *delay-scan-getmore
   - *create-dynamic
+  - *wait-scan-getmore
+  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, reply: {ok: 0, code: 26, codeName: NamespaceNotFound, errmsg: "injected"}}}
+  - mongod: {update: {ns: test.movies, filter: {}, update: {$set: {touched: true}}, multi: true}}
   - *wait-ready-after-backoff
   - mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, count: 2}}
-  - *search-3-seed
+  - *count-300
 
 - id: initial-sync.fault.retryable-codes-resume-6
   title: Retryable codes on a scan getMore resume from the last commit after 30 s instead of starting over (code 6)
@@ -3531,10 +3576,15 @@ scenarios:
       collections:
       - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, tag: seed}]}
   steps:
-      # The first getMore on test.movies is the change stream's; the drop lands while it waits.
-  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, delayMs: 5000}}
+      # The scan's aggregate is held while the collection is dropped, so the drop falls between the
+      # scan's start and the opTime the change stream phase reads up to
+      # (BufferlessInitialSyncManager.java:661). With one document there is no change-stream
+      # getMore during initial sync; the first getMore on the collection belongs to steady state.
+  - mongod: {fault: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, times: 1, delayMs: 5000}}
   - *create-dynamic
-  - *wait-scan-getmore
+  - wait:
+      until: {mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, count: {$$gte: 1}}}}
+      timeoutMs: 30000
   - mongod: {dropCollection: {ns: test.movies}}
   - *wait-index-gone
   - wait: {ms: 35000}
@@ -3629,9 +3679,16 @@ scenarios:
       collections:
       - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, tag: seed}]}
   steps:
-  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, delayMs: 5000}}
+      # The scan's aggregate is held while the collection is renamed, so the rename falls between
+      # the scan's start and the opTime the change stream phase reads up to
+      # (BufferlessInitialSyncManager.java:661). With one document there is no change-stream
+      # getMore during initial sync, so a rename made later, while the change stream's aggregate or
+      # the first getMore on the collection waits, is read by steady state instead.
+  - mongod: {fault: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, times: 1, delayMs: 5000}}
   - *create-dynamic
-  - *wait-scan-getmore
+  - wait:
+      until: {mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, count: {$$gte: 1}}}}
+      timeoutMs: 30000
   - mongod: {renameCollection: {from: test.movies, to: test.films}}
   - wait:
       until: {mongod: {expectReceived: {match: {command: aggregate, ns: test.films, hint: {$natural: 1}}, count: 1}}}
@@ -4038,12 +4095,19 @@ scenarios:
     mongod:
       topology: replicaSet
       collections:
-      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [_id: 1]}
+        # Empty: a document with only _id already counts as 4 fields (> 3, the minimum fieldLimit),
+        # so any document in the collection would fail the scan before the write is seen.
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001"}
   steps:
-      # The first getMore on test.movies is the change stream's.
-  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, delayMs: 3000}}
+      # The initial-sync change stream's aggregate is held while the write happens, so its first
+      # batch carries the event. With one document there is no change-stream getMore during
+      # initial sync (BufferlessChangeStreamApplier.java:331-337), and the first getMore on the
+      # collection belongs to steady state.
+  - mongod: {fault: {match: {command: aggregate, ns: test.movies, pipeline0: $changeStream}, times: 1, delayMs: 3000}}
   - *create-dynamic
-  - *wait-scan-getmore
+  - wait:
+      until: {mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, pipeline0: $changeStream}, count: {$$gte: 1}}}}
+      timeoutMs: 30000
   - mongod: {insert: {ns: test.movies, docs: [{_id: 2, a: x, b: x, c: x, d: x, e: x, f: x}]}}
   - wait: {index: {ns: test.movies, name: default, status: FAILED}, timeoutMs: 30000}
   - *list-exceeded
