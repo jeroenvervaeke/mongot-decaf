@@ -4,6 +4,7 @@
 
 mod connection;
 mod rules;
+mod tls;
 pub mod wire;
 
 use std::collections::HashMap;
@@ -16,6 +17,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 pub use rules::{CommandMatcher, FaultAction, FaultRule, Recorded, Remaining, Transform};
+pub use tls::{ProxyTls, TlsError};
 
 /// The host name mongot uses for the proxy; the runner maps it to the proxy's address.
 pub const PROXY_HOST: &str = "proxy";
@@ -41,6 +43,8 @@ struct State {
     next_connection: AtomicU64,
     /// Bumped by `reset`, which ends every open connection.
     epoch: watch::Sender<u64>,
+    /// Terminates TLS when a client opens with a TLS handshake.
+    tls: Option<ProxyTls>,
 }
 
 /// The proxy could not start.
@@ -58,6 +62,7 @@ impl Proxy {
         bind_ip: &str,
         internal_hosts: Vec<String>,
         upstreams: Vec<SocketAddr>,
+        tls: Option<ProxyTls>,
     ) -> Result<Self, BindError> {
         let (epoch, _) = watch::channel(0);
         let state = Arc::new(State {
@@ -69,6 +74,7 @@ impl Proxy {
             next_seq: AtomicU64::new(0),
             next_connection: AtomicU64::new(0),
             epoch,
+            tls,
         });
         let mut ports = Vec::new();
         let mut listeners = Vec::new();

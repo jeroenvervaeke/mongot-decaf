@@ -39,13 +39,20 @@ impl ReplicaSet {
     /// Starts three members from `image` on a new network named after `prefix`, initiates the
     /// set and creates the root and mongot users. Members have equal priority, so no election
     /// happens after a step-down except the one it causes.
-    pub async fn start(prefix: &str, image: &str) -> Result<Self, StartError> {
+    ///
+    /// With `tls` the members accept TLS next to plain connections (`preferTLS`), so mongot can
+    /// connect either way through the proxy, and they talk TLS to each other.
+    pub async fn start(
+        prefix: &str,
+        image: &str,
+        tls: Option<&MemberTls>,
+    ) -> Result<Self, StartError> {
         let network = format!("{prefix}-net");
         let label = docker::owner_label();
         docker::run(&["network", "create", "--label", &label, &network]).await?;
         let mut members = Vec::with_capacity(MEMBERS);
         for i in 1..=MEMBERS {
-            match start_member(prefix, image, &network, i).await {
+            match start_member(prefix, image, &network, i, tls).await {
                 Ok(member) => members.push(member),
                 Err(e) => {
                     let names: Vec<String> = (1..=i).map(|n| format!("{prefix}-m{n}")).collect();
@@ -170,23 +177,55 @@ impl ReplicaSet {
 /// Without it WiredTiger sizes its cache from the host's memory, not the container limit.
 const CACHE_SIZE_GB: &str = "0.25";
 
+/// The certificate and CA the members serve TLS with.
+#[derive(Debug, Clone)]
+pub struct MemberTls {
+    /// Certificate and key, PEM.
+    pub server_pem: String,
+    pub ca_pem: String,
+}
+
+const TLS_ENV_PEM: &str = "MONGOD_TLS_PEM";
+const TLS_ENV_CA: &str = "MONGOD_TLS_CA";
+
 async fn start_member(
     prefix: &str,
     image: &str,
     network: &str,
     index: usize,
+    tls: Option<&MemberTls>,
 ) -> Result<Member, StartError> {
     let container = format!("{prefix}-m{index}");
     let alias = format!("m{index}");
+    let (write_certs, tls_options) = match tls {
+        Some(_) => (
+            format!(
+                "printf %s \"${TLS_ENV_PEM}\" > /tmp/mongod.pem && printf %s \"${TLS_ENV_CA}\" > /tmp/ca.pem && "
+            ),
+            " --tlsMode preferTLS --tlsCertificateKeyFile /tmp/mongod.pem --tlsCAFile /tmp/ca.pem \
+             --tlsAllowConnectionsWithoutCertificates",
+        ),
+        None => (String::new(), ""),
+    };
     let script = format!(
-        "printf %s {KEY_FILE} > /tmp/keyfile && chmod 400 /tmp/keyfile && exec mongod --replSet {SET_NAME} \
+        "{write_certs}printf %s {KEY_FILE} > /tmp/keyfile && chmod 400 /tmp/keyfile && exec mongod --replSet {SET_NAME} \
          --bind_ip_all --port {MONGOD_PORT} --keyFile /tmp/keyfile --oplogSize {OPLOG_SIZE_MB} \
-         --wiredTigerCacheSizeGB {CACHE_SIZE_GB}"
+         --wiredTigerCacheSizeGB {CACHE_SIZE_GB}{tls_options}"
     );
+    let env: Vec<String> = tls
+        .map(|t| {
+            vec![
+                "-e".to_owned(),
+                format!("{TLS_ENV_PEM}={}", t.server_pem),
+                "-e".to_owned(),
+                format!("{TLS_ENV_CA}={}", t.ca_pem),
+            ]
+        })
+        .unwrap_or_default();
     let publish = format!("127.0.0.1::{MONGOD_PORT}");
     let label = docker::owner_label();
     let memory = crate::memory::docker_limit(crate::memory::MONGOD_MIB);
-    docker::run(&[
+    let mut args = vec![
         "run",
         "-d",
         "--label",
@@ -201,13 +240,10 @@ async fn start_member(
         &memory,
         "-p",
         &publish,
-        "--entrypoint",
-        "bash",
-        image,
-        "-c",
-        &script,
-    ])
-    .await?;
+    ];
+    args.extend(env.iter().map(String::as_str));
+    args.extend(["--entrypoint", "bash", image, "-c", &script]);
+    docker::run(&args).await?;
     let host_port = docker::host_port(&container, MONGOD_PORT).await?;
     let client = direct_client(host_port)
         .await

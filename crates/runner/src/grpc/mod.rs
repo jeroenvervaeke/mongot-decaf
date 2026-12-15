@@ -4,7 +4,10 @@ mod client;
 mod codec;
 pub mod opmsg;
 
-pub use client::{CallStream, ClosedStatus, GrpcClient, GrpcError, Received, UnaryReply};
+pub use client::{
+    CallStream, ChannelOptions, ClientTls, ClosedStatus, GrpcClient, GrpcError, Received,
+    UnaryReply,
+};
 
 /// The gRPC method paths mongot serves.
 pub mod paths {

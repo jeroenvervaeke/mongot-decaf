@@ -5,7 +5,9 @@ mod drop_in;
 mod embedding;
 mod expect;
 mod files;
+mod fixture;
 mod http;
+mod https;
 mod logs;
 mod mongod;
 mod mongot_steps;
@@ -43,6 +45,10 @@ pub struct Environment {
     pub overrides_image: Option<String>,
     /// Any image with `sh` and `tar`, used to fill volumes.
     pub helper_image: String,
+    /// Files of `/conformance/fixtures` every mongot gets, such as the test certificates.
+    pub fixtures: Vec<crate::mongot::ConformanceFile>,
+    /// `conformance/fixtures`, where `replaceDataDir` finds the fixture archives.
+    pub fixtures_dir: std::path::PathBuf,
     /// `base-config.yaml`, with placeholders.
     pub base_config: serde_norway::Value,
     /// Multiplies every `wait` timeout; below 1 in stressed runs.
@@ -92,6 +98,8 @@ impl Environment {
         services: Services,
         images: Images,
         base_config: serde_norway::Value,
+        fixtures: Vec<crate::mongot::ConformanceFile>,
+        fixtures_dir: std::path::PathBuf,
         timeout_factor: f64,
         on_failure: Cleanup,
     ) -> Self {
@@ -111,6 +119,8 @@ impl Environment {
             overrides_image: images.overrides,
             helper_image: images.helper,
             base_config,
+            fixtures,
+            fixtures_dir,
             timeout_factor,
             on_failure,
             prefix,
@@ -140,6 +150,29 @@ impl Environment {
             goldens,
             duration: started.elapsed(),
         }
+    }
+
+    /// Runs a fixture recipe, stops mongot and returns its data volume and catalog.
+    pub async fn produce_fixture(
+        &mut self,
+        recipe: &Scenario,
+    ) -> Result<crate::fixture::Fixture, StepFailure> {
+        let on_failure = self.on_failure;
+        let mut run = Run::new(self, recipe, Goldens::Record);
+        let produced = match run.execute().await {
+            Ok(()) => run.export_fixture().await,
+            Err(failure) => Err(failure),
+        };
+        let produced = match produced {
+            Ok(fixture) => Ok(fixture),
+            Err(failure) => Err(run.with_context(failure).await),
+        };
+        let keep = match produced {
+            Ok(_) => Cleanup::RemoveAll,
+            Err(_) => on_failure,
+        };
+        run.cleanup(keep).await;
+        produced
     }
 }
 

@@ -53,6 +53,32 @@ pub async fn run_unchecked(
     stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<Output, DockerError> {
+    let output = run_raw(args, stdin, timeout).await?;
+    Ok(Output {
+        status: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+/// Runs `docker args...` and returns its stdout as bytes, failing on a non-zero exit.
+pub async fn run_bytes(args: &[&str], timeout: Duration) -> Result<Vec<u8>, DockerError> {
+    let output = run_raw(args, None, timeout).await?;
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    Err(DockerError::Failed {
+        args: args.join(" "),
+        status: output.status.code(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+async fn run_raw(
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<std::process::Output, DockerError> {
     let mut command = Command::new("docker");
     command
         .args(args)
@@ -75,11 +101,7 @@ pub async fn run_unchecked(
             args: args.join(" "),
             timeout,
         })??;
-    Ok(Output {
-        status: output.status.code(),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    })
+    Ok(output)
 }
 
 /// The host port that a container's TCP port is published on.

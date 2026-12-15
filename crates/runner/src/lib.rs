@@ -31,6 +31,7 @@ pub mod config;
 pub mod docker;
 pub mod embedding;
 pub mod executor;
+pub mod fixture;
 pub mod goldens;
 pub mod grpc;
 pub mod image;

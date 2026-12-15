@@ -40,9 +40,6 @@ impl Run<'_, '_> {
                 "synonymDocLimit cannot be set on any image",
             ));
         }
-        if setup.mongod.tls.is_some() {
-            return Err(StepFailure::unsupported("mongod TLS"));
-        }
         self.env
             .embedding
             .reset(setup.embedding.as_ref().map(|e| crate::embedding::Model {
@@ -148,6 +145,22 @@ impl Run<'_, '_> {
         Ok(self.placeholders().fill_value(merged))
     }
 
+    /// The content of a fixture file, named by its path in the mongot container, such as
+    /// `<fixtures>/certs/ca.pem`. The runner reads its own copy.
+    pub(super) fn fixture(&self, raw: &str) -> Result<Vec<u8>, StepFailure> {
+        let path = self.placeholders().fill(raw);
+        let relative = path
+            .strip_prefix(mongot::CONFORMANCE_DIR)
+            .and_then(|p| p.strip_prefix('/'))
+            .unwrap_or(&path);
+        self.env
+            .fixtures
+            .iter()
+            .find(|f| f.path == relative)
+            .map(|f| f.content.clone())
+            .ok_or_else(|| StepFailure::scenario(format!("no fixture {path}")))
+    }
+
     /// The environment's placeholders plus those of the setup's users.
     pub(super) fn placeholders(&self) -> Placeholders {
         let mut placeholders = self.env.placeholders();
@@ -178,6 +191,7 @@ impl Run<'_, '_> {
         ];
         files.extend(self.overrides_file()?);
         files.extend(self.user_password_files());
+        files.extend(self.env.fixtures.iter().cloned());
         let placeholders = self.placeholders();
         for file in &self.scenario.setup.files {
             let path = placeholders.fill(&file.path);
@@ -230,7 +244,12 @@ impl Run<'_, '_> {
         ));
         let deadline = tokio::time::Instant::now() + START_TIMEOUT;
         loop {
-            if handshake(&address).await {
+            let ready = if self.grpc_uses_tls() {
+                self.tls_handshake(&address).await
+            } else {
+                handshake(&address).await
+            };
+            if ready {
                 return Ok(());
             }
             if !self

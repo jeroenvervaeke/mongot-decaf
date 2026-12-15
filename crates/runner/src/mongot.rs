@@ -116,6 +116,65 @@ impl Mongot {
         write_volume(&self.spec.helper_image, &self.data_volume, DATA_DIR, files).await
     }
 
+    /// The data volume as a tar archive, with paths relative to the data directory.
+    pub async fn pack_data(&self) -> Result<Vec<u8>, DockerError> {
+        let mount = format!("{}:{DATA_DIR}", self.data_volume);
+        docker::run_bytes(
+            &[
+                "run",
+                "--rm",
+                "--label",
+                &docker::owner_label(),
+                "-v",
+                &mount,
+                "--entrypoint",
+                "tar",
+                &self.spec.helper_image,
+                "-c",
+                "-C",
+                DATA_DIR,
+                ".",
+            ],
+            Duration::from_secs(120),
+        )
+        .await
+    }
+
+    /// Empties the data volume and unpacks `archive`, made by [`Mongot::pack_data`], into it.
+    pub async fn restore_data(&self, archive: &[u8]) -> Result<(), DockerError> {
+        let mount = format!("{}:{DATA_DIR}", self.data_volume);
+        let script = format!("find {DATA_DIR} -mindepth 1 -delete && tar -x -p -C {DATA_DIR}");
+        let output = docker::run_unchecked(
+            &[
+                "run",
+                "--rm",
+                "--label",
+                &docker::owner_label(),
+                "-i",
+                "-u",
+                "0",
+                "-v",
+                &mount,
+                "--entrypoint",
+                "sh",
+                &self.spec.helper_image,
+                "-c",
+                &script,
+            ],
+            Some(archive),
+            Duration::from_secs(120),
+        )
+        .await?;
+        match output.status {
+            Some(0) => Ok(()),
+            status => Err(DockerError::Failed {
+                args: format!("run helper {script}"),
+                status,
+                stderr: output.stderr,
+            }),
+        }
+    }
+
     /// Runs a shell command in a helper container that mounts both volumes, for file steps.
     pub async fn inspect_volumes(&self, script: &str) -> Result<docker::Output, DockerError> {
         let data = format!("{}:{DATA_DIR}", self.data_volume);

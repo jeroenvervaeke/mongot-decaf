@@ -19,16 +19,22 @@ hex.workspace = true
 uuid = { version = "1", features = ["serde", "v4"] }
 futures.workspace = true
 mongodb.workspace = true
-tonic.workspace = true
+tonic = { workspace = true, features = ["tls-aws-lc"] }
 tonic-health.workspace = true
 tokio-stream.workspace = true
 bytes = "1"
 base64 = "0.22"
 tar = "0.4"
+zstd = "0.13"
 axum = "0.8"
 sha2 = "0.10"
 rand = "0.9"
 reqwest.workspace = true
+rustls = "0.23"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+tokio-rustls = { version = "0.26", default-features = false }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

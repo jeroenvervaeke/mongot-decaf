@@ -12,9 +12,6 @@ impl Run<'_, '_> {
     /// `json` (the body, when it parses as JSON) and `headers`; or `connectionRefused: true` when
     /// nothing answers.
     pub(super) async fn http(&mut self, step: &HttpStep) -> Result<Document, StepFailure> {
-        if step.tls.is_some() {
-            return Err(StepFailure::unsupported("http over TLS"));
-        }
         let (method, path) = match (&step.get, &step.post, &step.method, &step.path) {
             (Some(path), None, None, None) => (reqwest::Method::GET, path.as_str()),
             (None, Some(path), None, None) => (reqwest::Method::POST, path.as_str()),
@@ -48,6 +45,9 @@ impl Run<'_, '_> {
             HttpPort::HealthCheck => ports.health,
             HttpPort::Metrics => ports.metrics,
         };
+        if let Some(tls) = &step.tls {
+            return self.https(port, method, path, tls).await;
+        }
         let client = reqwest::Client::builder()
             .timeout(HTTP_TIMEOUT)
             .build()
@@ -79,13 +79,18 @@ impl Run<'_, '_> {
             .text()
             .await
             .map_err(|e| StepFailure::infrastructure(e.to_string()))?;
-        let mut result = doc! { "status": status, "headers": headers };
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
-            && let Ok(json) = Bson::try_from(json)
-        {
-            result.insert("json", json);
-        }
-        result.insert("text", text);
-        Ok(result)
+        Ok(response_document(status, headers, text))
     }
+}
+
+/// `status`, `headers`, `text` and, when the body parses as JSON, `json`.
+pub(super) fn response_document(status: i64, headers: Document, text: String) -> Document {
+    let mut result = doc! { "status": status, "headers": headers };
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Ok(json) = Bson::try_from(json)
+    {
+        result.insert("json", json);
+    }
+    result.insert("text", text);
+    result
 }

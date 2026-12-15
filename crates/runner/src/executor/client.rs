@@ -3,7 +3,10 @@ use bytes::Bytes;
 
 use super::setup::reply_document;
 use super::{Run, StepFailure};
-use crate::grpc::{self, ClosedStatus, GrpcClient, GrpcError, Received, UnaryReply, opmsg, paths};
+use crate::grpc::{
+    self, ChannelOptions, ClientTls, ClosedStatus, GrpcClient, GrpcError, Received, UnaryReply,
+    opmsg, paths,
+};
 use crate::matcher::{GoldenMode, Matcher, Path};
 use crate::render;
 use crate::scenario::{ClientStep, Method, MethodName, StreamControl};
@@ -52,12 +55,10 @@ impl Run<'_, '_> {
             .ok_or_else(|| StepFailure::scenario("client step without method"))?;
         let payload = self.payload(step, method)?;
         let headers = self.headers(step, method);
-        let authority = self.authority(step);
+        let options = self.channel_options(step)?;
         match method {
             Method::Named(MethodName::Health) => self.health(step, &headers).await,
-            Method::Named(MethodName::Manage) => {
-                self.unary(&headers, authority.as_deref(), payload).await
-            }
+            Method::Named(MethodName::Manage) => self.unary(&headers, &options, payload).await,
             Method::Named(name) => {
                 let (path, framing) = match name {
                     MethodName::Search => (paths::SEARCH, Framing::Bson),
@@ -73,7 +74,7 @@ impl Run<'_, '_> {
                     &stream,
                     path,
                     &headers,
-                    authority.as_deref(),
+                    &options,
                     payload,
                     step.is_async,
                     framing,
@@ -86,7 +87,7 @@ impl Run<'_, '_> {
                     &stream,
                     &path,
                     &headers,
-                    authority.as_deref(),
+                    &options,
                     payload,
                     step.is_async,
                     Framing::Bson,
@@ -103,7 +104,7 @@ impl Run<'_, '_> {
             .map_err(|e| StepFailure::scenario(e.to_string()))?;
         match self
             .grpc_client()?
-            .unary(paths::MANAGE, &[], None, bytes.into())
+            .unary(paths::MANAGE, &[], &ChannelOptions::default(), bytes.into())
             .await
             .map_err(grpc_failure)?
         {
@@ -163,12 +164,31 @@ impl Run<'_, '_> {
         headers
     }
 
-    fn authority(&self, step: &ClientStep) -> Option<String> {
-        step.headers
+    fn channel_options(&self, step: &ClientStep) -> Result<ChannelOptions, StepFailure> {
+        let authority = step
+            .headers
             .get(":authority")
             .cloned()
             .flatten()
-            .or_else(|| step.authority.clone())
+            .or_else(|| step.authority.clone());
+        let tls = match &step.tls {
+            None => None,
+            Some(files) => {
+                let ca = files
+                    .ca_file
+                    .as_deref()
+                    .ok_or_else(|| StepFailure::scenario("client tls needs caFile"))?;
+                Some(ClientTls {
+                    ca: self.fixture(ca)?,
+                    identity: files
+                        .certificate_key_file
+                        .as_deref()
+                        .map(|f| self.fixture(f))
+                        .transpose()?,
+                })
+            }
+        };
+        Ok(ChannelOptions { authority, tls })
     }
 
     async fn health(
@@ -199,12 +219,12 @@ impl Run<'_, '_> {
     async fn unary(
         &mut self,
         headers: &[(String, String)],
-        authority: Option<&str>,
+        options: &ChannelOptions,
         payload: Bytes,
     ) -> Result<Document, StepFailure> {
         let reply = self
             .grpc_client()?
-            .unary(paths::MANAGE, headers, authority, payload)
+            .unary(paths::MANAGE, headers, options, payload)
             .await
             .map_err(grpc_failure)?;
         match reply {
@@ -226,17 +246,25 @@ impl Run<'_, '_> {
         stream: &str,
         path: &str,
         headers: &[(String, String)],
-        authority: Option<&str>,
+        options: &ChannelOptions,
         payload: Bytes,
         is_async: bool,
         framing: Framing,
     ) -> Result<Document, StepFailure> {
+        // A call that ended takes no more messages; like mongod, the next send opens a new one.
+        if self
+            .streams
+            .get(stream)
+            .is_some_and(grpc::CallStream::is_closed)
+        {
+            self.streams.remove(stream);
+        }
         match self.streams.get_mut(stream) {
             Some(open) => open.send(payload).map_err(grpc_failure)?,
             None => {
                 let opened = self
                     .grpc_client()?
-                    .open(path, headers, authority, payload)
+                    .open(path, headers, options, payload)
                     .map_err(grpc_failure)?;
                 self.streams.insert(stream.to_owned(), opened);
             }

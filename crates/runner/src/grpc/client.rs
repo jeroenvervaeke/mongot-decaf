@@ -10,7 +10,7 @@ use tonic::codegen::http::uri::PathAndQuery;
 use tonic::metadata::{
     AsciiMetadataValue, BinaryMetadataKey, BinaryMetadataValue, MetadataKey, MetadataMap,
 };
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 use tonic::{Request, Response, Status, Streaming};
 use tonic_health::pb::HealthCheckRequest;
 use tonic_health::pb::health_client::HealthClient;
@@ -21,11 +21,27 @@ use super::codec::RawCodec;
 /// the server, not the client, decides about large messages.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 
-/// A connection to mongot's gRPC port, with one channel per `:authority`.
+/// A connection to mongot's gRPC port, with one channel per set of [`ChannelOptions`].
 pub struct GrpcClient {
     address: String,
-    channels: HashMap<Option<String>, Channel>,
+    channels: HashMap<ChannelOptions, Channel>,
     timeout: Duration,
+}
+
+/// What a channel is opened with besides the address.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct ChannelOptions {
+    /// The `:authority` pseudo-header instead of the address.
+    pub authority: Option<String>,
+    pub tls: Option<ClientTls>,
+}
+
+/// TLS for a channel: the CA that signs mongot's certificate, and an optional client
+/// certificate with its key, all PEM.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ClientTls {
+    pub ca: Vec<u8>,
+    pub identity: Option<Vec<u8>>,
 }
 
 /// A client call that could not be made or did not answer in time.
@@ -97,10 +113,10 @@ impl GrpcClient {
         &mut self,
         path: &str,
         headers: &[(String, String)],
-        authority: Option<&str>,
+        options: &ChannelOptions,
         first: Bytes,
     ) -> Result<CallStream, GrpcError> {
-        let channel = self.channel(authority)?;
+        let channel = self.channel(options)?;
         let path = parse_path(path)?;
         let (sender, receiver) = mpsc::channel(16);
         sender
@@ -129,10 +145,10 @@ impl GrpcClient {
         &mut self,
         path: &str,
         headers: &[(String, String)],
-        authority: Option<&str>,
+        options: &ChannelOptions,
         message: Bytes,
     ) -> Result<UnaryReply, GrpcError> {
-        let channel = self.channel(authority)?;
+        let channel = self.channel(options)?;
         let path = parse_path(path)?;
         let mut request = Request::new(message);
         add_headers(request.metadata_mut(), headers)?;
@@ -161,7 +177,7 @@ impl GrpcClient {
         headers: &[(String, String)],
         service: &str,
     ) -> Result<Result<String, ClosedStatus>, GrpcError> {
-        let mut client = HealthClient::new(self.channel(None)?);
+        let mut client = HealthClient::new(self.channel(&ChannelOptions::default())?);
         let mut request = Request::new(HealthCheckRequest {
             service: service.to_owned(),
         });
@@ -173,29 +189,47 @@ impl GrpcClient {
         }
     }
 
-    fn channel(&mut self, authority: Option<&str>) -> Result<Channel, GrpcError> {
-        let key = authority.map(str::to_owned);
-        if let Some(channel) = self.channels.get(&key) {
+    fn channel(&mut self, options: &ChannelOptions) -> Result<Channel, GrpcError> {
+        if let Some(channel) = self.channels.get(options) {
             return Ok(channel.clone());
         }
-        let url = format!("http://{}", self.address);
+        let scheme = if options.tls.is_some() {
+            "https"
+        } else {
+            "http"
+        };
+        let url = format!("{scheme}://{}", self.address);
         let mut endpoint = Endpoint::from_shared(url.clone())
             .map_err(|e| GrpcError::Endpoint(url.clone(), e))?
             .connect_timeout(self.timeout);
-        if let Some(authority) = authority {
-            let origin = format!("http://{authority}");
+        if let Some(authority) = &options.authority {
+            let origin = format!("{scheme}://{authority}");
             let uri = origin
                 .parse()
                 .map_err(|_invalid| GrpcError::Header(format!(":authority {authority}")))?;
             endpoint = endpoint.origin(uri);
         }
+        if let Some(tls) = &options.tls {
+            let mut config = ClientTlsConfig::new().ca_certificate(Certificate::from_pem(&tls.ca));
+            if let Some(identity) = &tls.identity {
+                config = config.identity(Identity::from_pem(identity, identity));
+            }
+            endpoint = endpoint
+                .tls_config(config)
+                .map_err(|e| GrpcError::Endpoint(url.clone(), e))?;
+        }
         let channel = endpoint.connect_lazy();
-        self.channels.insert(key, channel.clone());
+        self.channels.insert(options.clone(), channel.clone());
         Ok(channel)
     }
 }
 
 impl CallStream {
+    /// Whether the call has ended with a status; a closed call takes no more messages.
+    pub fn is_closed(&self) -> bool {
+        matches!(self.state, StreamState::Closed(_))
+    }
+
     /// Sends one more message on the stream.
     pub fn send(&mut self, message: Bytes) -> Result<(), GrpcError> {
         self.sender
@@ -292,7 +326,7 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
 
 fn closed(status: &Status) -> ClosedStatus {
     ClosedStatus {
-        code: status.code(),
+        code: client_code(status),
         message: status.message().to_owned(),
         metadata: metadata_document(status.metadata()),
     }
@@ -311,4 +345,16 @@ fn metadata_document(metadata: &MetadataMap) -> Document {
             )
         })
         .collect()
+}
+
+/// The code a gRPC core client, such as mongod's, reports. A status that mongot sent carries
+/// no source. One with a source was made by the client from a failed connection, such as a
+/// TLS handshake mongot refused, which tonic reports as `UNKNOWN` and gRPC core as
+/// `UNAVAILABLE`.
+fn client_code(status: &Status) -> tonic::Code {
+    let from_transport = std::error::Error::source(status).is_some();
+    if status.code() == tonic::Code::Unknown && from_transport {
+        return tonic::Code::Unavailable;
+    }
+    status.code()
 }

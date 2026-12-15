@@ -1,5 +1,6 @@
 mod build_reference;
 mod check;
+mod fixture;
 mod image_check;
 mod list;
 mod record;
@@ -33,6 +34,8 @@ enum Command {
     ImageCheck(image_check::ImageCheckArgs),
     /// Build the patched Java image that accepts --internalTestOverrides.
     BuildReference(build_reference::BuildReferenceArgs),
+    /// Run a fixture recipe and pack the data directory and catalog it leaves behind.
+    Fixture(fixture::FixtureArgs),
 }
 
 /// Options every command shares.
@@ -113,6 +116,7 @@ impl Cli {
             Command::List(common) => list::run(&common),
             Command::ImageCheck(args) => image_check::run(args).await,
             Command::BuildReference(args) => build_reference::run(args).await,
+            Command::Fixture(args) => fixture::run(args).await,
         }
     }
 }

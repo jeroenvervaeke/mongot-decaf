@@ -2,8 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bson::{Bson, Document};
-use tokio::io::AsyncWriteExt;
-use tokio::net::tcp::OwnedWriteHalf;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
@@ -23,7 +22,7 @@ pub(super) async fn accept_loop(listener: TcpListener, member: usize, state: Arc
         tokio::spawn(async move {
             let mut epoch = state.epoch.subscribe();
             tokio::select! {
-                result = serve(client, member, Arc::clone(&state)) => {
+                result = accept(client, member, Arc::clone(&state)) => {
                     if let Err(e) = result {
                         tracing::debug!(member, error = %e, "proxy connection ended");
                     }
@@ -42,15 +41,42 @@ struct Pending {
 
 type PendingMap = Arc<std::sync::Mutex<std::collections::HashMap<i32, Pending>>>;
 
-async fn serve(client: TcpStream, member: usize, state: Arc<State>) -> std::io::Result<()> {
+/// Connects to the member and serves the client, over TLS on both sides when the client opens
+/// with a TLS handshake.
+async fn accept(client: TcpStream, member: usize, state: Arc<State>) -> std::io::Result<()> {
     let upstream_address = lock(&state.upstreams)
         .get(member)
         .copied()
         .ok_or_else(|| std::io::Error::other("unknown member"))?;
     let upstream = TcpStream::connect(upstream_address).await?;
+    let tls = match &state.tls {
+        Some(tls) if super::tls::starts_tls(&client).await? => tls,
+        Some(_) | None => return serve(client, upstream, member, state).await,
+    };
+    let client = tls.acceptor().accept(client).await?;
+    let peer = client
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .cloned();
+    let upstream = tls.connect(upstream, peer.as_ref()).await?;
+    serve(client, upstream, member, state).await
+}
+
+async fn serve<C, U>(
+    client: C,
+    upstream: U,
+    member: usize,
+    state: Arc<State>,
+) -> std::io::Result<()>
+where
+    C: AsyncRead + AsyncWrite + Send + 'static,
+    U: AsyncRead + AsyncWrite + Send + 'static,
+{
     let connection = state.next_connection.fetch_add(1, Ordering::SeqCst);
-    let (mut client_read, client_write) = client.into_split();
-    let (upstream_read, mut upstream_write) = upstream.into_split();
+    let (mut client_read, client_write) = tokio::io::split(client);
+    let (upstream_read, mut upstream_write) = tokio::io::split(upstream);
     let (to_client, to_client_rx) = mpsc::channel::<Frame>(64);
     let pending: PendingMap = Arc::default();
     let writer = tokio::spawn(write_frames(client_write, to_client_rx));
@@ -135,22 +161,24 @@ async fn serve(client: TcpStream, member: usize, state: Arc<State>) -> std::io::
     result
 }
 
-async fn write_frames(
-    mut client: OwnedWriteHalf,
+async fn write_frames<W: AsyncWrite>(
+    client: W,
     mut frames: mpsc::Receiver<Frame>,
 ) -> std::io::Result<()> {
+    let mut client = std::pin::pin!(client);
     while let Some(frame) = frames.recv().await {
         client.write_all(&frame.to_bytes()?).await?;
     }
     Ok(())
 }
 
-async fn forward_replies(
-    mut upstream: tokio::net::tcp::OwnedReadHalf,
+async fn forward_replies<R: AsyncRead>(
+    upstream: R,
     to_client: mpsc::Sender<Frame>,
     pending: PendingMap,
     state: Arc<State>,
 ) -> std::io::Result<()> {
+    let mut upstream = std::pin::pin!(upstream);
     while let Some(mut frame) = Frame::read(&mut upstream)
         .await
         .map_err(std::io::Error::other)?

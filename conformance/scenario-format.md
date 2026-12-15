@@ -111,7 +111,9 @@ Each step is a map with exactly one action key, and optionally `expect`, `captur
 | `health` | `grpc.health.v1.Health/Check` (unary) | protobuf |
 
 `getMore` and `killCursors` go on the same stream and method as the `search` that created the
-cursor, because cursors belong to their stream. For unary methods `stream` is ignored. Other stream
+cursor, because cursors belong to their stream. A stream that has ended with a status takes no more messages, so
+the next send on its name opens a new stream, as mongod would; that is what lets a `wait.until`
+repeat a search that got `UNAVAILABLE`. For unary methods `stream` is ignored. Other stream
 actions:
 
 ```yaml

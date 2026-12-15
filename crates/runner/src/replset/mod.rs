@@ -13,7 +13,7 @@ use mongodb::Client;
 pub use commands::CommandError;
 pub use data::{UpdateSpec, WriteOp};
 pub(crate) use lifecycle::MEMBERS;
-pub use lifecycle::StartError;
+pub use lifecycle::{MemberTls, StartError};
 pub use members::{MemberError, Target};
 pub use reset::ResetError;
 

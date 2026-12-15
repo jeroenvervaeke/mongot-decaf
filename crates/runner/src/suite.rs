@@ -7,6 +7,7 @@ use rand::seq::SliceRandom;
 
 use crate::executor::{Environment, Goldens, Images, ScenarioResult};
 use crate::goldens::{self, ScenarioGoldens};
+use crate::mongot::ConformanceFile;
 use crate::proxy::Proxy;
 use crate::replset::ReplicaSet;
 use crate::scenario::{Scenario, Tag, load_dir};
@@ -44,6 +45,12 @@ pub enum SuiteError {
     Docker(#[from] crate::docker::DockerError),
     #[error(transparent)]
     Proxy(#[from] crate::proxy::BindError),
+    #[error("cannot load the proxy's TLS material: {0}")]
+    ProxyTls(#[from] crate::proxy::TlsError),
+    #[error("cannot read the certificates in {0}: {1}")]
+    Certs(String, std::io::Error),
+    #[error("fixtures/certs has no {0}")]
+    MissingCert(&'static str),
     #[error(transparent)]
     Embedding(#[from] crate::embedding::ListenError),
     #[error("cannot read {0}: {1}")]
@@ -104,14 +111,27 @@ impl Suite {
             .map_err(|e| SuiteError::BaseConfig(base_path.clone(), e.to_string()))?;
         let base_config = serde_norway::from_str(&base_text)
             .map_err(|e| SuiteError::BaseConfig(base_path, e.to_string()))?;
-        let replset = ReplicaSet::start(prefix, mongod_image).await?;
+        let certs_dir = conformance_dir.join(CERTS_DIR);
+        let certs = read_certs(&certs_dir)?;
+        let member_tls = crate::replset::MemberTls {
+            server_pem: text_of(&certs, "mongod.pem")?,
+            ca_pem: text_of(&certs, "ca.pem")?,
+        };
+        let replset = ReplicaSet::start(prefix, mongod_image, Some(&member_tls)).await?;
         let gateway = crate::docker::network_gateway(replset.network()).await?;
         let upstreams = replset
             .members()
             .iter()
             .map(|m| std::net::SocketAddr::from(([127, 0, 0, 1], m.host_port)))
             .collect();
-        let proxy = Proxy::start(&gateway, replset.internal_hosts(), upstreams).await?;
+        let proxy_tls = crate::proxy::ProxyTls::load(&certs_dir)?;
+        let proxy = Proxy::start(
+            &gateway,
+            replset.internal_hosts(),
+            upstreams,
+            Some(proxy_tls),
+        )
+        .await?;
         let embedding = crate::embedding::Provider::start(&gateway).await?;
         let images = Images {
             mongot: mongot_image.to_owned(),
@@ -124,7 +144,15 @@ impl Suite {
             embedding,
             gateway,
         };
-        let env = Environment::new(services, images, base_config, timeout_factor, on_failure);
+        let env = Environment::new(
+            services,
+            images,
+            base_config,
+            certs,
+            conformance_dir.join("fixtures"),
+            timeout_factor,
+            on_failure,
+        );
         Ok(Self {
             env,
             goldens_dir: conformance_dir.join("goldens"),
@@ -144,6 +172,14 @@ impl Suite {
 
     pub fn write_goldens(&self, id: &str, goldens: &ScenarioGoldens) -> Result<(), SuiteError> {
         Ok(goldens::write(&self.goldens_dir, id, goldens)?)
+    }
+
+    /// Runs a fixture recipe and returns what it left in the data volume and the catalog.
+    pub async fn produce_fixture(
+        &mut self,
+        recipe: &Scenario,
+    ) -> Result<crate::fixture::Fixture, crate::executor::StepFailure> {
+        self.env.produce_fixture(recipe).await
     }
 
     /// Starts the mongot image as a user would and waits until it is healthy.
@@ -205,6 +241,42 @@ fn version_less(a: &str, b: &str) -> Result<bool, std::num::ParseIntError> {
             .collect()
     };
     Ok(pad(a) < pad(b))
+}
+
+/// The test certificates, relative to the conformance directory.
+const CERTS_DIR: &str = "fixtures/certs";
+
+/// The certificate files of `dir`, as files of `/conformance/fixtures/certs`.
+fn read_certs(dir: &Path) -> Result<Vec<ConformanceFile>, SuiteError> {
+    let shown = || dir.display().to_string();
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| SuiteError::Certs(shown(), e))? {
+        let path = entry.map_err(|e| SuiteError::Certs(shown(), e))?.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".sh") {
+            continue;
+        }
+        files.push(ConformanceFile {
+            path: format!("{CERTS_DIR}/{name}"),
+            content: std::fs::read(&path).map_err(|e| SuiteError::Certs(shown(), e))?,
+            // Keys and the key password are owner-only, as mongot demands of a password file
+            // (SecretsParser.java:30).
+            mode: 0o600,
+        });
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+fn text_of(certs: &[ConformanceFile], name: &'static str) -> Result<String, SuiteError> {
+    let path = format!("{CERTS_DIR}/{name}");
+    certs
+        .iter()
+        .find(|f| f.path == path)
+        .map(|f| String::from_utf8_lossy(&f.content).into_owned())
+        .ok_or(SuiteError::MissingCert(name))
 }
 
 #[cfg(test)]

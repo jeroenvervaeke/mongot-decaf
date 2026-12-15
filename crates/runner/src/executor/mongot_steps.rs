@@ -51,9 +51,7 @@ impl Run<'_, '_> {
             MongotStep::StartExpectFailure(expect) => {
                 return self.start_expect_failure(expect).await;
             }
-            MongotStep::ReplaceDataDir(_) => {
-                return Err(StepFailure::unsupported("replaceDataDir needs fixtures"));
-            }
+            MongotStep::ReplaceDataDir(name) => self.replace_data_dir(name).await?,
             MongotStep::RestartWithConfig(overlay) => {
                 self.stop_mongot().await?;
                 self.config = self.render_config(Some(overlay.clone()))?;
@@ -64,7 +62,7 @@ impl Run<'_, '_> {
         Ok(Document::new())
     }
 
-    async fn stop_mongot(&mut self) -> Result<i32, StepFailure> {
+    pub(super) async fn stop_mongot(&mut self) -> Result<i32, StepFailure> {
         self.streams.clear();
         self.grpc = None;
         self.mongot_mut()?.stop().await.map_err(infra)
