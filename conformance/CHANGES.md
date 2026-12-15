@@ -30,6 +30,7 @@ The official image is the reference. Each row names the source line that explain
 | `index-management.topology.mismatch-then-recovery` | `count: 0` on catalog inserts counts from a mark set after setup | `setup.indexes` inserts the catalog entry of `default` through the same proxy |
 | 9 `wait.until` conditions in `02-cursors.yaml` (view, getmore snapshot, replication, index-drop scenarios) | The condition is wrapped in `$$partial` | A strict reply match fails on `ok` and `vars`, so the wait could never hold; the step after each wait still asserts the full reply |
 | `cursors.explain.execution-stats-8-1`, `-before-8-1`, `-unknown-version` | `explain: {$$golden: true}` replaced by the fixed plan root, section names and index name, with type checks for the stats; `golden` tag dropped | Record mode reported the golden nondeterministic: timings, per-segment `createScorer` counts, page faults and CPU time differ between runs (same approach as `query.explain.execution-stats-8-1` in 07c) |
+| `transport.envoy.index-unavailable-retry-flag-off` | The wait for BUILDING has a 60 s timeout instead of 30 s | Without the testing flag the status refreshes every 30 s (`OnPremMongotBootstrapper.java:944-945`); passes took 33 s and one run on 8.0.40 timed out |
 
 ## Shared files
 

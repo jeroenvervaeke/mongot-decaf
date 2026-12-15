@@ -1204,7 +1204,9 @@ scenarios:
         collectionUUID: "c0ffee00-0000-4000-8000-000000000001"
         userCommand: {createSearchIndexes: movies, indexes: [{name: default, type: search, definition: {mappings: {dynamic: true}}}]}
     expect: {reply: {$$partial: {ok: 1}}}
-  - wait: {index: {ns: test.movies, name: default, status: BUILDING}, timeoutMs: 30000}
+  # Without --internalListAllIndexesForTesting the status refreshes every 30 s
+  # (OnPremMongotBootstrapper.java:944-945), so BUILDING can take just over 30 s to show.
+  - wait: {index: {ns: test.movies, name: default, status: BUILDING}, timeoutMs: 60000}
   - client:
       stream: r1
       method: search
