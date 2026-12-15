@@ -3809,6 +3809,15 @@ scenarios:
           expectReceived:
             match: { command: update, ns: __mdb_internal_search.serverState, updates: [ { $$partial: { u: { $set: { lastHeartbeatTs: { $$type: date } } } } } ] }
             count: { $$gte: 2 }   # ServerStateEntry.java:83-87, CommunityMetadataUpdater.java:281-286
+      - note: >-
+          Only a /ready probe runs the readiness check (ReadinessCheckRequestHandler.java:46), and
+          with no indexes the first passing check marks the server ready
+          (CommunityReadinessChecker.java:150-153).
+        wait:
+          until:
+            http: {get: /ready, port: healthCheck}
+            expect: {status: 200, json: {status: SERVING}}
+          timeoutMs: 10000
       - mongod:
           expectReceived:
             match: { command: update, ns: __mdb_internal_search.serverState, updates: [ { $$partial: { u: { $set: { ready: true } } } } ] }
@@ -3993,6 +4002,8 @@ scenarios:
             match: { command: getCmdLineOpts }
             times: 1
             reply: { ok: 1, argv: [ mongod ], parsed: { sharding: { clusterRole: shardsvr } } }
+      - note: setup.indexes inserted the catalog entry of `default`; only inserts after this point count.
+        mongod: { mark: guarded }
       - wait:
           until:
             client:
@@ -4022,7 +4033,7 @@ scenarios:
         expect:
           reply: { ok: 0, code: 125, codeName: CommandFailed, errmsg: "cluster topology mismatch: cluster is sharded but syncSource.router is not configured in the mongot" }
       - mongod:
-          expectReceived: { match: { command: insert, ns: __mdb_internal_search.indexCatalog }, count: 0 }
+          expectReceived: { since: guarded, match: { command: insert, ns: __mdb_internal_search.indexCatalog }, count: 0 }
       - note: The next refresh sees the real replica set again.
         wait:
           until:
