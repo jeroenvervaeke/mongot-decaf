@@ -24,6 +24,8 @@ The official image is the reference. Each row names the source line that explain
 | Scenario | Change | Reason |
 |---|---|---|
 | `transport.stream.second-search-replaces-owned-cursors`, `transport.stream.half-close-keeps-cursors`, `transport.envoy.shadow-kills-cursors`, `transport.stream.cancel-ops-msg-stream` | Metric regexes match `mongot_cursorManager_trackedCursors` and `mongot_loadShedding_skippedDueToCancelledStream_total` | Every Prometheus name gets the `mongot_` prefix (`PrometheusServer.java:310`) |
+| `index-management.list.pending-without-stats` | The `count: {$$gte: 2}` check of failed indexStats writes is wrapped in `wait.until` (10 s) | The updater runs every 2 s with the testing flag (`OnPremMongotBootstrapper.java:944-945`); the list step can come before the second attempt |
+| `index-management.update.staged-rebuild-keeps-serving` | The wait for BUILDING also waits for `statusDetail[0].stagedIndex` | The top-level status turns BUILDING when the main generation stops being the latest (`IndexEntryMapper.java:235-256`), before the next indexStats write adds the staged generation |
 
 ## Shared files
 

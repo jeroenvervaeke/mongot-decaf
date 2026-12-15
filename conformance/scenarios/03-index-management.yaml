@@ -2042,12 +2042,18 @@ scenarios:
                   latestDefinition: { mappings: { dynamic: true } }
                   statusDetail: []
                   numDocs: { $numberLong: "3" }
-      - mongod:
-          expectReceived:
-            match: { command: update, ns: __mdb_internal_search.indexStats }
-            # A failed write leaves the hash cache unchanged, so every tick retries
-            # (CommunityMetadataUpdater.java:379-391).
-            count: { $$gte: 2 }
+      - note: >-
+          The updater runs every 2 s under --internalListAllIndexesForTesting
+          (OnPremMongotBootstrapper.java:944-945), so the second attempt can come after the list.
+        wait:
+          until:
+            mongod:
+              expectReceived:
+                match: { command: update, ns: __mdb_internal_search.indexStats }
+                # A failed write leaves the hash cache unchanged, so every tick retries
+                # (CommunityMetadataUpdater.java:379-391).
+                count: { $$gte: 2 }
+          timeoutMs: 10000
 
   - id: index-management.list.version-and-created-at-from-definition
     title: latestDefinitionVersion comes from the stored definition; versions outside int32 become 0
@@ -3020,10 +3026,14 @@ scenarios:
                         schemaVersion: 1
                         definition: { $$partial: { name: default, definitionVersion: { $numberLong: "1" }, mappings: { dynamic: false, fields: { title: { $$type: object } } }, materializedViewNameFormatVersion: { $numberLong: "1" } } }
                         customerDefinition: { mappings: { dynamic: false, fields: { title: { type: string } } } }
-      - wait:
+      - note: >-
+          The top-level status is BUILDING as soon as the catalog holds version 1, because the main
+          generation is no longer the latest (IndexEntryMapper.java:235-256). The staged generation
+          shows only after the next indexStats write, so wait for it too.
+        wait:
           until:
             client: { method: manage, send: *listDefault }
-            expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { status: BUILDING } } ] } } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { status: BUILDING, statusDetail: [ { $$partial: { stagedIndex: { $$any: true } } } ] } } ] } } } } }
           timeoutMs: 10000
       - note: The old generation (version 0) is still main and queryable; the new one (version 1) is staged.
         client: { method: manage, send: *listDefault }
