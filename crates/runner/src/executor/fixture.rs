@@ -10,8 +10,11 @@ use crate::namespace::Namespace;
 use crate::replset::WriteOp;
 
 impl Run<'_, '_> {
-    /// Replaces mongot's data directory and catalog with a fixture's. A running mongot is
-    /// stopped first and started again afterwards; a stopped one stays stopped.
+    /// Replaces mongot's data directory and catalog with a fixture's, and rolls the oplog over so
+    /// the fixture's resume tokens are not on the replica set, as after a restore or a move
+    /// (chapter 17). Otherwise a resumed change stream would replay this suite's earlier
+    /// scenarios. A running mongot is stopped first and started again afterwards; a stopped one
+    /// stays stopped.
     pub(super) async fn replace_data_dir(&mut self, name: &str) -> Result<(), StepFailure> {
         let path = fixture::archive_path(&self.env.fixtures_dir, name);
         let bytes = tokio::fs::read(&path).await.map_err(|e| {
@@ -31,6 +34,7 @@ impl Run<'_, '_> {
             .await
             .map_err(infra)?;
         self.restore_catalog(&fixture.catalog).await?;
+        self.env.replset.truncate_oplog().await.map_err(infra)?;
         if running {
             self.start_mongot(&[]).await?;
         }

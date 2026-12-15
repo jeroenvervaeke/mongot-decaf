@@ -2,7 +2,7 @@
 # The journal entry of index "default" on test.movies has mappings that are not a document, so it
 # cannot be parsed and is quarantined (QUARANTINE_UNPARSEABLE_INDEX is on in community,
 # FeatureFlags.java:306). The setup matches the scenarios' *movies setup.
-producedBy: FILL          # written by `runner fixture`: image name and digest
+producedBy: "mongodb/mongodb-community-search@sha256:4eab2db5e2516124ca1a0d7cd28cc7061ac331e05f352a9e99f943c0baba8812"          # written by `runner fixture`: image name and digest
 setup:
   mongod:
     topology: replicaSet
@@ -20,3 +20,8 @@ setup:
 steps:
 - mongot: stop
 - files: {patchJson: {path: "<dataDir>/configJournal.json", set: {"indexes.0.index.mappings": "unparseable"}}}
+  # The authoritative catalog entry is unparseable too, as it is when a newer mongot wrote both.
+  # Otherwise the metadata updater adds the index again from the catalog and it is no longer
+  # missing from the index catalog, which is when a query reports the quarantine
+  # (SearchCommand.java:659-663).
+- mongod: {update: {ns: __mdb_internal_search.indexCatalog, filter: {_id.indexName: default}, update: {$set: {definition.mappings: "unparseable"}}}}

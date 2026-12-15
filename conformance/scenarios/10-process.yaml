@@ -2118,8 +2118,13 @@ scenarios:
       timeoutMs: 60000
   - http: {get: /ready, port: healthCheck}
     expect: {status: 503, json: {status: NOT_SERVING}}
-  - http: {get: "/ready?allowQuarantinedIndexes=true", port: healthCheck}
-    expect: {status: 200, json: {status: SERVING}}
+      # Past the quarantine check, readiness also needs this server's serverState entry, which the
+      # metadata updater refreshes on its first run (CommunityReadinessChecker.java:85-95).
+  - wait:
+      until:
+        http: {get: "/ready?allowQuarantinedIndexes=true", port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
 
 - id: process.crash.dff-journal-unreadable
   title: An unreadable dynamicFeatureFlagsJournal.json is logged and does not stop startup
@@ -2157,8 +2162,8 @@ scenarios:
   - logs: {expectLine: {$$partial: {msg: "Going to upgrade index format version for non-current index"}}}
   - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 120000}
 
-- id: process.datadir.unsupported-format-version-rebuilds
-  title: A data directory from an unsupported index format drops it and rebuilds from scratch
+- id: process.datadir.unsupported-format-version-crashes
+  title: A data directory from an unsupported index format crashes startup
   source:
   - src/main/java/com/xgen/mongot/config/manager/IndexFormatVersionUpgrader.java
   - src/main/java/com/xgen/mongot/index/version/IndexFormatVersion.java
@@ -2172,12 +2177,15 @@ scenarios:
         docs: [{_id: 1, title: "Heat"}]
   steps:
       # Fixture: an index journaled with format version 4, below MIN_SUPPORTED_VERSION (5).
+      # IndexFormatVersionUpgrader would drop it, but the journal is loaded first:
+      # ConfigInitializer.addLiveIndexes (ConfigInitializer.java:266) asks for the index directory,
+      # and IndexDirectoryHelper.getIndexDirectoryPath throws for Lucene versions up to 4
+      # (IndexDirectoryHelper.java:220-223).
   - mongot: {replaceDataDir: process/index-format-v4}
-  - mongot: start
-  - logs: {expectLine: {$$partial: {msg: "Going to upgrade index format version for non-current index"}}}
-  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 120000}
-  - client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "heat", path: title}}}}
-    expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 1}}}}}}
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to initialize from config journal", attr: {$$partial: {crashLog: {$$contains: "Index format version is not supported"}}}}}
 
 - id: process.upgrade.java-data-volume
   title: An image started on a data volume written by the reference Java image comes up and serves the existing index

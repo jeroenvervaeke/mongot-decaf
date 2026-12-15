@@ -1,7 +1,7 @@
 # Fixture for process.datadir.foreign-server-id: a data directory whose serverId.txt names
 # 5f0000000000000000000001 (CommunityServerIdProvider.java), with the serverState entry that
 # server wrote while it ran.
-producedBy: FILL          # written by `runner fixture`: image name and digest
+producedBy: "mongodb/mongodb-community-search@sha256:4eab2db5e2516124ca1a0d7cd28cc7061ac331e05f352a9e99f943c0baba8812"          # written by `runner fixture`: image name and digest
 setup:
   mongot: {noStart: true}
 steps:

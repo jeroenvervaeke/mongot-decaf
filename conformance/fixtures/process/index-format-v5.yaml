@@ -1,7 +1,7 @@
 # Fixture for process.datadir.old-format-version-rebuilds: index "default" on
 # test.movies journaled with index format version 5. IndexFormatVersion.java: CURRENT is 6 and
 # MIN_SUPPORTED_VERSION is 5.
-producedBy: FILL          # written by `runner fixture`: image name and digest
+producedBy: "mongodb/mongodb-community-search@sha256:4eab2db5e2516124ca1a0d7cd28cc7061ac331e05f352a9e99f943c0baba8812"          # written by `runner fixture`: image name and digest
 setup:
   mongod:
     collections:

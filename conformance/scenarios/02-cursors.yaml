@@ -834,8 +834,8 @@ scenarios:
   - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java       # attempt 1 of max 1: no retry status
   tags: [error, restart, needs-hook]
     # needs-hook: fixture. A data directory whose config journal holds an entry for index "default" on
-    # test.movies that cannot be parsed (QUARANTINE_UNPARSEABLE_INDEX is on in community). The format
-    # has replaceDataDir but no such fixture exists yet.
+    # test.movies that cannot be parsed (QUARANTINE_UNPARSEABLE_INDEX is on in community), made by
+    # fixtures/quarantined-default-on-test-movies.yaml.
   setup: *movies
   steps:
   - mongot: {replaceDataDir: quarantined-default-on-test-movies}         # hook: fixture

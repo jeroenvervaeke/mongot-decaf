@@ -179,7 +179,7 @@ body with the matching rules below.
 - mongot: stop
 - mongot: start
 - mongot: { startExpectFailure: { exitCode: { $$ne: 0 }, stderr: { $$contains: "..." } } }
-- mongot: { replaceDataDir: upgrade/java-reference-default-on-test-movies }   # unpacks fixtures/<name>.tar.zst into the data volume and restores its catalog export; start with `mongot: start`
+- mongot: { replaceDataDir: upgrade/java-reference-default-on-test-movies }   # unpacks fixtures/<name>.tar.zst into the data volume, restores its catalog export and rolls the oplog over; a running mongot is restarted, a stopped one stays stopped
 ```
 
 ### `wait`: poll until a condition holds

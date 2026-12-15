@@ -34,6 +34,8 @@ The official image is the reference. Each row names the source line that explain
 | `transport.envoy.quarantined-index-retry` | `<dataPath>` is `<dataDir>` in the patchJson path and its comment | `<dataPath>` is no placeholder of the format; the data directory is `<dataDir>` |
 | `process.metrics.after-replication` | The step before the metrics check updates a document instead of inserting one | Only UPDATE events count as witnessed updates (`ChangeStreamDocumentUtils.java:540-558`), so an insert leaves the counter at 0 |
 | `process.auth.x509-unknown-subject` | The log line contains `UserNotFound`, not `AuthenticationFailed` | mongod 9.0.9 and 8.0.40 both answer x509 auth for a subject with no `$external` user with error 11 `UserNotFound`; only SCRAM masks it as `AuthenticationFailed` |
+| `process.crash.quarantined-journal-entry` | `/ready?allowQuarantinedIndexes=true` is polled until 200 instead of asked once | Past the quarantine check, readiness waits for the metadata updater's first refresh of this server's `serverState` entry (`CommunityReadinessChecker.java:85-95`) |
+| `process.datadir.unsupported-format-version-rebuilds`, now `process.datadir.unsupported-format-version-crashes` | Expects startup to crash with "Index format version is not supported" instead of a rebuild | The journal is loaded before `IndexFormatVersionUpgrader` runs, and `IndexDirectoryHelper.getIndexDirectoryPath` throws for Lucene format versions up to 4 (`IndexDirectoryHelper.java:220-223`, called from `ConfigInitializer.java:266`). See the disagreement below |
 | `process.metrics.startup-families` | The `mongot_mongodb_version` tag is matched as `MongoDbVersion[major=.., minor=.., patch=..]` | The tag is the record's default `toString` (`MongoDbMetadataClient.java:168`, `MongoDbVersion.java:11`) |
 | `vector.autoembed.config.disabled-without-keys` | Expects the parse error `CanonicalModel: voyage-4 not registered yet, supported models are: []` with no code, instead of the validator's BadValue | The definition omits quantization, so parsing looks the model up in the empty catalog before validation (`VectorAutoEmbedFieldSpecification.java:277-290`); the parse error has no code (`AbstractManageSearchIndexCommandFactory.java:34-35`). The validator message stays covered by the fast-path scenario at line 343 |
 | `initial-sync.gapfree.view-membership-changes` | The first update has `multi: true` | It moves `_id` 1 and 2 into the view, but `update` changes one document unless `multi: true` (`scenario-format.md:507`), so `_id` 2 never entered it |
@@ -62,3 +64,9 @@ Scenarios used these without the format defining them. They are now part of `sce
 | `$$regex` uses look-around (Java regex syntax) | `04-initial-sync.yaml` |
 | `find: {db, collection}` with a `$$ref` as collection | `09-vector-autoembed.yaml` |
 | Generated documents get an int32 `_id` from 1 to `count` | `generate` and `insertGenerated` in `04` and `05` |
+
+## Disagreements between the image and the source
+
+| Where | Source intent | Image behaviour |
+|---|---|---|
+| Index format version 4 in the journal | `IndexFormatVersionUpgrader.java:35` says it drops indexes whose format version is unsupported | Startup crashes with "Index format version is not supported" before the upgrader runs, because loading the journal asks for the index directory first (`ConfigInitializer.java:266`, `IndexDirectoryHelper.java:220-223`). `process.datadir.unsupported-format-version-crashes` follows the image |
