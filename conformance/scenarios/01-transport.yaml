@@ -922,7 +922,7 @@ scenarios:
   - wait:
       until:
         http: {get: /metrics, port: metrics}
-        expect: {status: 200, text: {$$regex: "(?m)^cursorManager_trackedCursors(\\{[^}]*\\})? 1\\.0$"}}
+        expect: {status: 200, text: {$$regex: "(?m)^mongot_cursorManager_trackedCursors(\\{[^}]*\\})? 1\\.0$"}}
       timeoutMs: 10000
 
 - id: transport.stream.unary-bypasses-ownership
@@ -990,7 +990,7 @@ scenarios:
   tags: [protocol]
   setup: *movies
     # Observed through the gauge cursorManager.trackedCursors (MongotCursorManagerImpl.java:90),
-    # exported as cursorManager_trackedCursors by the Prometheus naming convention.
+    # exported as mongot_cursorManager_trackedCursors (PrometheusServer.java:310 adds the prefix).
   steps:
   - client: {stream: a, method: search, send: *search1}
     expect: *openCursor
@@ -999,7 +999,7 @@ scenarios:
   - wait:
       until:
         http: {get: /metrics, port: metrics}
-        expect: {status: 200, text: {$$regex: "(?m)^cursorManager_trackedCursors(\\{[^}]*\\})? 2\\.0$"}}
+        expect: {status: 200, text: {$$regex: "(?m)^mongot_cursorManager_trackedCursors(\\{[^}]*\\})? 2\\.0$"}}
       timeoutMs: 10000
       # Cancel runs onError, whose cleanup kills the stream's cursors (ServerCallHandler.java:225-229,
       # CommandManager.java:133-145).
@@ -1007,14 +1007,14 @@ scenarios:
   - wait:
       until:
         http: {get: /metrics, port: metrics}
-        expect: {status: 200, text: {$$regex: "(?m)^cursorManager_trackedCursors(\\{[^}]*\\})? 1\\.0$"}}
+        expect: {status: 200, text: {$$regex: "(?m)^mongot_cursorManager_trackedCursors(\\{[^}]*\\})? 1\\.0$"}}
       timeoutMs: 10000
       # Half-close only completes the stream; its cleanup callback is the default no-op
       # (CommandManager.java:72-75, 123-127), so cursor a stays until the idle reaper (two hours by default).
   - client: {stream: a, halfClose: true}
   - client: {stream: a, expectClosed: {grpcStatus: OK}}
   - http: {get: /metrics, port: metrics}
-    expect: {status: 200, text: {$$regex: "(?m)^cursorManager_trackedCursors(\\{[^}]*\\})? 1\\.0$"}}
+    expect: {status: 200, text: {$$regex: "(?m)^mongot_cursorManager_trackedCursors(\\{[^}]*\\})? 1\\.0$"}}
 
 - id: transport.stream.cancel-ops-msg-stream
   title: cancelling an OP_MSG stream kills the cursors it created
@@ -1029,13 +1029,13 @@ scenarios:
   - wait:
       until:
         http: {get: /metrics, port: metrics}
-        expect: {status: 200, text: {$$regex: "(?m)^cursorManager_trackedCursors(\\{[^}]*\\})? 1\\.0$"}}
+        expect: {status: 200, text: {$$regex: "(?m)^mongot_cursorManager_trackedCursors(\\{[^}]*\\})? 1\\.0$"}}
       timeoutMs: 10000
   - client: {stream: s1, cancel: true}
   - wait:
       until:
         http: {get: /metrics, port: metrics}
-        expect: {status: 200, text: {$$regex: "(?m)^cursorManager_trackedCursors(\\{[^}]*\\})? 0\\.0$"}}
+        expect: {status: 200, text: {$$regex: "(?m)^mongot_cursorManager_trackedCursors(\\{[^}]*\\})? 0\\.0$"}}
       timeoutMs: 10000
 
   # ---------------------------------------------------------------------------------------------
@@ -1063,7 +1063,7 @@ scenarios:
   - client: {stream: sh, method: search, send: {getMore: {$$ref: cid}, $db: test, collection: movies}}
     expect: {reply: {ok: 0, errmsg: {$$regex: "^cursorId: [0-9]+$"}}}
   - http: {get: /metrics, port: metrics}
-    expect: {status: 200, text: {$$regex: "(?m)^cursorManager_trackedCursors(\\{[^}]*\\})? 0\\.0$"}}
+    expect: {status: 200, text: {$$regex: "(?m)^mongot_cursorManager_trackedCursors(\\{[^}]*\\})? 0\\.0$"}}
 
 - id: transport.envoy.shadow-authority-parsing
   title: only a host part ending in -shadow, after stripping a numeric port, marks a shadow stream
@@ -1415,7 +1415,7 @@ scenarios:
   setup: *loadshedSetup
     # The queued task checks isStreamCancelled before running (BulkheadCommandExecutor.java:252-261)
     # and increments loadShedding.skippedDueToCancelledStream (lines 160-162), exported as
-    # loadShedding_skippedDueToCancelledStream_total with the tag executor=blocking-server-worker.
+    # mongot_loadShedding_skippedDueToCancelledStream_total with the tag executor=blocking-server-worker.
   steps:
   - embedding: {fault: {times: 1, delayMs: 5000}}
   - client: {stream: q1, method: vectorSearch, send: *vq}
@@ -1426,7 +1426,7 @@ scenarios:
   - wait:
       until:
         http: {get: /metrics, port: metrics}
-        expect: {status: 200, text: {$$regex: "(?m)^loadShedding_skippedDueToCancelledStream_total\\{[^}]*executor=\"blocking-server-worker\"[^}]*\\} 1\\.0$"}}
+        expect: {status: 200, text: {$$regex: "(?m)^mongot_loadShedding_skippedDueToCancelledStream_total\\{[^}]*executor=\"blocking-server-worker\"[^}]*\\} 1\\.0$"}}
       timeoutMs: 15000
   - embedding: {expectReceived: {count: 1}}
 

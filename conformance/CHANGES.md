@@ -17,6 +17,20 @@ expectation.
 | `04-initial-sync.yaml`, 3 scenarios with `generate.docSizeBytes` | Wrote the document size as a `$$fill` field in `doc` | `generate` takes `count` and `doc`; `docSizeBytes` and `payloadField` are not part of the format |
 | `initial-sync.real.natural-resume-*` and one more in `04-initial-sync.yaml`, `vector.autoembed.mv.collection-created` | Moved `capture` from inside `expectReceived` to step level | The format puts `capture` at step level |
 
+## Scenarios fixed against the official image
+
+The official image is the reference. Each row names the source line that explains its behaviour.
+
+| Scenario | Change | Reason |
+|---|---|---|
+| `transport.stream.second-search-replaces-owned-cursors`, `transport.stream.half-close-keeps-cursors`, `transport.envoy.shadow-kills-cursors`, `transport.stream.cancel-ops-msg-stream` | Metric regexes match `mongot_cursorManager_trackedCursors` and `mongot_loadShedding_skippedDueToCancelledStream_total` | Every Prometheus name gets the `mongot_` prefix (`PrometheusServer.java:310`) |
+
+## Shared files
+
+| File | Change | Reason |
+|---|---|---|
+| `base-config.yaml` | gRPC, metrics and health servers bind `0.0.0.0` instead of `127.0.0.1` | mongot runs in a container and the runner reaches it through published ports, which cannot reach the container's loopback |
+
 ## Format extensions
 
 Scenarios used these without the format defining them. They are now part of `scenario-format.md`.
@@ -29,3 +43,4 @@ Scenarios used these without the format defining them. They are now part of `sce
 | `unset: [paths]` in `fault.transformReply` | `04-initial-sync.yaml` |
 | `$$regex` uses look-around (Java regex syntax) | `04-initial-sync.yaml` |
 | `find: {db, collection}` with a `$$ref` as collection | `09-vector-autoembed.yaml` |
+| Generated documents get an int32 `_id` from 1 to `count` | `generate` and `insertGenerated` in `04` and `05` |
