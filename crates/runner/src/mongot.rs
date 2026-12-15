@@ -64,8 +64,9 @@ impl Mongot {
     pub async fn create(spec: MongotSpec) -> Result<Self, DockerError> {
         let data_volume = format!("{}-data", spec.name);
         let conf_volume = format!("{}-conf", spec.name);
-        docker::run(&["volume", "create", &data_volume]).await?;
-        docker::run(&["volume", "create", &conf_volume]).await?;
+        let label = docker::owner_label();
+        docker::run(&["volume", "create", "--label", &label, &data_volume]).await?;
+        docker::run(&["volume", "create", "--label", &label, &conf_volume]).await?;
         Ok(Self {
             spec,
             data_volume,
@@ -192,8 +193,11 @@ impl Mongot {
 
     /// `docker <command>` with the name, network, volumes, published ports and hosts.
     fn container_args(&self, command: &str) -> Vec<String> {
+        let label = docker::owner_label();
         let mut args: Vec<String> = [
             command,
+            "--label",
+            &label,
             "--name",
             &self.spec.name,
             "--network",
@@ -276,7 +280,16 @@ impl Mongot {
         args: &[String],
         timeout: Duration,
     ) -> Result<docker::Output, DockerError> {
-        let mut argv = vec!["run", "--rm", "--entrypoint", EXECUTABLE, &self.spec.image];
+        let label = docker::owner_label();
+        let mut argv = vec![
+            "run",
+            "--rm",
+            "--label",
+            &label,
+            "--entrypoint",
+            EXECUTABLE,
+            &self.spec.image,
+        ];
         argv.extend(args.iter().map(String::as_str));
         docker::run_unchecked(&argv, None, timeout).await
     }
@@ -329,10 +342,13 @@ async fn write_volume(
     let archive = tar_archive(files)?;
     let target = format!("{volume}:{mount}");
     let script = format!("tar -x -p -o -C {mount}");
+    let label = docker::owner_label();
     let output = docker::run_unchecked(
         &[
             "run",
             "--rm",
+            "--label",
+            &label,
             "-i",
             "-u",
             "0",

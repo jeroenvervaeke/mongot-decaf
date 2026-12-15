@@ -41,7 +41,8 @@ impl ReplicaSet {
     /// happens after a step-down except the one it causes.
     pub async fn start(prefix: &str, image: &str) -> Result<Self, StartError> {
         let network = format!("{prefix}-net");
-        docker::run(&["network", "create", &network]).await?;
+        let label = docker::owner_label();
+        docker::run(&["network", "create", "--label", &label, &network]).await?;
         let mut members = Vec::with_capacity(MEMBERS);
         for i in 1..=MEMBERS {
             match start_member(prefix, image, &network, i).await {
@@ -179,9 +180,12 @@ async fn start_member(
          --bind_ip_all --port {MONGOD_PORT} --keyFile /tmp/keyfile --oplogSize {OPLOG_SIZE_MB}"
     );
     let publish = format!("127.0.0.1::{MONGOD_PORT}");
+    let label = docker::owner_label();
     docker::run(&[
         "run",
         "-d",
+        "--label",
+        &label,
         "--name",
         &container,
         "--network",

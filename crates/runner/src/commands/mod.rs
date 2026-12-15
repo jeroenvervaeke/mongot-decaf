@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
+use runner::docker::{self, Owners};
 use runner::reference::Reference;
 use runner::scenario::Tag;
 use runner::suite::Selection;
@@ -70,7 +71,29 @@ pub struct Common {
 }
 
 impl Cli {
+    /// Runs the command. Docker resources of runners that are gone are removed first, and this
+    /// runner's own are removed on every way out, a signal included.
     pub async fn run(self) -> anyhow::Result<ExitCode> {
+        if let Command::List(_) = self.command {
+            return self.dispatch().await;
+        }
+        let stale = docker::remove_owned(Owners::Gone).await?;
+        if stale > 0 {
+            eprintln!("removed {stale} docker resources left by runners that are gone");
+        }
+        let result = tokio::select! {
+            result = self.dispatch() => result,
+            signal = shutdown_signal() => {
+                signal?;
+                eprintln!("interrupted, removing this run's containers");
+                Ok(ExitCode::from(130))
+            }
+        };
+        docker::remove_owned(Owners::Me).await?;
+        result
+    }
+
+    async fn dispatch(self) -> anyhow::Result<ExitCode> {
         match self.command {
             Command::Check(args) => check::run(args).await,
             Command::Record(args) => record::run(args).await,
@@ -167,6 +190,15 @@ impl Common {
     /// A per-process prefix, so two runs on one machine do not share containers.
     fn run_prefix(&self) -> String {
         format!("{}-{}", self.prefix, std::process::id())
+    }
+}
+
+/// Resolves on Ctrl-C or SIGTERM.
+async fn shutdown_signal() -> std::io::Result<()> {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        interrupted = tokio::signal::ctrl_c() => interrupted,
+        _ = terminate.recv() => Ok(()),
     }
 }
 

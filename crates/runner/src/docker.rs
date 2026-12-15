@@ -143,3 +143,97 @@ pub async fn is_running(container: &str) -> Result<bool, DockerError> {
     let args = ["inspect", container, "--format", "{{.State.Running}}"];
     Ok(run(&args).await?.trim() == "true")
 }
+
+/// The label key on every container, volume and network the runner creates. Its value is the
+/// process id of the runner that created it.
+pub const OWNER_LABEL: &str = "mongot-conformance.pid";
+
+/// `mongot-conformance.pid=<this process>`, for `--label`.
+pub fn owner_label() -> String {
+    format!("{OWNER_LABEL}={}", std::process::id())
+}
+
+/// Which runner processes' resources [`remove_owned`] removes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owners {
+    /// Runners that are no longer running, such as one that was killed.
+    Gone,
+    /// This process.
+    Me,
+}
+
+/// Removes the containers, then the volumes and networks, that runners labelled with
+/// [`OWNER_LABEL`]. Returns how many resources were removed.
+pub async fn remove_owned(owners: Owners) -> Result<usize, DockerError> {
+    let mut removed = 0;
+    for kind in [Kind::Container, Kind::Volume, Kind::Network] {
+        let names = owned(kind, owners).await?;
+        if names.is_empty() {
+            continue;
+        }
+        let mut args: Vec<&str> = kind.remove_command().to_vec();
+        args.extend(names.iter().map(String::as_str));
+        run_unchecked(&args, None, DEFAULT_TIMEOUT).await?;
+        removed += names.len();
+    }
+    Ok(removed)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    Container,
+    Volume,
+    Network,
+}
+
+impl Kind {
+    fn list_command(self) -> &'static [&'static str] {
+        match self {
+            Self::Container => &["ps", "-a"],
+            Self::Volume => &["volume", "ls"],
+            Self::Network => &["network", "ls"],
+        }
+    }
+
+    fn name_field(self) -> &'static str {
+        match self {
+            Self::Container => ".Names",
+            Self::Volume | Self::Network => ".Name",
+        }
+    }
+
+    fn remove_command(self) -> &'static [&'static str] {
+        match self {
+            Self::Container => &["rm", "-f", "-v"],
+            Self::Volume => &["volume", "rm", "-f"],
+            Self::Network => &["network", "rm"],
+        }
+    }
+}
+
+/// The names of resources of one kind whose owner label matches `owners`.
+async fn owned(kind: Kind, owners: Owners) -> Result<Vec<String>, DockerError> {
+    let filter = format!("label={OWNER_LABEL}");
+    let format = format!(
+        "{{{{{}}}}} {{{{.Label \"{OWNER_LABEL}\"}}}}",
+        kind.name_field()
+    );
+    let mut args: Vec<&str> = kind.list_command().to_vec();
+    args.extend(["--filter", &filter, "--format", &format]);
+    let listing = run(&args).await?;
+    let me = std::process::id().to_string();
+    Ok(listing
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(_, pid)| match owners {
+            Owners::Me => *pid == me,
+            Owners::Gone => *pid != me && !process_exists(pid),
+        })
+        .map(|(name, _)| name.to_owned())
+        .collect())
+}
+
+/// Whether a process with this id runs on this machine.
+fn process_exists(pid: &str) -> bool {
+    std::path::Path::new("/proc").join(pid).exists()
+}
