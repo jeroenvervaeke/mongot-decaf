@@ -188,15 +188,24 @@ index 1f6268e1..ec072166 100644
     * Enterprise counterpart of {@link #communityDefault()}; seeds the same on-prem default flags.
     */
 diff --git a/src/main/java/com/xgen/mongot/server/grpc/HealthManager.java b/src/main/java/com/xgen/mongot/server/grpc/HealthManager.java
-index e931303b..ce84aab3 100644
+index e931303b..fada9e2d 100644
 --- a/src/main/java/com/xgen/mongot/server/grpc/HealthManager.java
 +++ b/src/main/java/com/xgen/mongot/server/grpc/HealthManager.java
-@@ -43,6 +43,13 @@ public class HealthManager {
+@@ -22,6 +22,7 @@ public class HealthManager {
+   private final ScheduledExecutorService statusUpdater;
+   private volatile boolean healthy;
+   private boolean terminated;
++  private boolean forcedForTesting;
+ 
+   public HealthManager(ConfigManager configManager, MeterRegistry meterRegistry) {
+     this.configManager = configManager;
+@@ -43,6 +44,14 @@ public class HealthManager {
      return this.healthy;
    }
  
 +  /** Conformance testing only: sets the health state, see {@code TestHealthRequestHandler}. */
 +  public synchronized void setHealthyForTesting(boolean healthy) {
++    this.forcedForTesting = true;
 +    this.healthy = healthy;
 +    this.healthStatusManager.setStatus(
 +        HealthStatusManager.SERVICE_NAME_ALL_SERVICES, healthy ? SERVING : NOT_SERVING);
@@ -205,6 +214,15 @@ index e931303b..ce84aab3 100644
    public synchronized void enterTerminalState() {
      this.terminated = true;
      this.healthStatusManager.enterTerminalState();
+@@ -51,7 +60,7 @@ public class HealthManager {
+ 
+   private synchronized void updateStatus() {
+     // If the HealthManager is terminated, we don't need to update the status anymore.
+-    if (this.terminated) {
++    if (this.terminated || this.forcedForTesting) {
+       this.statusUpdater.shutdown();
+       return;
+     }
 diff --git a/src/main/java/com/xgen/mongot/server/http/BUILD b/src/main/java/com/xgen/mongot/server/http/BUILD
 index ae95f0f4..ac480643 100644
 --- a/src/main/java/com/xgen/mongot/server/http/BUILD

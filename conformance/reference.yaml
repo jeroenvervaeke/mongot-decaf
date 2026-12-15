@@ -14,13 +14,12 @@ mongot:
       linux/arm64: sha256:5d900df73573b6117450762860b7c47f615e550bceda3d39271282e56752a0fc
   patchedImage:
     # Built by `runner build-reference`: check out `commit`, apply patches/test-overrides.patch,
-    # build `//:mongot_community_deploy.jar` (the jar of the community tarball, see
-    # deploy/BUILD), and put it over /mongot-on-prem/bin/mongot_community_deploy.jar in an image
-    # FROM officialImage, plus the label below. Entrypoint, user, JDK and config stay the
-    # official image's own.
+    # build `//:mongot_community__non_stamped_deploy.jar`, and copy the classes of the patched
+    # sources into officialImage's /mongot-on-prem/bin/mongot_community_deploy.jar, in an image
+    # FROM officialImage with the label below. The public checkout cannot build the stamped jar
+    # (its rule needs //scripts/deploy, which the checkout lacks), and this way everything but
+    # the patched classes stays the official image's own.
     label: conformance.test-overrides=1
-    # The official build's build.label (see above), so the patched jar reports the same version.
-    buildLabel: "1.80.0"
 mongod:
   image: mongodb/mongodb-community-server
   # community-quick-start/docker-compose.yml at `commit` uses `latest`, which is 9.0.9, also the

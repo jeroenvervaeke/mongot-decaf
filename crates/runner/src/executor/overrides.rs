@@ -76,8 +76,7 @@ impl Run<'_, '_> {
         }))
     }
 
-    /// `hook: { health }`: sets mongot's health state. The result has `status` and the body as
-    /// `json`.
+    /// `hook: { health }`: sets mongot's health state. The result has the reply's `status`.
     pub(super) async fn hook(&mut self, step: &HookStep) -> Result<Document, StepFailure> {
         let state = match step.health {
             HealthState::Healthy => "healthy",
@@ -98,13 +97,18 @@ impl Run<'_, '_> {
             .send()
             .await
             .map_err(|e| StepFailure::infrastructure(format!("hook: {e}")))?;
-        let status = response.status();
-        if !status.is_success() {
+        // The handler answers like /health: 200 when the state is now healthy, 503 when not.
+        let status = response.status().as_u16();
+        let expected = match step.health {
+            HealthState::Healthy => 200,
+            HealthState::Unhealthy => 503,
+        };
+        if status != expected {
             return Err(StepFailure::infrastructure(format!(
-                "hook: POST {HEALTH_PATH} answered {status}"
+                "hook: POST {HEALTH_PATH} answered {status}, not {expected}"
             )));
         }
-        Ok(doc! { "status": i64::from(status.as_u16()) })
+        Ok(doc! { "status": i64::from(status) })
     }
 
     fn uses_overrides(&self) -> bool {

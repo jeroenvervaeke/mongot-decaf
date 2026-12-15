@@ -33,8 +33,6 @@ pub struct OfficialImage {
 pub struct PatchedImage {
     /// `key=value`, carried by every image that accepts `--internalTestOverrides`.
     pub label: String,
-    /// `--embed_label` of the build, so the jar reports the official version.
-    pub build_label: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
