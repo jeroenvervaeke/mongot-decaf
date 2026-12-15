@@ -1,0 +1,47 @@
+{
+  "steps": {
+    "0": {
+      "reply.explain": {
+        "query": {
+          "type": "WrappedKnnQuery",
+          "args": {
+            "query": [
+              {
+                "type": "ExactVectorSearchQuery",
+                "args": {
+                  "field": "$type:knnVector/v",
+                  "similarityFunction": "euclidean"
+                }
+              }
+            ]
+          }
+        },
+        "metadata": {
+          "mongotVersion": "1.80.0",
+          "mongotHostName": "mongot-community",
+          "indexName": "vidx",
+          "lucene": {
+            "totalSegments": {
+              "$numberInt": "3"
+            },
+            "totalDocs": {
+              "$numberInt": "3"
+            }
+          }
+        },
+        "featureFlags": [
+          {
+            "featureFlag": "mongot.featureFlag.enableVectorSearchQueryTimeout",
+            "evaluationResult": false,
+            "decisiveField": "Fallback"
+          },
+          {
+            "featureFlag": "mongot.featureFlag.enableExactVectorSearchBulkScoring",
+            "evaluationResult": false,
+            "decisiveField": "Fallback"
+          }
+        ]
+      }
+    }
+  }
+}

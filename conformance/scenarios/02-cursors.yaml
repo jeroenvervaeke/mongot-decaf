@@ -1070,7 +1070,7 @@ scenarios:
   - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # lines 721-723
   - src/main/java/com/xgen/mongot/index/lucene/explain/tracing/Explain.java       # FIRST_VERSION_KILLS_CURSORS_EXPLAIN = 8.1.0
   - src/main/java/com/xgen/mongot/util/mongodb/MongoDbDatabase.java       # buildInfo versionArray, lines 49-74
-  tags: [protocol, golden, fault, restart]
+  tags: [protocol, fault, restart]
   setup: *movies
   steps:
   - mongot: stop
@@ -1088,7 +1088,15 @@ scenarios:
       send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 1}}, explain: {verbosity: executionStats}}
     expect:
       reply:
-        explain: {$$golden: true}                # execution stats and timings
+        # Timings, scorer counts (one per segment, and segments depend on when the change stream
+        # flushed), page faults and CPU time differ between runs, so those sections are type-checked.
+        explain:
+          $$partial:
+            query: {type: ConstantScoreQuery, args: {query: {$$partial: {type: IndexOrDocValuesQuery}}}, stats: {$$type: object}}
+            collectors: {allCollectorStats: {$$type: object}}
+            resultMaterialization: {stats: {$$type: object}}
+            metadata: {$$partial: {mongotVersion: {$$type: string}, indexName: default}}
+            resourceUsage: {$$type: object}
         ok: 1
 
 - id: cursors.explain.execution-stats-8-1
@@ -1096,7 +1104,7 @@ scenarios:
   source:
   - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # lines 721-723
   - src/main/java/com/xgen/mongot/cursor/serialization/MongotCursorBatch.java       # toBson field order cursor, vars, explain, ok
-  tags: [protocol, golden, fault, restart]
+  tags: [protocol, fault, restart]
   setup: *movies
   steps:
   - mongot: stop
@@ -1118,7 +1126,15 @@ scenarios:
           nextBatch: {$$unordered: [{_id: 1, $searchScore: 1.0}, {_id: 2, $searchScore: 1.0}]}
           ns: test.movies
         vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}
-        explain: {$$golden: true}                # execution stats and timings
+        # Timings, scorer counts (one per segment, and segments depend on when the change stream
+        # flushed), page faults and CPU time differ between runs, so those sections are type-checked.
+        explain:
+          $$partial:
+            query: {type: ConstantScoreQuery, args: {query: {$$partial: {type: IndexOrDocValuesQuery}}}, stats: {$$type: object}}
+            collectors: {allCollectorStats: {$$type: object}}
+            resultMaterialization: {stats: {$$type: object}}
+            metadata: {$$partial: {mongotVersion: {$$type: string}, indexName: default}}
+            resourceUsage: {$$type: object}
         ok: 1
   - mongod:
       expectReceived:
@@ -1131,7 +1147,7 @@ scenarios:
   source:
   - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java       # line 723 orElse(true)
   - src/main/java/com/xgen/mongot/util/mongodb/MongoDbMetadataClient.java       # refreshServerInfo
-  tags: [protocol, golden, fault, restart]
+  tags: [protocol, fault, restart]
   setup: *movies
   steps:
   - mongot: stop
@@ -1147,7 +1163,15 @@ scenarios:
       reply:
         cursor: {id: {$numberLong: "0"}, nextBatch: [{_id: 5, $searchScore: 1.0}], ns: test.movies}
         vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}
-        explain: {$$golden: true}
+        # Timings, scorer counts (one per segment, and segments depend on when the change stream
+        # flushed), page faults and CPU time differ between runs, so those sections are type-checked.
+        explain:
+          $$partial:
+            query: {type: ConstantScoreQuery, args: {query: {$$partial: {type: IndexOrDocValuesQuery}}}, stats: {$$type: object}}
+            collectors: {allCollectorStats: {$$type: object}}
+            resultMaterialization: {stats: {$$type: object}}
+            metadata: {$$partial: {mongotVersion: {$$type: string}, indexName: default}}
+            resourceUsage: {$$type: object}
         ok: 1
 
   # ---------------------------------------------------------------------------------------------

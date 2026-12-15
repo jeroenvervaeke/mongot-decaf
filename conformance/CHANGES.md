@@ -29,6 +29,7 @@ The official image is the reference. Each row names the source line that explain
 | `index-management.metadata.startup-and-heartbeat` | Probes `/ready` before expecting the `ready: true` update | Only the `/ready` handler runs the readiness check that writes the flag (`ReadinessCheckRequestHandler.java:46`, `CommunityReadinessChecker.java:150-167`) |
 | `index-management.topology.mismatch-then-recovery` | `count: 0` on catalog inserts counts from a mark set after setup | `setup.indexes` inserts the catalog entry of `default` through the same proxy |
 | 9 `wait.until` conditions in `02-cursors.yaml` (view, getmore snapshot, replication, index-drop scenarios) | The condition is wrapped in `$$partial` | A strict reply match fails on `ok` and `vars`, so the wait could never hold; the step after each wait still asserts the full reply |
+| `cursors.explain.execution-stats-8-1`, `-before-8-1`, `-unknown-version` | `explain: {$$golden: true}` replaced by the fixed plan root, section names and index name, with type checks for the stats; `golden` tag dropped | Record mode reported the golden nondeterministic: timings, per-segment `createScorer` counts, page faults and CPU time differ between runs (same approach as `query.explain.execution-stats-8-1` in 07c) |
 
 ## Shared files
 
