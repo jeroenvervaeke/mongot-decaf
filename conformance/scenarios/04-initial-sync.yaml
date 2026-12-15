@@ -969,7 +969,7 @@ scenarios:
         viewOn: movies
         pipeline: [$match: {$expr: {$gte: ["$year", 2000]}}]
   steps:
-  - mongod: {update: {ns: test.movies, filter: {_id: {$lte: 2}}, update: {$set: {year: 2005}}}}
+  - mongod: {update: {ns: test.movies, filter: {_id: {$lte: 2}}, update: {$set: {year: 2005}}, multi: true}}
   - *delay-scan-getmore
   - *create-view
   - *wait-scan-getmore

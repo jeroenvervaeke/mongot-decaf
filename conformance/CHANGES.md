@@ -32,12 +32,14 @@ The official image is the reference. Each row names the source line that explain
 | `cursors.explain.execution-stats-8-1`, `-before-8-1`, `-unknown-version` | `explain: {$$golden: true}` replaced by the fixed plan root, section names and index name, with type checks for the stats; `golden` tag dropped | Record mode reported the golden nondeterministic: timings, per-segment `createScorer` counts, page faults and CPU time differ between runs (same approach as `query.explain.execution-stats-8-1` in 07c) |
 | `transport.envoy.index-unavailable-retry-flag-off` | The wait for BUILDING has a 60 s timeout instead of 30 s | Without the testing flag the status refreshes every 30 s (`OnPremMongotBootstrapper.java:944-945`); passes took 33 s and one run on 8.0.40 timed out |
 | `vector.autoembed.config.disabled-without-keys` | Expects the parse error `CanonicalModel: voyage-4 not registered yet, supported models are: []` with no code, instead of the validator's BadValue | The definition omits quantization, so parsing looks the model up in the empty catalog before validation (`VectorAutoEmbedFieldSpecification.java:277-290`); the parse error has no code (`AbstractManageSearchIndexCommandFactory.java:34-35`). The validator message stays covered by the fast-path scenario at line 343 |
+| `initial-sync.gapfree.view-membership-changes` | The first update has `multi: true` | It moves `_id` 1 and 2 into the view, but `update` changes one document unless `multi: true` (`scenario-format.md:507`), so `_id` 2 never entered it |
 
 ## Shared files
 
 | File | Change | Reason |
 |---|---|---|
 | `base-config.yaml` | gRPC, metrics and health servers bind `0.0.0.0` instead of `127.0.0.1` | mongot runs in a container and the runner reaches it through published ports, which cannot reach the container's loopback |
+| `scenario-format.md`, driver envelope | Envelope fields named at the top level of `first` or `last` are kept | `initial-sync.shape.scan-and-change-stream-use-sessions` checks the explicit `lsid` that `DefaultInitialSyncMongoClient.java:252` adds; without this the format strips it and the true assertion could never pass |
 
 ## Format extensions
 

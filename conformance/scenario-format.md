@@ -285,7 +285,9 @@ stages, but a complete runner supports all of them.
   its document whatever position the document has.
 - **Driver envelope.** Before a recorded command is matched, the runner removes the fields the
   driver adds to every command: `lsid`, `txnNumber`, `$clusterTime`, `$readPreference`,
-  `apiVersion`, `apiStrict`, `apiDeprecationErrors` and `signature`. `$db` is kept. The rest of a
+  `apiVersion`, `apiStrict`, `apiDeprecationErrors` and `signature`. `$db` is kept. A field the
+  expectation (`first` or `last`) names at its top level is kept too, so a scenario can check, for
+  example, that a command carries an explicit `lsid`. The rest of a
   recorded command is matched partially (see `expectReceived`), and nested documents inside it are
   strict unless wrapped in `$$partial`.
 - **Runner-produced numbers.** Counts, lengths, exit codes and HTTP statuses are produced by the
