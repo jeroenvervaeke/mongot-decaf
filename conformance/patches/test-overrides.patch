@@ -1,0 +1,334 @@
+diff --git a/src/main/java/com/xgen/mongot/community/BUILD b/src/main/java/com/xgen/mongot/community/BUILD
+index 1b600430..b351c9fa 100644
+--- a/src/main/java/com/xgen/mongot/community/BUILD
++++ b/src/main/java/com/xgen/mongot/community/BUILD
+@@ -13,10 +13,14 @@ java_library(
+         "//src/main/java/com/xgen/mongot/featureflag/dynamic",
+         "//src/main/java/com/xgen/mongot/index/lucene/vector",
+         "//src/main/java/com/xgen/mongot/logging",
++        "//src/main/java/com/xgen/mongot/server/http",
++        "//src/main/java/com/xgen/mongot/util/bson",
++        "//src/main/java/com/xgen/mongot/util/bson/parser",
+         "//src/main/java/com/xgen/mongot/util",
+         "//src/main/java/com/xgen/mongot/util/security",
+         "@maven//:com_google_guava_guava",
+         "@maven//:info_picocli_picocli",
++        "@maven//:org_mongodb_bson",
+         "@maven//:org_slf4j_slf4j_api",
+     ],
+ )
+diff --git a/src/main/java/com/xgen/mongot/community/MongotCommunity.java b/src/main/java/com/xgen/mongot/community/MongotCommunity.java
+index c227328b..00689554 100644
+--- a/src/main/java/com/xgen/mongot/community/MongotCommunity.java
++++ b/src/main/java/com/xgen/mongot/community/MongotCommunity.java
+@@ -11,8 +11,21 @@ import com.xgen.mongot.util.Crash;
+ import com.xgen.mongot.util.DeploymentEnvironment;
+ import com.xgen.mongot.util.MongotVersionResolver;
+ import com.xgen.mongot.util.security.Security;
++import com.xgen.mongot.featureflag.Feature;
++import com.xgen.mongot.server.http.TestOverrides;
++import com.xgen.mongot.util.bson.YamlCodec;
++import com.xgen.mongot.util.bson.parser.BsonDocumentParser;
++import com.xgen.mongot.util.bson.parser.BsonParseException;
++import java.nio.file.Files;
+ import java.nio.file.Path;
++import java.util.Arrays;
++import java.util.LinkedHashMap;
++import java.util.Map;
+ import java.util.Optional;
++import java.util.Set;
++import java.util.stream.Collectors;
++import org.bson.BsonBoolean;
++import org.bson.BsonDocument;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ import picocli.CommandLine;
+@@ -47,6 +60,14 @@ public class MongotCommunity implements Runnable, IVersionProvider {
+       defaultValue = "false")
+   public boolean internalListAllIndexesForTesting;
+ 
++  // Conformance testing only: a YAML file {featureFlags: {...}, dynamicFeatureFlags: {...}} whose
++  // values override the community flag defaults. It also enables POST /internal/test/health.
++  @CommandLine.Option(
++      names = "--internalTestOverrides",
++      hidden = true,
++      description = "Path to a YAML file of feature flag overrides, used for conformance testing")
++  public Optional<Path> internalTestOverrides = Optional.empty();
++
+   // CLI options that set fields of the mongot YAML config file. These do not override the config
+   // file: if a field is provided both in the YAML config and via the CLI, an error is thrown.
+   @CommandLine.Mixin
+@@ -77,8 +98,28 @@ public class MongotCommunity implements Runnable, IVersionProvider {
+ 
+     // On-prem editions don't use DFF; communityDefault() seeds the flags that should default on
+     // for on-prem. This instance is created only once per process.
+-    var dynamicFeatureFlagRegistry = DynamicFeatureFlagRegistry.communityDefault();
+-    var featureFlags = FeatureFlags.communityDefaults();
++    Optional<BsonDocument> overrides = this.internalTestOverrides.map(MongotCommunity::readOverrides);
++    var dynamicFeatureFlagRegistry =
++        overrides
++            .map(
++                o ->
++                    Crash.because("invalid dynamicFeatureFlags in --internalTestOverrides")
++                        .ifThrows(
++                            () ->
++                                DynamicFeatureFlagRegistry.communityDefaultWithOverrides(
++                                    booleans(o, "dynamicFeatureFlags"))))
++            .orElseGet(DynamicFeatureFlagRegistry::communityDefault);
++    var featureFlags =
++        overrides
++            .map(
++                o ->
++                    Crash.because("invalid featureFlags in --internalTestOverrides")
++                        .ifThrows(() -> overrideFeatureFlags(FeatureFlags.communityDefaults(), o)))
++            .orElseGet(FeatureFlags::communityDefaults);
++    if (overrides.isPresent()) {
++      TestOverrides.enable();
++      LOG.atWarn().log("Started with --internalTestOverrides; for conformance testing only");
++    }
+ 
+     Crash.because("failed to bootstrap")
+         .ifThrows(
+@@ -91,6 +132,43 @@ public class MongotCommunity implements Runnable, IVersionProvider {
+                         this.communityConfigCliOptionRegistry.traverse()));
+   }
+ 
++  /** Reads the overrides file, or crashes: a test run must not start without its overrides. */
++  private static BsonDocument readOverrides(Path path) {
++    return Crash.because("failed to read --internalTestOverrides")
++        .ifThrows(() -> YamlCodec.fromYaml(Files.readString(path)));
++  }
++
++  /** The community defaults with the {@code featureFlags} of the overrides file applied. */
++  private static FeatureFlags overrideFeatureFlags(FeatureFlags defaults, BsonDocument overrides)
++      throws BsonParseException {
++    Map<String, Boolean> values = booleans(overrides, "featureFlags");
++    Set<String> known =
++        Arrays.stream(Feature.values()).map(Feature::getName).collect(Collectors.toSet());
++    BsonDocument merged = defaults.toBson();
++    values.forEach(
++        (name, enabled) -> {
++          if (!known.contains(name)) {
++            throw new IllegalArgumentException("unknown feature flag: " + name);
++          }
++          merged.put(name, BsonBoolean.valueOf(enabled));
++        });
++    try (var parser = BsonDocumentParser.fromRoot(merged).build()) {
++      return FeatureFlags.fromBson(parser);
++    }
++  }
++
++  /** The boolean entries of one section of the overrides file; absent means none. */
++  private static Map<String, Boolean> booleans(BsonDocument overrides, String section) {
++    Map<String, Boolean> values = new LinkedHashMap<>();
++    if (!overrides.containsKey(section)) {
++      return values;
++    }
++    overrides
++        .getDocument(section)
++        .forEach((name, value) -> values.put(name, value.asBoolean().getValue()));
++    return values;
++  }
++
+   public static void main(String[] args) {
+     new CommandLine(new MongotCommunity())
+         .registerConverter(HostAndPort.class, HostAndPort::fromString)
+diff --git a/src/main/java/com/xgen/mongot/featureflag/dynamic/DynamicFeatureFlagRegistry.java b/src/main/java/com/xgen/mongot/featureflag/dynamic/DynamicFeatureFlagRegistry.java
+index 1f6268e1..ec072166 100644
+--- a/src/main/java/com/xgen/mongot/featureflag/dynamic/DynamicFeatureFlagRegistry.java
++++ b/src/main/java/com/xgen/mongot/featureflag/dynamic/DynamicFeatureFlagRegistry.java
+@@ -166,6 +166,49 @@ public class DynamicFeatureFlagRegistry {
+         Optional.of(ONPREM_SENTINEL_CLUSTER_ID));
+   }
+ 
++  /**
++   * Conformance testing only ({@code --internalTestOverrides}): {@link #communityDefault()} with
++   * each named flag forced on or off.
++   *
++   * @throws IllegalArgumentException if a name is not a {@link DynamicFeatureFlags} name
++   */
++  public static DynamicFeatureFlagRegistry communityDefaultWithOverrides(
++      Map<String, Boolean> overrides) {
++    Set<String> known = new HashSet<>();
++    for (DynamicFeatureFlags flag : DynamicFeatureFlags.values()) {
++      known.add(flag.getName());
++    }
++    Map<String, DynamicFeatureFlagConfig> configs = new java.util.LinkedHashMap<>();
++    for (DynamicFeatureFlags flag :
++        List.of(
++            DynamicFeatureFlags.BLOOM_FILTER_FOR_ID_FIELD,
++            DynamicFeatureFlags.MV_GC_ENABLED,
++            DynamicFeatureFlags.MV_GC_DELETION_ENABLED,
++            DynamicFeatureFlags.AUTO_EMBEDDING_MATERIALIZE_VECTOR_SEARCH)) {
++      configs.put(flag.getName(), communityEnabled(flag));
++    }
++    overrides.forEach(
++        (name, enabled) -> {
++          if (!known.contains(name)) {
++            throw new IllegalArgumentException("unknown dynamic feature flag: " + name);
++          }
++          configs.put(
++              name,
++              new DynamicFeatureFlagConfig(
++                  name,
++                  enabled ? Phase.ENABLED : Phase.DISABLED,
++                  List.of(),
++                  List.of(),
++                  enabled ? 100 : 0,
++                  Scope.MONGOT_CLUSTER));
++        });
++    return new DynamicFeatureFlagRegistry(
++        Optional.of(List.copyOf(configs.values())),
++        Optional.empty(),
++        Optional.empty(),
++        Optional.of(ONPREM_SENTINEL_CLUSTER_ID));
++  }
++
+   /**
+    * Enterprise counterpart of {@link #communityDefault()}; seeds the same on-prem default flags.
+    */
+diff --git a/src/main/java/com/xgen/mongot/server/grpc/HealthManager.java b/src/main/java/com/xgen/mongot/server/grpc/HealthManager.java
+index e931303b..ce84aab3 100644
+--- a/src/main/java/com/xgen/mongot/server/grpc/HealthManager.java
++++ b/src/main/java/com/xgen/mongot/server/grpc/HealthManager.java
+@@ -43,6 +43,13 @@ public class HealthManager {
+     return this.healthy;
+   }
+ 
++  /** Conformance testing only: sets the health state, see {@code TestHealthRequestHandler}. */
++  public synchronized void setHealthyForTesting(boolean healthy) {
++    this.healthy = healthy;
++    this.healthStatusManager.setStatus(
++        HealthStatusManager.SERVICE_NAME_ALL_SERVICES, healthy ? SERVING : NOT_SERVING);
++  }
++
+   public synchronized void enterTerminalState() {
+     this.terminated = true;
+     this.healthStatusManager.enterTerminalState();
+diff --git a/src/main/java/com/xgen/mongot/server/http/BUILD b/src/main/java/com/xgen/mongot/server/http/BUILD
+index ae95f0f4..ac480643 100644
+--- a/src/main/java/com/xgen/mongot/server/http/BUILD
++++ b/src/main/java/com/xgen/mongot/server/http/BUILD
+@@ -8,6 +8,8 @@ java_library(
+         "HttpRequestHelper.java",
+         "ReadinessCheckRequestHandler.java",
+         "ReadinessChecker.java",
++        "TestHealthRequestHandler.java",
++        "TestOverrides.java",
+     ],
+     visibility = ["//:__subpackages__"],
+     deps = [
+diff --git a/src/main/java/com/xgen/mongot/server/http/HealthCheckServer.java b/src/main/java/com/xgen/mongot/server/http/HealthCheckServer.java
+index 7a29491a..20411b52 100644
+--- a/src/main/java/com/xgen/mongot/server/http/HealthCheckServer.java
++++ b/src/main/java/com/xgen/mongot/server/http/HealthCheckServer.java
+@@ -41,9 +41,14 @@ public class HealthCheckServer {
+               try {
+                 HttpRequestHelper helper = new HttpRequestHelper();
+                 Map<String, HttpHandler> handlers =
+-                    Map.of(
+-                        "/health", new HealthCheckRequestHandler(helper, healthManager),
+-                        "/ready", new ReadinessCheckRequestHandler(helper, readinessChecker));
++                    new java.util.HashMap<>(
++                        Map.of(
++                            "/health", new HealthCheckRequestHandler(helper, healthManager),
++                            "/ready", new ReadinessCheckRequestHandler(helper, readinessChecker)));
++                if (TestOverrides.isEnabled()) {
++                  handlers.put(
++                      "/internal/test/health", new TestHealthRequestHandler(helper, healthManager));
++                }
+ 
+                 HttpServer server = HttpServer.create(address, 0);
+                 return new HealthCheckServer(server, meterRegistry, handlers);
+diff --git a/src/main/java/com/xgen/mongot/server/http/TestHealthRequestHandler.java b/src/main/java/com/xgen/mongot/server/http/TestHealthRequestHandler.java
+new file mode 100644
+index 00000000..f3abae4a
+--- /dev/null
++++ b/src/main/java/com/xgen/mongot/server/http/TestHealthRequestHandler.java
+@@ -0,0 +1,61 @@
++package com.xgen.mongot.server.http;
++
++import static java.nio.charset.StandardCharsets.UTF_8;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import com.sun.net.httpserver.HttpExchange;
++import com.sun.net.httpserver.HttpHandler;
++import com.xgen.mongot.server.grpc.HealthManager;
++import java.io.IOException;
++import java.io.InputStream;
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
++
++/**
++ * Conformance testing only: {@code POST /internal/test/health} with body {@code {"state":
++ * "unhealthy" | "healthy"}} sets the health state. Registered only with {@code
++ * --internalTestOverrides}.
++ */
++public class TestHealthRequestHandler implements HttpHandler {
++  private static final Logger LOG = LoggerFactory.getLogger(TestHealthRequestHandler.class);
++  private static final ObjectMapper MAPPER = new ObjectMapper();
++
++  private final HttpRequestHelper requestHelper;
++  private final HealthManager healthManager;
++
++  public TestHealthRequestHandler(HttpRequestHelper requestHelper, HealthManager healthManager) {
++    this.requestHelper = requestHelper;
++    this.healthManager = healthManager;
++  }
++
++  @Override
++  public void handle(HttpExchange exchange) throws IOException {
++    if (!"POST".equals(exchange.getRequestMethod())) {
++      this.requestHelper.sendJsonResponse(exchange, HttpRequestHelper.RESPONSES.badRequest());
++      return;
++    }
++    String state;
++    try (InputStream body = exchange.getRequestBody()) {
++      JsonNode node = MAPPER.readTree(new String(body.readAllBytes(), UTF_8));
++      state = node.path("state").asText("");
++    } catch (IOException e) {
++      LOG.warn("Unreadable test health request", e);
++      this.requestHelper.sendJsonResponse(exchange, HttpRequestHelper.RESPONSES.badRequest());
++      return;
++    }
++    switch (state) {
++      case "healthy" -> this.healthManager.setHealthyForTesting(true);
++      case "unhealthy" -> this.healthManager.setHealthyForTesting(false);
++      default -> {
++        this.requestHelper.sendJsonResponse(exchange, HttpRequestHelper.RESPONSES.badRequest());
++        return;
++      }
++    }
++    this.requestHelper.sendJsonResponse(
++        exchange,
++        this.healthManager.isHealthy()
++            ? HttpRequestHelper.RESPONSES.serving()
++            : HttpRequestHelper.RESPONSES.notServing());
++  }
++}
+diff --git a/src/main/java/com/xgen/mongot/server/http/TestOverrides.java b/src/main/java/com/xgen/mongot/server/http/TestOverrides.java
+new file mode 100644
+index 00000000..de730ff2
+--- /dev/null
++++ b/src/main/java/com/xgen/mongot/server/http/TestOverrides.java
+@@ -0,0 +1,19 @@
++package com.xgen.mongot.server.http;
++
++/**
++ * Whether mongot was started with {@code --internalTestOverrides}. Conformance testing only: the
++ * health check server serves {@code POST /internal/test/health} only when this is enabled.
++ */
++public final class TestOverrides {
++  private static volatile boolean enabled = false;
++
++  private TestOverrides() {}
++
++  public static void enable() {
++    enabled = true;
++  }
++
++  public static boolean isEnabled() {
++    return enabled;
++  }
++}
