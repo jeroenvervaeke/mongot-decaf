@@ -33,6 +33,7 @@ pub mod embedding;
 pub mod executor;
 pub mod goldens;
 pub mod grpc;
+pub mod image;
 pub mod matcher;
 pub mod mongot;
 pub mod namespace;

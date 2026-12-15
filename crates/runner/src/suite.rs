@@ -144,6 +144,13 @@ impl Suite {
         Ok(goldens::write(&self.goldens_dir, id, goldens)?)
     }
 
+    /// Starts the mongot image as a user would and waits until it is healthy.
+    pub async fn drop_in_start(
+        &mut self,
+    ) -> Result<std::time::Duration, crate::executor::DropInError> {
+        self.env.drop_in_start().await
+    }
+
     /// Removes the replica set and its network.
     pub async fn stop(self) -> Result<(), SuiteError> {
         let Environment { replset, proxy, .. } = self.env;

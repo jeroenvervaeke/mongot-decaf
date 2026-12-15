@@ -1,6 +1,7 @@
 //! Runs one scenario: setup, steps, expectations, captures and goldens.
 
 mod client;
+mod drop_in;
 mod embedding;
 mod expect;
 mod http;
@@ -23,6 +24,7 @@ use crate::proxy::Proxy;
 use crate::replset::ReplicaSet;
 use crate::scenario::{Action, Scenario, Step};
 
+pub use drop_in::DropInError;
 pub use expect::StepFailure;
 
 /// Everything scenarios run against: one replica set, its proxy, and the images.

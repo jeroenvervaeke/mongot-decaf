@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use bson::{Bson, Document, doc};
 
-use super::{Run, StepFailure};
+use super::{Environment, Run, StepFailure};
 use crate::config::{self, Placeholders};
 use crate::mongot::{self, ConformanceFile, Mongot, MongotSpec};
 use crate::proxy::PROXY_HOST;
@@ -141,40 +141,12 @@ impl Run<'_, '_> {
     }
 
     pub(super) fn placeholders(&self) -> Placeholders {
-        let conformance = mongot::CONFORMANCE_DIR;
-        Placeholders {
-            seed_list: self.env.proxy.seed_list(),
-            values: BTreeMap::from([
-                ("<dataDir>", mongot::DATA_DIR.to_owned()),
-                ("<secretsDir>", format!("{conformance}/secrets")),
-                ("<passwordFile>", format!("{conformance}/{PASSWORD_FILE}")),
-                ("<configFile>", format!("{conformance}/{CONFIG_FILE}")),
-                ("<fixtures>", format!("{conformance}/fixtures")),
-                ("<grpcPort>", mongot::GRPC_PORT.to_string()),
-                ("<healthPort>", mongot::HEALTH_PORT.to_string()),
-                ("<metricsPort>", mongot::METRICS_PORT.to_string()),
-                ("<embeddingUrl>", self.env.embedding.url()),
-            ]),
-        }
+        self.env.placeholders()
     }
 
     async fn create_mongot(&mut self) -> Result<(), StepFailure> {
         let name = format!("{}-mongot-{}", self.env.prefix, self.env.scenarios_run);
-        let spec = MongotSpec {
-            image: self.env.mongot_image.clone(),
-            helper_image: self.env.helper_image.clone(),
-            name,
-            network: self.env.replset.network().to_owned(),
-            hosts: vec![
-                (PROXY_HOST.to_owned(), self.env.gateway.clone()),
-                (
-                    crate::embedding::EMBEDDING_HOST.to_owned(),
-                    self.env.gateway.clone(),
-                ),
-            ],
-            args: Vec::new(),
-        };
-        let mongot = Mongot::create(spec)
+        let mongot = Mongot::create(self.env.mongot_spec(name))
             .await
             .map_err(|e| StepFailure::infrastructure(e.to_string()))?;
         self.mongot = Some(mongot);
@@ -191,11 +163,7 @@ impl Run<'_, '_> {
                 content: yaml.into_bytes(),
                 mode: WORLD_READABLE,
             },
-            ConformanceFile {
-                path: PASSWORD_FILE.to_owned(),
-                content: MONGOT_PASSWORD.as_bytes().to_vec(),
-                mode: OWNER_ONLY,
-            },
+            Environment::password_file(),
         ];
         let placeholders = self.placeholders();
         for file in &self.scenario.setup.files {
@@ -373,4 +341,52 @@ async fn handshake(address: &str) -> bool {
 pub(super) fn reply_document(bytes: &[u8]) -> Result<Document, StepFailure> {
     Document::from_reader(bytes)
         .map_err(|e| StepFailure::infrastructure(format!("reply is not BSON: {e}")))
+}
+
+impl Environment {
+    /// The values of `base-config.yaml` placeholders in this environment.
+    pub(super) fn placeholders(&self) -> Placeholders {
+        let conformance = mongot::CONFORMANCE_DIR;
+        Placeholders {
+            seed_list: self.proxy.seed_list(),
+            values: BTreeMap::from([
+                ("<dataDir>", mongot::DATA_DIR.to_owned()),
+                ("<secretsDir>", format!("{conformance}/secrets")),
+                ("<passwordFile>", format!("{conformance}/{PASSWORD_FILE}")),
+                ("<configFile>", format!("{conformance}/{CONFIG_FILE}")),
+                ("<fixtures>", format!("{conformance}/fixtures")),
+                ("<grpcPort>", mongot::GRPC_PORT.to_string()),
+                ("<healthPort>", mongot::HEALTH_PORT.to_string()),
+                ("<metricsPort>", mongot::METRICS_PORT.to_string()),
+                ("<embeddingUrl>", self.embedding.url()),
+            ]),
+        }
+    }
+
+    /// A mongot container on this environment's network that reaches the proxy and the provider.
+    pub(super) fn mongot_spec(&self, name: String) -> MongotSpec {
+        MongotSpec {
+            image: self.mongot_image.clone(),
+            helper_image: self.helper_image.clone(),
+            name,
+            network: self.replset.network().to_owned(),
+            hosts: vec![
+                (PROXY_HOST.to_owned(), self.gateway.clone()),
+                (
+                    crate::embedding::EMBEDDING_HOST.to_owned(),
+                    self.gateway.clone(),
+                ),
+            ],
+            args: Vec::new(),
+        }
+    }
+
+    /// The password file of the `mongotUser`, for the `/conformance` volume.
+    pub(super) fn password_file() -> ConformanceFile {
+        ConformanceFile {
+            path: PASSWORD_FILE.to_owned(),
+            content: MONGOT_PASSWORD.as_bytes().to_vec(),
+            mode: OWNER_ONLY,
+        }
+    }
 }

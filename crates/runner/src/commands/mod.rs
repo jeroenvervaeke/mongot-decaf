@@ -1,4 +1,5 @@
 mod check;
+mod image_check;
 mod list;
 mod record;
 
@@ -26,6 +27,8 @@ enum Command {
     Record(record::RecordArgs),
     /// List the selected scenarios without running them.
     List(Common),
+    /// Check that a candidate image is a drop-in replacement for the reference image.
+    ImageCheck(image_check::ImageCheckArgs),
 }
 
 /// Options every command shares.
@@ -72,6 +75,7 @@ impl Cli {
             Command::Check(args) => check::run(args).await,
             Command::Record(args) => record::run(args).await,
             Command::List(common) => list::run(&common),
+            Command::ImageCheck(args) => image_check::run(args).await,
         }
     }
 }
@@ -167,7 +171,7 @@ impl Common {
 }
 
 /// The docker platform of this machine.
-fn platform() -> anyhow::Result<String> {
+pub(super) fn platform() -> anyhow::Result<String> {
     match std::env::consts::ARCH {
         "x86_64" => Ok("linux/amd64".to_owned()),
         "aarch64" => Ok("linux/arm64".to_owned()),

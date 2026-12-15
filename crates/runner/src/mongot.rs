@@ -14,6 +14,9 @@ pub const EXECUTABLE: &str = "/mongot-on-prem/mongot";
 pub const GRPC_PORT: u16 = 27028;
 pub const HEALTH_PORT: u16 = 8080;
 pub const METRICS_PORT: u16 = 9946;
+/// Where the official image's entrypoint reads its config: `DEFAULT_CONFIG_DIR/DEFAULT_CONFIG_NAME`.
+pub const DEFAULT_CONFIG_DIR: &str = "/mongot-on-prem";
+pub const DEFAULT_CONFIG_NAME: &str = "config.default.yml";
 /// How long `stop` waits before docker sends SIGKILL.
 const STOP_TIMEOUT_SECS: u32 = 30;
 
@@ -138,45 +141,84 @@ impl Mongot {
         if self.created {
             docker::run(&["rm", "-f", &self.spec.name]).await?;
         }
-        let data = format!("{}:{DATA_DIR}", self.data_volume);
-        let conf = format!("{}:{CONFORMANCE_DIR}:ro", self.conf_volume);
-        let grpc = format!("127.0.0.1::{GRPC_PORT}");
-        let health = format!("127.0.0.1::{HEALTH_PORT}");
-        let metrics = format!("127.0.0.1::{METRICS_PORT}");
-        let hosts: Vec<String> = self
-            .spec
-            .hosts
-            .iter()
-            .map(|(h, ip)| format!("{h}:{ip}"))
-            .collect();
-        let mut args = vec![
-            "run",
-            "-d",
+        let mut args = self.container_args("run");
+        args.push("-d".to_owned());
+        args.extend([
+            "--entrypoint".to_owned(),
+            EXECUTABLE.to_owned(),
+            self.spec.image.clone(),
+        ]);
+        args.extend(self.spec.args.iter().cloned());
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        docker::run(&args).await?;
+        self.created = true;
+        self.read_ports().await
+    }
+
+    /// Starts the image the way a user does: its own entrypoint, no arguments, and `config` at
+    /// the default config path. The volumes are mounted as for [`Mongot::start`].
+    pub async fn start_as_user(&mut self, config: &[u8]) -> Result<Ports, DockerError> {
+        if self.created {
+            docker::run(&["rm", "-f", &self.spec.name]).await?;
+        }
+        let mut args = self.container_args("create");
+        args.push(self.spec.image.clone());
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        docker::run(&args).await?;
+        self.created = true;
+        let file = ConformanceFile {
+            path: DEFAULT_CONFIG_NAME.to_owned(),
+            content: config.to_vec(),
+            mode: 0o644,
+        };
+        let archive = tar_archive(&[file])?;
+        let target = format!("{}:{DEFAULT_CONFIG_DIR}", self.spec.name);
+        let copied = docker::run_unchecked(
+            &["cp", "-", &target],
+            Some(&archive),
+            Duration::from_secs(60),
+        )
+        .await?;
+        if copied.status != Some(0) {
+            return Err(DockerError::Failed {
+                args: format!("cp - {target}"),
+                status: copied.status,
+                stderr: copied.stderr,
+            });
+        }
+        docker::run(&["start", &self.spec.name]).await?;
+        self.read_ports().await
+    }
+
+    /// `docker <command>` with the name, network, volumes, published ports and hosts.
+    fn container_args(&self, command: &str) -> Vec<String> {
+        let mut args: Vec<String> = [
+            command,
             "--name",
             &self.spec.name,
             "--network",
             &self.spec.network,
             "-v",
-            &data,
+            &format!("{}:{DATA_DIR}", self.data_volume),
             "-v",
-            &conf,
+            &format!("{}:{CONFORMANCE_DIR}:ro", self.conf_volume),
             "-p",
-            &grpc,
+            &format!("127.0.0.1::{GRPC_PORT}"),
             "-p",
-            &health,
+            &format!("127.0.0.1::{HEALTH_PORT}"),
             "-p",
-            &metrics,
-            "--entrypoint",
-            EXECUTABLE,
-        ];
-        for host in &hosts {
-            args.push("--add-host");
-            args.push(host);
+            &format!("127.0.0.1::{METRICS_PORT}"),
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        for (host, ip) in &self.spec.hosts {
+            args.push("--add-host".to_owned());
+            args.push(format!("{host}:{ip}"));
         }
-        args.push(&self.spec.image);
-        args.extend(self.spec.args.iter().map(String::as_str));
-        docker::run(&args).await?;
-        self.created = true;
+        args
+    }
+
+    async fn read_ports(&mut self) -> Result<Ports, DockerError> {
         let ports = Ports {
             grpc: docker::host_port(&self.spec.name, GRPC_PORT).await?,
             health: docker::host_port(&self.spec.name, HEALTH_PORT).await?,
