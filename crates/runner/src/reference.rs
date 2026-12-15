@@ -17,6 +17,7 @@ pub struct Reference {
 pub struct MongotReference {
     pub commit: String,
     pub official_image: OfficialImage,
+    pub patched_image: PatchedImage,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -24,6 +25,16 @@ pub struct OfficialImage {
     pub name: String,
     /// Digest by platform, such as `linux/amd64`.
     pub digests: BTreeMap<String, String>,
+}
+
+/// The official image with `patches/test-overrides.patch` applied, built by `build-reference`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchedImage {
+    /// `key=value`, carried by every image that accepts `--internalTestOverrides`.
+    pub label: String,
+    /// `--embed_label` of the build, so the jar reports the official version.
+    pub build_label: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -43,6 +54,8 @@ pub enum ReferenceError {
     Parse(String, serde_norway::Error),
     #[error("reference.yaml has no {what} for {key}")]
     Missing { what: &'static str, key: String },
+    #[error("patchedImage.label {0:?} is not key=value")]
+    Label(String),
 }
 
 impl Reference {
@@ -64,6 +77,21 @@ impl Reference {
                 key: platform.to_owned(),
             })?;
         Ok(format!("{}@{digest}", image.name))
+    }
+
+    /// The local tag `build-reference` gives the patched image.
+    pub fn patched_mongot(&self) -> String {
+        let commit = &self.mongot.commit;
+        let short = commit.get(..12).unwrap_or(commit);
+        format!("mongot-conformance/test-overrides:{short}")
+    }
+
+    /// The patched image's label as key and value.
+    pub fn overrides_label(&self) -> Result<(&str, &str), ReferenceError> {
+        let label = &self.mongot.patched_image.label;
+        label
+            .split_once('=')
+            .ok_or_else(|| ReferenceError::Label(label.clone()))
     }
 
     /// The mongod image of a version, pinned by digest.

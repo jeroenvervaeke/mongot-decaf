@@ -10,7 +10,7 @@ use super::{
 };
 use crate::docker::{self, DockerError};
 
-const MEMBERS: usize = 3;
+pub(crate) const MEMBERS: usize = 3;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// A replica set that could not be started.
@@ -167,6 +167,9 @@ impl ReplicaSet {
     }
 }
 
+/// Without it WiredTiger sizes its cache from the host's memory, not the container limit.
+const CACHE_SIZE_GB: &str = "0.25";
+
 async fn start_member(
     prefix: &str,
     image: &str,
@@ -177,10 +180,12 @@ async fn start_member(
     let alias = format!("m{index}");
     let script = format!(
         "printf %s {KEY_FILE} > /tmp/keyfile && chmod 400 /tmp/keyfile && exec mongod --replSet {SET_NAME} \
-         --bind_ip_all --port {MONGOD_PORT} --keyFile /tmp/keyfile --oplogSize {OPLOG_SIZE_MB}"
+         --bind_ip_all --port {MONGOD_PORT} --keyFile /tmp/keyfile --oplogSize {OPLOG_SIZE_MB} \
+         --wiredTigerCacheSizeGB {CACHE_SIZE_GB}"
     );
     let publish = format!("127.0.0.1::{MONGOD_PORT}");
     let label = docker::owner_label();
+    let memory = crate::memory::docker_limit(crate::memory::MONGOD_MIB);
     docker::run(&[
         "run",
         "-d",
@@ -192,6 +197,8 @@ async fn start_member(
         network,
         "--network-alias",
         &alias,
+        "--memory",
+        &memory,
         "-p",
         &publish,
         "--entrypoint",

@@ -49,6 +49,8 @@ pub struct Mongot {
     conf_volume: String,
     created: bool,
     ports: Option<Ports>,
+    /// Files outside the volumes, copied into the container at every start, by path below `/`.
+    root_files: Vec<ConformanceFile>,
 }
 
 /// The host ports mongot's container ports are published on.
@@ -73,6 +75,7 @@ impl Mongot {
             conf_volume,
             created: false,
             ports: None,
+            root_files: Vec::new(),
         })
     }
 
@@ -121,6 +124,8 @@ impl Mongot {
             &[
                 "run",
                 "--rm",
+                "--label",
+                &docker::owner_label(),
                 "-v",
                 &data,
                 "-v",
@@ -137,13 +142,19 @@ impl Mongot {
         .await
     }
 
-    /// Starts mongot: creates the container on the first start, starts it again later.
+    /// Keeps a file outside the volumes, such as `/data/plainfile`, for every later start. The
+    /// container is created again at each start, so it cannot keep such a file itself.
+    pub fn add_root_file(&mut self, file: ConformanceFile) {
+        self.root_files.retain(|f| f.path != file.path);
+        self.root_files.push(file);
+    }
+
+    /// Starts mongot in a new container with the current arguments and the root files.
     pub async fn start(&mut self) -> Result<Ports, DockerError> {
         if self.created {
             docker::run(&["rm", "-f", &self.spec.name]).await?;
         }
-        let mut args = self.container_args("run");
-        args.push("-d".to_owned());
+        let mut args = self.container_args("create");
         args.extend([
             "--entrypoint".to_owned(),
             EXECUTABLE.to_owned(),
@@ -153,6 +164,10 @@ impl Mongot {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         docker::run(&args).await?;
         self.created = true;
+        if !self.root_files.is_empty() {
+            self.copy_in("/", &self.root_files).await?;
+        }
+        docker::run(&["start", &self.spec.name]).await?;
         self.read_ports().await
     }
 
@@ -172,23 +187,50 @@ impl Mongot {
             content: config.to_vec(),
             mode: 0o644,
         };
-        let archive = tar_archive(&[file])?;
-        let target = format!("{}:{DEFAULT_CONFIG_DIR}", self.spec.name);
+        self.copy_in(DEFAULT_CONFIG_DIR, &[file]).await?;
+        docker::run(&["start", &self.spec.name]).await?;
+        self.read_ports().await
+    }
+
+    /// The text of a file of the container's own filesystem, such as a log file outside the
+    /// volumes; `None` when there is no container or no such file.
+    pub async fn read_root_file(&self, path: &str) -> Result<Option<String>, DockerError> {
+        if !self.created {
+            return Ok(None);
+        }
+        let source = format!("{}:{path}", self.spec.name);
+        let output =
+            docker::run_unchecked(&["cp", &source, "-"], None, Duration::from_secs(60)).await?;
+        if output.status != Some(0) {
+            return Ok(None);
+        }
+        let mut archive = tar::Archive::new(output.stdout.as_bytes());
+        let Some(entry) = archive.entries()?.next() else {
+            return Ok(None);
+        };
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut entry?, &mut text)?;
+        Ok(Some(text))
+    }
+
+    /// Copies files into the created container below `dir`.
+    async fn copy_in(&self, dir: &str, files: &[ConformanceFile]) -> Result<(), DockerError> {
+        let archive = tar_archive(files)?;
+        let target = format!("{}:{dir}", self.spec.name);
         let copied = docker::run_unchecked(
             &["cp", "-", &target],
             Some(&archive),
             Duration::from_secs(60),
         )
         .await?;
-        if copied.status != Some(0) {
-            return Err(DockerError::Failed {
+        match copied.status {
+            Some(0) => Ok(()),
+            status => Err(DockerError::Failed {
                 args: format!("cp - {target}"),
-                status: copied.status,
+                status,
                 stderr: copied.stderr,
-            });
+            }),
         }
-        docker::run(&["start", &self.spec.name]).await?;
-        self.read_ports().await
     }
 
     /// `docker <command>` with the name, network, volumes, published ports and hosts.
@@ -202,6 +244,8 @@ impl Mongot {
             &self.spec.name,
             "--network",
             &self.spec.network,
+            "--memory",
+            &crate::memory::docker_limit(crate::memory::MONGOT_MIB),
             "-v",
             &format!("{}:{DATA_DIR}", self.data_volume),
             "-v",
@@ -281,11 +325,14 @@ impl Mongot {
         timeout: Duration,
     ) -> Result<docker::Output, DockerError> {
         let label = docker::owner_label();
+        let memory = crate::memory::docker_limit(crate::memory::MONGOT_MIB);
         let mut argv = vec![
             "run",
             "--rm",
             "--label",
             &label,
+            "--memory",
+            &memory,
             "--entrypoint",
             EXECUTABLE,
             &self.spec.image,

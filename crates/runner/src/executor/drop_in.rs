@@ -35,7 +35,8 @@ impl Environment {
         let rendered = self.placeholders().fill_value(self.base_config.clone());
         let yaml = config::to_yaml(&rendered).map_err(|e| DropInError::Config(e.to_string()))?;
         let mut mongot =
-            Mongot::create(self.mongot_spec(format!("{}-dropin", self.prefix))).await?;
+            Mongot::create(self.mongot_spec(format!("{}-dropin", self.prefix), &self.mongot_image))
+                .await?;
         let result = start_and_wait(&mut mongot, yaml.as_bytes()).await;
         let cleanup = if result.is_ok() {
             Cleanup::RemoveAll

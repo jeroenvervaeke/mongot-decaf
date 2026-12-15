@@ -35,6 +35,7 @@ pub mod goldens;
 pub mod grpc;
 pub mod image;
 pub mod matcher;
+pub mod memory;
 pub mod mongot;
 pub mod namespace;
 pub mod pool;

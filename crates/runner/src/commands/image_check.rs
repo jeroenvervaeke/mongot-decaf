@@ -63,6 +63,7 @@ pub async fn run(args: ImageCheckArgs) -> anyhow::Result<ExitCode> {
         &prefix,
         &reference.mongod(&version)?,
         &candidate,
+        None,
         &args.conformance,
         1.0,
         runner::mongot::Cleanup::RemoveAll,

@@ -7,7 +7,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 /// How long a plain docker command may take. Image pulls and waits pass their own timeout.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// A docker command that failed.
 #[derive(Debug, thiserror::Error)]

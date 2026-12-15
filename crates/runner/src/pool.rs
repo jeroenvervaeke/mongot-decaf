@@ -18,6 +18,8 @@ pub struct PoolConfig {
     pub prefix: String,
     pub mongod_image: String,
     pub mongot_image: String,
+    /// The image for scenarios that use feature flags or hooks, when one with the label exists.
+    pub overrides_image: Option<String>,
     pub conformance_dir: PathBuf,
     pub timeout_factor: f64,
     pub on_failure: Cleanup,
@@ -140,6 +142,7 @@ impl Job {
             &c.prefix,
             &c.mongod_image,
             &c.mongot_image,
+            c.overrides_image.as_deref(),
             &c.conformance_dir,
             c.timeout_factor,
             c.on_failure,

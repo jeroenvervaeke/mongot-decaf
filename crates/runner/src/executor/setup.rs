@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use bson::{Bson, Document, doc};
@@ -31,24 +30,18 @@ pub(super) struct IndexTarget {
     pub view: Option<String>,
 }
 const OWNER_ONLY: u32 = 0o600;
-const WORLD_READABLE: u32 = 0o644;
+pub(super) const WORLD_READABLE: u32 = 0o644;
 
 impl Run<'_, '_> {
     pub(super) async fn setup(&mut self) -> Result<(), StepFailure> {
         let setup = &self.scenario.setup;
-        if !setup.mongot.feature_flags.is_empty() || !setup.mongot.dynamic_feature_flags.is_empty()
-        {
-            return Err(StepFailure::unsupported(
-                "feature flag overrides need the patched image",
-            ));
-        }
         if setup.mongot.synonym_doc_limit.is_some() {
             return Err(StepFailure::unsupported(
                 "synonymDocLimit cannot be set on any image",
             ));
         }
-        if setup.mongod.tls.is_some() || !setup.mongod.users.is_empty() {
-            return Err(StepFailure::unsupported("mongod TLS and extra users"));
+        if setup.mongod.tls.is_some() {
+            return Err(StepFailure::unsupported("mongod TLS"));
         }
         self.env
             .embedding
@@ -57,6 +50,7 @@ impl Run<'_, '_> {
                 vectors: e.vectors.clone(),
             }));
         self.create_data().await?;
+        self.create_users().await?;
         self.config = self.render_config(setup.mongot.config.clone())?;
         let placeholders = self.placeholders();
         self.flags = setup
@@ -64,6 +58,7 @@ impl Run<'_, '_> {
             .flags
             .iter()
             .map(|f| placeholders.fill(f))
+            .chain(self.overrides_flags())
             .collect();
         self.create_mongot().await?;
         if !setup.mongot.no_start {
@@ -153,13 +148,16 @@ impl Run<'_, '_> {
         Ok(self.placeholders().fill_value(merged))
     }
 
+    /// The environment's placeholders plus those of the setup's users.
     pub(super) fn placeholders(&self) -> Placeholders {
-        self.env.placeholders()
+        let mut placeholders = self.env.placeholders();
+        placeholders.values.extend(self.user_placeholders());
+        placeholders
     }
 
     async fn create_mongot(&mut self) -> Result<(), StepFailure> {
         let name = format!("{}-mongot-{}", self.env.prefix, self.env.scenarios_run);
-        let mongot = Mongot::create(self.env.mongot_spec(name))
+        let mongot = Mongot::create(self.env.mongot_spec(name, self.image()?))
             .await
             .map_err(|e| StepFailure::infrastructure(e.to_string()))?;
         self.mongot = Some(mongot);
@@ -178,6 +176,8 @@ impl Run<'_, '_> {
             },
             Environment::password_file(),
         ];
+        files.extend(self.overrides_file()?);
+        files.extend(self.user_password_files());
         let placeholders = self.placeholders();
         for file in &self.scenario.setup.files {
             let path = placeholders.fill(&file.path);
@@ -410,24 +410,28 @@ impl Environment {
         let conformance = mongot::CONFORMANCE_DIR;
         Placeholders {
             seed_list: self.proxy.seed_list(),
-            values: BTreeMap::from([
+            values: [
                 ("<dataDir>", mongot::DATA_DIR.to_owned()),
                 ("<secretsDir>", format!("{conformance}/secrets")),
                 ("<passwordFile>", format!("{conformance}/{PASSWORD_FILE}")),
+                ("<mongotUserPassword>", MONGOT_PASSWORD.to_owned()),
                 ("<configFile>", format!("{conformance}/{CONFIG_FILE}")),
                 ("<fixtures>", format!("{conformance}/fixtures")),
                 ("<grpcPort>", mongot::GRPC_PORT.to_string()),
                 ("<healthPort>", mongot::HEALTH_PORT.to_string()),
                 ("<metricsPort>", mongot::METRICS_PORT.to_string()),
                 ("<embeddingUrl>", self.embedding.url()),
-            ]),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect(),
         }
     }
 
     /// A mongot container on this environment's network that reaches the proxy and the provider.
-    pub(super) fn mongot_spec(&self, name: String) -> MongotSpec {
+    pub(super) fn mongot_spec(&self, name: String, image: &str) -> MongotSpec {
         MongotSpec {
-            image: self.mongot_image.clone(),
+            image: image.to_owned(),
             helper_image: self.helper_image.clone(),
             name,
             network: self.replset.network().to_owned(),

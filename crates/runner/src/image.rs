@@ -52,6 +52,19 @@ pub enum InspectError {
     },
 }
 
+/// Whether the local image `image` carries the label `key=value`; false when there is no such
+/// local image.
+pub async fn has_label(image: &str, key: &str, value: &str) -> Result<bool, DockerError> {
+    let format = format!("{{{{ index .Config.Labels {key:?} }}}}");
+    let output = docker::run_unchecked(
+        &["image", "inspect", "--format", &format, image],
+        None,
+        docker::DEFAULT_TIMEOUT,
+    )
+    .await?;
+    Ok(output.status == Some(0) && output.stdout.trim() == value)
+}
+
 /// Pulls `image` for `platform` and reads its config. An image that cannot be pulled, such as a
 /// local build, is read from the local store, which must hold that platform.
 pub async fn inspect(image: &str, platform: &str) -> Result<PlatformImage, InspectError> {

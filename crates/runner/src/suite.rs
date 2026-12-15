@@ -94,6 +94,7 @@ impl Suite {
         prefix: &str,
         mongod_image: &str,
         mongot_image: &str,
+        overrides_image: Option<&str>,
         conformance_dir: &Path,
         timeout_factor: f64,
         on_failure: crate::mongot::Cleanup,
@@ -114,6 +115,7 @@ impl Suite {
         let embedding = crate::embedding::Provider::start(&gateway).await?;
         let images = Images {
             mongot: mongot_image.to_owned(),
+            overrides: overrides_image.map(str::to_owned),
             helper: mongod_image.to_owned(),
         };
         let services = crate::executor::Services {

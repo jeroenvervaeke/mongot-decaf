@@ -1,3 +1,4 @@
+mod build_reference;
 mod check;
 mod image_check;
 mod list;
@@ -30,6 +31,8 @@ enum Command {
     List(Common),
     /// Check that a candidate image is a drop-in replacement for the reference image.
     ImageCheck(image_check::ImageCheckArgs),
+    /// Build the patched Java image that accepts --internalTestOverrides.
+    BuildReference(build_reference::BuildReferenceArgs),
 }
 
 /// Options every command shares.
@@ -41,6 +44,11 @@ pub struct Common {
     /// The mongot image; defaults to the official image pinned in reference.yaml.
     #[arg(long)]
     image: Option<String>,
+    /// The image for scenarios that use feature flags or hooks. Defaults to --image when given,
+    /// otherwise to the image `build-reference` builds. It must carry reference.yaml's
+    /// patchedImage.label.
+    #[arg(long)]
+    overrides_image: Option<String>,
     /// The mongod version from reference.yaml; defaults to the first one.
     #[arg(long)]
     mongod_version: Option<String>,
@@ -104,6 +112,7 @@ impl Cli {
             Command::Record(args) => record::run(args).await,
             Command::List(common) => list::run(&common),
             Command::ImageCheck(args) => image_check::run(args).await,
+            Command::BuildReference(args) => build_reference::run(args).await,
         }
     }
 }
@@ -119,6 +128,9 @@ struct Prepared {
 /// The resolved images and selection of a command.
 struct Resolved {
     mongot_image: String,
+    overrides_image: String,
+    /// reference.yaml's patchedImage.label as key and value.
+    overrides_label: (String, String),
     mongod_image: String,
     mongod_version: String,
     selection: Selection,
@@ -140,7 +152,14 @@ impl Common {
             Some(image) => image.clone(),
             None => reference.official_mongot(&platform()?)?,
         };
+        let overrides_image = match (&self.overrides_image, &self.image) {
+            (Some(image), _) | (None, Some(image)) => image.clone(),
+            (None, None) => reference.patched_mongot(),
+        };
+        let (key, value) = reference.overrides_label()?;
         Ok(Resolved {
+            overrides_image,
+            overrides_label: (key.to_owned(), value.to_owned()),
             mongot_image,
             mongod_image: reference.mongod(&mongod_version)?,
             selection: Selection {
@@ -155,8 +174,20 @@ impl Common {
     }
 
     /// Resolves the images and selects the scenarios.
-    fn prepare(&self) -> anyhow::Result<Prepared> {
+    async fn prepare(&self) -> anyhow::Result<Prepared> {
+        runner::memory::check_jobs(self.jobs)?;
         let resolved = self.resolve()?;
+        let (key, value) = &resolved.overrides_label;
+        let overrides_image =
+            if runner::image::has_label(&resolved.overrides_image, key, value).await? {
+                Some(resolved.overrides_image)
+            } else {
+                eprintln!(
+                    "{} has no label {key}={value}: scenarios that use feature flags or hooks fail",
+                    resolved.overrides_image
+                );
+                None
+            };
         let mut scenarios = Vec::new();
         let mut skipped = 0;
         for selected in runner::suite::select(&self.scenarios_dir(), &resolved.selection)? {
@@ -170,6 +201,7 @@ impl Common {
                 prefix: self.run_prefix(),
                 mongod_image: resolved.mongod_image,
                 mongot_image: resolved.mongot_image,
+                overrides_image,
                 conformance_dir: self.conformance.clone(),
                 timeout_factor: self.timeout_factor,
                 on_failure: self.on_failure(),

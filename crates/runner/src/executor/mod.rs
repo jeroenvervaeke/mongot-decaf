@@ -4,11 +4,15 @@ mod client;
 mod drop_in;
 mod embedding;
 mod expect;
+mod files;
 mod http;
+mod logs;
 mod mongod;
 mod mongot_steps;
+mod overrides;
 mod result_path;
 mod setup;
+mod users;
 mod wait;
 
 use std::collections::{BTreeMap, HashMap};
@@ -35,6 +39,8 @@ pub struct Environment {
     /// The address containers use to reach the runner's host.
     pub gateway: String,
     pub mongot_image: String,
+    /// The image for scenarios that use feature flags or hooks; `None` when none carries the label.
+    pub overrides_image: Option<String>,
     /// Any image with `sh` and `tar`, used to fill volumes.
     pub helper_image: String,
     /// `base-config.yaml`, with placeholders.
@@ -102,6 +108,7 @@ impl Environment {
             embedding,
             gateway,
             mongot_image: images.mongot,
+            overrides_image: images.overrides,
             helper_image: images.helper,
             base_config,
             timeout_factor,
@@ -140,6 +147,8 @@ impl Environment {
 #[derive(Debug, Clone)]
 pub struct Images {
     pub mongot: String,
+    /// The image for scenarios that use feature flags or hooks: one that carries the label.
+    pub overrides: Option<String>,
     pub helper: String,
 }
 
@@ -203,9 +212,9 @@ impl<'e, 's> Run<'e, 's> {
             Action::Http(h) => self.http(h).await,
             Action::Wait(_) => Err(StepFailure::unsupported("a wait inside a wait")),
             Action::Embedding(e) => self.embedding(e),
-            Action::Files(_) => Err(StepFailure::unsupported("files steps")),
-            Action::Logs(_) => Err(StepFailure::unsupported("logs steps")),
-            Action::Hook(_) => Err(StepFailure::unsupported("hook steps")),
+            Action::Files(f) => self.files(f).await,
+            Action::Logs(l) => self.logs(l).await,
+            Action::Hook(h) => self.hook(h).await,
         }
     }
 

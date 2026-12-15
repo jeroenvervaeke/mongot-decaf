@@ -18,7 +18,7 @@ pub struct CheckArgs {
 
 pub async fn run(args: CheckArgs) -> anyhow::Result<ExitCode> {
     let common = &args.common;
-    let prepared = common.prepare()?;
+    let prepared = common.prepare().await?;
     println!(
         "mongot {} | mongod {} ({}) | {} selected, {} skipped | {} jobs",
         prepared.config.mongot_image,

@@ -14,7 +14,7 @@ pub struct Placeholders {
     /// `host:port` entries of `<proxySeedList>`.
     pub seed_list: Vec<String>,
     /// Every other placeholder, such as `<dataDir>`, with its replacement.
-    pub values: BTreeMap<&'static str, String>,
+    pub values: BTreeMap<String, String>,
 }
 
 impl Placeholders {
@@ -113,8 +113,8 @@ mod tests {
         Placeholders {
             seed_list: vec!["proxy:1".to_owned(), "proxy:2".to_owned()],
             values: BTreeMap::from([
-                ("<dataDir>", "/data/mongot".to_owned()),
-                ("<grpcPort>", "27028".to_owned()),
+                ("<dataDir>".to_owned(), "/data/mongot".to_owned()),
+                ("<grpcPort>".to_owned(), "27028".to_owned()),
             ]),
         }
     }

@@ -20,7 +20,7 @@ pub struct RecordArgs {
 /// directory, and writes the goldens when both runs pass and saw the same values.
 pub async fn run(args: RecordArgs) -> anyhow::Result<ExitCode> {
     let common = &args.common;
-    let mut prepared = common.prepare()?;
+    let mut prepared = common.prepare().await?;
     prepared.scenarios.retain(|s| s.has_tag(Tag::Golden));
     println!(
         "recording {} scenarios with {} jobs",
