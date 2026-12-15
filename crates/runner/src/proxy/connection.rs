@@ -178,10 +178,10 @@ async fn forward_replies(
     Ok(())
 }
 
-/// The command a client frame carries, without the driver envelope. An OP_QUERY handshake gets
+/// The command a client frame carries, driver envelope included. An OP_QUERY handshake gets
 /// `$db` from its namespace.
 fn command_of(frame: &Frame) -> Option<Document> {
-    let mut command = wire::strip_envelope(&frame.document()?);
+    let mut command = frame.document()?;
     if frame.op_code == wire::OP_QUERY && !command.contains_key("$db") {
         command.insert("$db", frame.query_db()?);
     }

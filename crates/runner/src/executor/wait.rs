@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use bson::{Bson, doc};
 
+use super::setup::IndexTarget;
 use super::{Run, StepFailure};
-use crate::namespace::Namespace;
 use crate::scenario::{Action, WaitStep};
 
 /// How often a poll repeats. Polling only decides when a condition is seen, never the result.
@@ -21,8 +21,8 @@ impl Run<'_, '_> {
                 timeout_ms,
             } => {
                 let timeout = self.scaled(*timeout_ms);
-                let uuid = self.collection_uuid(&target.ns).await?;
-                self.wait_index_status(&target.ns, &uuid, &target.name, &target.status, timeout)
+                let index_target = self.index_target(&target.ns).await?;
+                self.wait_index_status(&index_target, &target.name, &target.status, timeout)
                     .await
             }
             WaitStep::Until { step, timeout_ms } => {
@@ -56,8 +56,7 @@ impl Run<'_, '_> {
     /// Polls `$listSearchIndexes` through `manageSearchIndex` until the index has a status.
     pub(super) async fn wait_index_status(
         &mut self,
-        ns: &Namespace,
-        uuid: &Bson,
+        target: &IndexTarget,
         name: &str,
         status: &str,
         timeout: Duration,
@@ -65,14 +64,15 @@ impl Run<'_, '_> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             // A failed list call, such as UNAVAILABLE while mongot starts, is polled again.
-            let seen = match self.index_status(ns, uuid, name).await {
+            let seen = match self.index_status(target, name).await {
                 Ok(seen) if seen == status => return Ok(()),
                 Ok(seen) => seen,
                 Err(e) => format!("unknown ({e})"),
             };
             if tokio::time::Instant::now() > deadline {
                 return Err(StepFailure::timeout(format!(
-                    "index {ns}/{name} is {seen}, not {status}, after {timeout:?}"
+                    "index {}/{name} is {seen}, not {status}, after {timeout:?}",
+                    target.collection
                 )));
             }
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -81,18 +81,19 @@ impl Run<'_, '_> {
 
     async fn index_status(
         &mut self,
-        ns: &Namespace,
-        uuid: &Bson,
+        target: &IndexTarget,
         name: &str,
     ) -> Result<String, StepFailure> {
-        let reply = self
-            .manage(doc! {
-                "manageSearchIndex": ns.collection(),
-                "$db": ns.db(),
-                "collectionUUID": uuid.clone(),
-                "userCommand": { "$listSearchIndexes": { "name": name } },
-            })
-            .await?;
+        let mut command = doc! {
+            "manageSearchIndex": target.collection.collection(),
+            "$db": target.collection.db(),
+            "collectionUUID": target.uuid.clone(),
+            "userCommand": { "$listSearchIndexes": { "name": name } },
+        };
+        if let Some(view) = &target.view {
+            command.insert("view", doc! { "name": view });
+        }
+        let reply = self.manage(command).await?;
         let first = reply
             .get_document("cursor")
             .ok()

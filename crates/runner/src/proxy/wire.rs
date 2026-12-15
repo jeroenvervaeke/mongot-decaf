@@ -222,6 +222,11 @@ impl Frame {
 
 /// A command document without the fields the driver adds to every command.
 pub fn strip_envelope(doc: &Document) -> Document {
+    strip_envelope_except(doc, &[])
+}
+
+/// [`strip_envelope`], but keeps the envelope fields named in `keep`.
+pub fn strip_envelope_except(doc: &Document, keep: &[&str]) -> Document {
     const ENVELOPE: &[&str] = &[
         "lsid",
         "txnNumber",
@@ -233,7 +238,7 @@ pub fn strip_envelope(doc: &Document) -> Document {
         "signature",
     ];
     doc.iter()
-        .filter(|(k, _)| !ENVELOPE.contains(&k.as_str()))
+        .filter(|(k, _)| keep.contains(&k.as_str()) || !ENVELOPE.contains(&k.as_str()))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
@@ -276,6 +281,20 @@ mod tests {
     use bson::doc;
 
     use super::*;
+
+    #[test]
+    fn keeps_only_the_named_envelope_fields() {
+        let sent =
+            doc! { "aggregate": "movies", "lsid": { "id": 1 }, "txnNumber": 2_i64, "$db": "test" };
+        assert_eq!(
+            strip_envelope_except(&sent, &["lsid"]),
+            doc! { "aggregate": "movies", "lsid": { "id": 1 }, "$db": "test" }
+        );
+        assert_eq!(
+            strip_envelope(&sent),
+            doc! { "aggregate": "movies", "$db": "test" }
+        );
+    }
 
     #[rstest::rstest]
     #[case(doc! {"find": "movies", "$db": "test"}, Some("test.movies"))]

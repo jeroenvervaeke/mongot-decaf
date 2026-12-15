@@ -22,7 +22,7 @@ impl CommandMatcher {
         Self { template, captures }
     }
 
-    /// Whether a command (without its driver envelope) matches: `command` is the first key,
+    /// Whether a command matches: `command` is the first key,
     /// `ns` the namespace, `pipeline0` the first stage; other keys match the body.
     pub fn matches(&self, command: &Document) -> bool {
         let Template::Document(entries) = &self.template else {
@@ -109,7 +109,7 @@ pub struct Recorded {
     pub connection: u64,
     pub member: usize,
     pub app_name: Option<String>,
-    /// The command without its driver envelope.
+    /// The command as sent, driver envelope included.
     pub command: Document,
     pub reply: Option<Document>,
 }

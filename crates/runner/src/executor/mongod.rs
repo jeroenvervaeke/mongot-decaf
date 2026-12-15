@@ -5,11 +5,12 @@ use bson::{Bson, Document, doc};
 use super::{Run, StepFailure};
 use crate::matcher::{GoldenMode, Matcher, Path};
 use crate::namespace::Namespace;
+use crate::proxy::wire;
 use crate::proxy::{CommandMatcher, FaultAction, FaultRule, Recorded, Remaining, Transform};
 use crate::render;
 use crate::replset::{Target, UpdateSpec, WriteOp};
 use crate::scenario::{ExpectReceived, Fault, FindStep, Member, MongodStep, Times};
-use crate::template::Template;
+use crate::template::{Operator, Template};
 
 impl Run<'_, '_> {
     pub(super) async fn mongod(&mut self, step: &MongodStep) -> Result<Document, StepFailure> {
@@ -299,7 +300,9 @@ impl Run<'_, '_> {
             ("first", &expect.first, matching.first()),
             ("last", &expect.last, matching.last()),
         ] {
-            let command = recorded.map(|r| Bson::Document(r.command.clone()));
+            let named = template.as_ref().map(top_level_keys).unwrap_or_default();
+            let command =
+                recorded.map(|r| Bson::Document(wire::strip_envelope_except(&r.command, &named)));
             if let Some(expected) = template {
                 check
                     .check(
@@ -326,7 +329,7 @@ impl Run<'_, '_> {
             .iter()
             .rev()
             .take(5)
-            .map(|r| r.command.to_string())
+            .map(|r| wire::strip_envelope(&r.command).to_string())
             .collect();
         failure.context = format!(
             "{} matching commands; the last ones:\n  {}",
@@ -355,4 +358,20 @@ fn infra(error: impl std::fmt::Display) -> StepFailure {
 
 fn scenario(error: impl std::fmt::Display) -> StepFailure {
     StepFailure::scenario(error.to_string())
+}
+
+/// The keys an expected command names at its top level, so the envelope fields among them are
+/// kept for matching.
+fn top_level_keys(template: &Template) -> Vec<&str> {
+    let entries = match template {
+        Template::Document(entries) => entries,
+        Template::Op(op) => {
+            let Operator::Partial(entries) = op.as_ref() else {
+                return Vec::new();
+            };
+            entries
+        }
+        Template::Scalar(_) | Template::Array(_) => return Vec::new(),
+    };
+    entries.iter().map(|(k, _)| k.as_str()).collect()
 }

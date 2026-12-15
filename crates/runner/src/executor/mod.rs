@@ -262,7 +262,7 @@ impl Run<'_, '_> {
                     r.seq,
                     r.member + 1,
                     r.connection,
-                    r.command
+                    crate::proxy::wire::strip_envelope(&r.command)
                 ))
             })
             .collect();

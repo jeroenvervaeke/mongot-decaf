@@ -17,6 +17,19 @@ const START_TIMEOUT: Duration = Duration::from_secs(60);
 const INDEX_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const CONFIG_FILE: &str = "config.yml";
 const PASSWORD_FILE: &str = "pwfile";
+/// How many views may stack on each other before the lookup gives up.
+const MAX_VIEW_DEPTH: usize = 20;
+
+/// Where `manageSearchIndex` commands for an index go.
+#[derive(Debug, Clone)]
+pub(super) struct IndexTarget {
+    /// The collection, or the collection a view reads from.
+    pub collection: Namespace,
+    /// That collection's UUID, as BSON binary subtype 4.
+    pub uuid: Bson,
+    /// The view's name when the index is on a view.
+    pub view: Option<String>,
+}
 const OWNER_ONLY: u32 = 0o600;
 const WORLD_READABLE: u32 = 0o644;
 
@@ -238,29 +251,27 @@ impl Run<'_, '_> {
     }
 
     async fn create_index(&mut self, index: &IndexSetup) -> Result<(), StepFailure> {
-        let (target, view) = match &index.view {
-            None => (index.ns.clone(), None),
-            Some(view) => {
-                let view = render::render_document(view, &self.captures)
-                    .map_err(|e| StepFailure::scenario(e.to_string()))?;
-                let source = self.view_source(&index.ns)?;
-                (source, Some(view))
-            }
-        };
-        let uuid = self.collection_uuid(&target).await?;
+        let view = index
+            .view
+            .as_ref()
+            .map(|v| render::render_document(v, &self.captures))
+            .transpose()
+            .map_err(|e| StepFailure::scenario(e.to_string()))?;
+        let target = self.index_target(&index.ns).await?;
+        let collection = target.collection.clone();
         let definition = render::render(&index.definition, &self.captures)
             .map_err(|e| StepFailure::scenario(e.to_string()))?;
         let mut user_command = doc! {
-            "createSearchIndexes": target.collection(),
+            "createSearchIndexes": collection.collection(),
             "indexes": [{ "name": &index.name, "type": index.kind.as_str(), "definition": definition }],
         };
         if let Some(view) = &view {
             user_command.insert("view", view.clone());
         }
         let mut command = doc! {
-            "manageSearchIndex": target.collection(),
-            "$db": target.db(),
-            "collectionUUID": uuid.clone(),
+            "manageSearchIndex": collection.collection(),
+            "$db": collection.db(),
+            "collectionUUID": target.uuid.clone(),
             "userCommand": user_command,
         };
         if let Some(view) = view {
@@ -273,28 +284,50 @@ impl Run<'_, '_> {
                 index.name
             )));
         }
-        self.wait_index_status(&target, &uuid, &index.name, "READY", INDEX_READY_TIMEOUT)
+        self.wait_index_status(&target, &index.name, "READY", INDEX_READY_TIMEOUT)
             .await
     }
 
-    /// The source collection of a view created in setup.
-    fn view_source(&self, ns: &Namespace) -> Result<Namespace, StepFailure> {
-        let view = self
-            .scenario
-            .setup
-            .mongod
-            .views
-            .iter()
-            .find(|v| &v.ns == ns)
-            .ok_or_else(|| {
-                StepFailure::scenario(format!("index on {ns}, which is not a view in setup"))
-            })?;
-        Namespace::try_from(format!("{}.{}", ns.db(), view.view_on))
-            .map_err(|e| StepFailure::scenario(e.to_string()))
+    /// Where `manageSearchIndex` sends commands for an index on `ns`: the collection itself, or
+    /// for a view the collection the view reads from, with the view's name.
+    pub(super) async fn index_target(&self, ns: &Namespace) -> Result<IndexTarget, StepFailure> {
+        let mut current = ns.clone();
+        for _ in 0..MAX_VIEW_DEPTH {
+            let info = self.collection_info(&current).await?;
+            match info.get_str("type") {
+                Ok("view") => {
+                    let source = info
+                        .get_document("options")
+                        .and_then(|o| o.get_str("viewOn"))
+                        .map_err(|e| StepFailure::infrastructure(format!("view {current}: {e}")))?;
+                    current = Namespace::try_from(format!("{}.{source}", current.db()))
+                        .map_err(|e| StepFailure::infrastructure(e.to_string()))?;
+                }
+                Ok(_) | Err(_) => {
+                    let uuid = info
+                        .get_document("info")
+                        .ok()
+                        .and_then(|i| i.get("uuid"))
+                        .cloned()
+                        .ok_or_else(|| {
+                            StepFailure::infrastructure(format!("{current} has no uuid: {info}"))
+                        })?;
+                    let view = (current != *ns).then(|| ns.collection().to_owned());
+                    return Ok(IndexTarget {
+                        collection: current,
+                        uuid,
+                        view,
+                    });
+                }
+            }
+        }
+        Err(StepFailure::scenario(format!(
+            "{ns} is nested more than {MAX_VIEW_DEPTH} views deep"
+        )))
     }
 
-    /// The UUID of a collection as BSON binary subtype 4.
-    pub(super) async fn collection_uuid(&self, ns: &Namespace) -> Result<Bson, StepFailure> {
+    /// The `listCollections` entry of a collection or view.
+    async fn collection_info(&self, ns: &Namespace) -> Result<Document, StepFailure> {
         let reply = self
             .env
             .replset
@@ -310,8 +343,6 @@ impl Run<'_, '_> {
             .and_then(|c| c.get_array("firstBatch").ok())
             .and_then(|b| b.first())
             .and_then(Bson::as_document)
-            .and_then(|c| c.get_document("info").ok())
-            .and_then(|i| i.get("uuid"))
             .cloned()
             .ok_or_else(|| StepFailure::scenario(format!("collection {ns} does not exist")))
     }
