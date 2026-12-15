@@ -933,7 +933,7 @@ scenarios:
   - wait:
       until:
         client: {stream: w, method: search, send: {search: movies, $db: test, collectionUUID: *uMovies, viewName: recent, query: {index: viewidx, equals: {path: genre, value: crime}}}}
-        expect: {reply: {cursor: {nextBatch: {$$len: 1}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {nextBatch: {$$len: 1}}}}}}
       timeoutMs: 60000
   - client:
       stream: s1
@@ -959,7 +959,7 @@ scenarios:
   - wait:
       until:
         client: {stream: w, method: search, send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: viewidx, equals: {path: genre, value: crime}}}}
-        expect: {reply: {cursor: {nextBatch: {$$len: 1}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {nextBatch: {$$len: 1}}}}}}
       timeoutMs: 60000
   - client:
       stream: s1
@@ -984,7 +984,7 @@ scenarios:
   - wait:
       until:
         client: {stream: w, method: search, send: {search: movies, $db: test, collectionUUID: *uMovies, viewName: recent, query: {index: viewidx, equals: {path: genre, value: crime}}}}
-        expect: {reply: {cursor: {nextBatch: {$$len: 1}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {nextBatch: {$$len: 1}}}}}}
       timeoutMs: 60000
   - client:
       stream: s1
@@ -1026,13 +1026,13 @@ scenarios:
   - wait:
       until:
         client: {stream: w, method: search, send: {search: movies, $db: test, collectionUUID: *uMovies, viewName: recent, query: {index: viewidx, equals: {path: genre, value: crime}}}}
-        expect: {reply: {cursor: {nextBatch: {$$len: 1}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {nextBatch: {$$len: 1}}}}}}
       timeoutMs: 60000
   - mongod: {insert: {ns: test.movies, docs: [{_id: 6, title: "Old Crime", year: 1950, g: 4, genre: crime}, {_id: 7, title: "New Crime", year: 2020, g: 4, genre: crime}]}}
   - wait:
       until:
         client: {stream: w2, method: search, send: {search: movies, $db: test, collectionUUID: *uMovies, viewName: recent, query: {index: viewidx, equals: {path: genre, value: crime}}}}
-        expect: {reply: {cursor: {nextBatch: {$$len: 2}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {nextBatch: {$$len: 2}}}}}}
       timeoutMs: 30000
   - client:
       stream: s1
@@ -2024,7 +2024,7 @@ scenarios:
   - wait:
       until:
         client: {stream: w, method: search, send: {search: big, $db: test, collectionUUID: *uBig, query: {index: default, equals: {path: k, value: 1}, count: {type: total}}}}
-        expect: {reply: {vars: {SEARCH_META: {count: {total: {$numberLong: "153"}}}}}}
+        expect: {reply: {$$partial: {vars: {SEARCH_META: {count: {total: {$numberLong: "153"}}}}}}}
       timeoutMs: 30000
   - client:
       stream: s1
@@ -2047,7 +2047,7 @@ scenarios:
   - wait:
       until:
         client: {stream: w, method: search, send: {search: big, $db: test, collectionUUID: *uBig, query: {index: default, equals: {path: k, value: 1}}}}
-        expect: {reply: {cursor: {nextBatch: []}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {nextBatch: []}}}}}
       timeoutMs: 30000
   - client:
       stream: s1
@@ -2095,7 +2095,7 @@ scenarios:
       until:
         client: {stream: w, method: search, send: {search: big, $db: test, collectionUUID: *uBig, query: {index: default, equals: {path: k, value: 1}}}}
             # the dropped index is gone from the catalog: empty cursor with count total 0
-        expect: {reply: {vars: {SEARCH_META: {count: {total: {$numberLong: "0"}}}}}}
+        expect: {reply: {$$partial: {vars: {SEARCH_META: {count: {total: {$numberLong: "0"}}}}}}}
       timeoutMs: 30000
   - client:
       stream: s1
@@ -2684,7 +2684,7 @@ scenarios:
   - wait:
       until:
         client: {stream: w, method: search, send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 3}}}}
-        expect: {reply: {cursor: {nextBatch: {$$len: 2}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {nextBatch: {$$len: 2}}}}}}
       timeoutMs: 30000
   - client:
       stream: s1

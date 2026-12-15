@@ -28,6 +28,7 @@ The official image is the reference. Each row names the source line that explain
 | `index-management.update.staged-rebuild-keeps-serving` | The wait for BUILDING also waits for `statusDetail[0].stagedIndex` | The top-level status turns BUILDING when the main generation stops being the latest (`IndexEntryMapper.java:235-256`), before the next indexStats write adds the staged generation |
 | `index-management.metadata.startup-and-heartbeat` | Probes `/ready` before expecting the `ready: true` update | Only the `/ready` handler runs the readiness check that writes the flag (`ReadinessCheckRequestHandler.java:46`, `CommunityReadinessChecker.java:150-167`) |
 | `index-management.topology.mismatch-then-recovery` | `count: 0` on catalog inserts counts from a mark set after setup | `setup.indexes` inserts the catalog entry of `default` through the same proxy |
+| 9 `wait.until` conditions in `02-cursors.yaml` (view, getmore snapshot, replication, index-drop scenarios) | The condition is wrapped in `$$partial` | A strict reply match fails on `ok` and `vars`, so the wait could never hold; the step after each wait still asserts the full reply |
 
 ## Shared files
 

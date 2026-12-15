@@ -64,10 +64,12 @@ impl Run<'_, '_> {
     ) -> Result<(), StepFailure> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let seen = self.index_status(ns, uuid, name).await?;
-            if seen == status {
-                return Ok(());
-            }
+            // A failed list call, such as UNAVAILABLE while mongot starts, is polled again.
+            let seen = match self.index_status(ns, uuid, name).await {
+                Ok(seen) if seen == status => return Ok(()),
+                Ok(seen) => seen,
+                Err(e) => format!("unknown ({e})"),
+            };
             if tokio::time::Instant::now() > deadline {
                 return Err(StepFailure::timeout(format!(
                     "index {ns}/{name} is {seen}, not {status}, after {timeout:?}"
