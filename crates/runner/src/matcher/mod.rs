@@ -324,12 +324,24 @@ impl<'a> Matcher<'a> {
         }
     }
 
+    /// An expectation for a failure message: plain values as Extended JSON, operators by name.
     fn show(&self, t: &Template) -> String {
-        if let Template::Op(op) = t {
-            return self.show_op(op);
+        match t {
+            Template::Op(op) => self.show_op(op),
+            Template::Scalar(_) => render::render(t, self.captures)
+                .map_or_else(|e: RenderError| e.to_string(), |b| describe(&b)),
+            Template::Document(entries) => {
+                let fields: Vec<String> = entries
+                    .iter()
+                    .map(|(k, v)| format!("{k:?}: {}", self.show(v)))
+                    .collect();
+                format!("{{{}}}", fields.join(", "))
+            }
+            Template::Array(items) => {
+                let items: Vec<String> = items.iter().map(|v| self.show(v)).collect();
+                format!("[{}]", items.join(", "))
+            }
         }
-        render::render(t, self.captures)
-            .map_or_else(|e: RenderError| e.to_string(), |b| describe(&b))
     }
 
     fn show_op(&self, op: &Operator) -> String {

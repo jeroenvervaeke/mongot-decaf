@@ -34,12 +34,15 @@ impl Run<'_, '_> {
                 "synonymDocLimit cannot be set on any image",
             ));
         }
-        if setup.embedding.is_some() {
-            return Err(StepFailure::unsupported("the fake embedding provider"));
-        }
         if setup.mongod.tls.is_some() || !setup.mongod.users.is_empty() {
             return Err(StepFailure::unsupported("mongod TLS and extra users"));
         }
+        self.env
+            .embedding
+            .reset(setup.embedding.as_ref().map(|e| crate::embedding::Model {
+                dimensions: e.dimensions,
+                vectors: e.vectors.clone(),
+            }));
         self.create_data().await?;
         self.config = self.render_config(setup.mongot.config.clone())?;
         let placeholders = self.placeholders();
@@ -150,6 +153,7 @@ impl Run<'_, '_> {
                 ("<grpcPort>", mongot::GRPC_PORT.to_string()),
                 ("<healthPort>", mongot::HEALTH_PORT.to_string()),
                 ("<metricsPort>", mongot::METRICS_PORT.to_string()),
+                ("<embeddingUrl>", self.env.embedding.url()),
             ]),
         }
     }
@@ -161,7 +165,13 @@ impl Run<'_, '_> {
             helper_image: self.env.helper_image.clone(),
             name,
             network: self.env.replset.network().to_owned(),
-            hosts: vec![(PROXY_HOST.to_owned(), self.env.gateway.clone())],
+            hosts: vec![
+                (PROXY_HOST.to_owned(), self.env.gateway.clone()),
+                (
+                    crate::embedding::EMBEDDING_HOST.to_owned(),
+                    self.env.gateway.clone(),
+                ),
+            ],
             args: Vec::new(),
         };
         let mongot = Mongot::create(spec)

@@ -1,6 +1,7 @@
 //! Runs one scenario: setup, steps, expectations, captures and goldens.
 
 mod client;
+mod embedding;
 mod expect;
 mod http;
 mod mongod;
@@ -28,6 +29,7 @@ pub use expect::StepFailure;
 pub struct Environment {
     pub replset: ReplicaSet,
     pub proxy: Proxy,
+    pub embedding: crate::embedding::Provider,
     /// The address containers use to reach the runner's host.
     pub gateway: String,
     pub mongot_image: String,
@@ -68,20 +70,34 @@ pub enum Goldens<'a> {
     Record,
 }
 
+/// The running services an environment owns.
+pub struct Services {
+    pub replset: ReplicaSet,
+    pub proxy: Proxy,
+    pub embedding: crate::embedding::Provider,
+    /// The address containers use to reach the runner's host.
+    pub gateway: String,
+}
+
 impl Environment {
     pub fn new(
-        replset: ReplicaSet,
-        proxy: Proxy,
-        gateway: String,
+        services: Services,
         images: Images,
         base_config: serde_norway::Value,
         timeout_factor: f64,
         on_failure: Cleanup,
     ) -> Self {
+        let Services {
+            replset,
+            proxy,
+            embedding,
+            gateway,
+        } = services;
         let prefix = replset.prefix().to_owned();
         Self {
             replset,
             proxy,
+            embedding,
             gateway,
             mongot_image: images.mongot,
             helper_image: images.helper,
@@ -184,7 +200,7 @@ impl<'e, 's> Run<'e, 's> {
             Action::Mongot(m) => self.mongot_step(m).await,
             Action::Http(h) => self.http(h).await,
             Action::Wait(_) => Err(StepFailure::unsupported("a wait inside a wait")),
-            Action::Embedding(_) => Err(StepFailure::unsupported("embedding steps")),
+            Action::Embedding(e) => self.embedding(e),
             Action::Files(_) => Err(StepFailure::unsupported("files steps")),
             Action::Logs(_) => Err(StepFailure::unsupported("logs steps")),
             Action::Hook(_) => Err(StepFailure::unsupported("hook steps")),

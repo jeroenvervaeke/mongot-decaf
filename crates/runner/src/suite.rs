@@ -44,6 +44,8 @@ pub enum SuiteError {
     Docker(#[from] crate::docker::DockerError),
     #[error(transparent)]
     Proxy(#[from] crate::proxy::BindError),
+    #[error(transparent)]
+    Embedding(#[from] crate::embedding::ListenError),
     #[error("cannot read {0}: {1}")]
     BaseConfig(PathBuf, String),
     #[error("invalid version {0}")]
@@ -109,19 +111,18 @@ impl Suite {
             .map(|m| std::net::SocketAddr::from(([127, 0, 0, 1], m.host_port)))
             .collect();
         let proxy = Proxy::start(&gateway, replset.internal_hosts(), upstreams).await?;
+        let embedding = crate::embedding::Provider::start(&gateway).await?;
         let images = Images {
             mongot: mongot_image.to_owned(),
             helper: mongod_image.to_owned(),
         };
-        let env = Environment::new(
+        let services = crate::executor::Services {
             replset,
             proxy,
+            embedding,
             gateway,
-            images,
-            base_config,
-            timeout_factor,
-            on_failure,
-        );
+        };
+        let env = Environment::new(services, images, base_config, timeout_factor, on_failure);
         Ok(Self {
             env,
             goldens_dir: conformance_dir.join("goldens"),

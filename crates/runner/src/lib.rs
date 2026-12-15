@@ -29,6 +29,7 @@
 pub mod captures;
 pub mod config;
 pub mod docker;
+pub mod embedding;
 pub mod executor;
 pub mod goldens;
 pub mod grpc;
