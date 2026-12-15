@@ -63,9 +63,13 @@ impl Run<'_, '_> {
             MongodStep::AdminCommand(command) => {
                 let command = self.document(command)?;
                 if !command.contains_key("setParameter") {
-                    return Err(StepFailure::unsupported(
-                        "adminCommand other than setParameter",
-                    ));
+                    let reply = self
+                        .env
+                        .replset
+                        .run_admin_command(command)
+                        .await
+                        .map_err(infra)?;
+                    return Ok(doc! { "reply": reply });
                 }
                 let replies = self
                     .env

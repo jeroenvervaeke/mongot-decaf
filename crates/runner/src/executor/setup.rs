@@ -35,11 +35,6 @@ pub(super) const WORLD_READABLE: u32 = 0o644;
 impl Run<'_, '_> {
     pub(super) async fn setup(&mut self) -> Result<(), StepFailure> {
         let setup = &self.scenario.setup;
-        if setup.mongot.synonym_doc_limit.is_some() {
-            return Err(StepFailure::unsupported(
-                "synonymDocLimit cannot be set on any image",
-            ));
-        }
         self.env
             .embedding
             .reset(setup.embedding.as_ref().map(|e| crate::embedding::Model {

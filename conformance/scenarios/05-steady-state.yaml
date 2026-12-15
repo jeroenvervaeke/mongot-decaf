@@ -36,8 +36,6 @@
 # - viewIndex: the `setup.indexes` shortcut creating an index on a view, which means sending
 #   manageSearchIndex on the source collection with `view: { name, effectivePipeline }`.
 # - renameDropTarget: a `dropTarget: true` option on the `renameCollection` step.
-# - synonymDocLimit: setting the per-collection synonym document limit, which the community
-#   config does not expose (replication/mongodb/synonyms/SynonymDocumentIndexer.java:39).
 area: steady-state
 description: >-
   Change stream aggregate and getMore shapes, CRUD visibility, batching and dedupe, large events,
@@ -3052,40 +3050,6 @@ scenarios:
           timeoutMs: 20000
       - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "car", path: title, synonyms: a } } } }
         expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$len: 2 } } } } } }
-
-  - id: steady-state.synonyms.max-documents-limit
-    title: A synonym collection above the per-collection document limit is marked FAILED
-    source:
-      - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymDocumentIndexer.java
-    tags: [replication, error, needs-hook]
-    setup:
-      mongot:
-        flags: [ "--internalListAllIndexesForTesting" ]
-        # needs-hook synonymDocLimit: set the per-collection synonym document limit to 2.
-        synonymDocLimit: 2
-      mongod:
-        topology: replicaSet
-        collections:
-          - { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [ { _id: 1, title: "car" } ] }
-          - ns: test.synonyms
-            uuid: "c0ffee00-0000-4000-8000-000000000002"
-            docs:
-              - { _id: "s1", mappingType: "equivalent", synonyms: [ "a", "b" ] }
-              - { _id: "s2", mappingType: "equivalent", synonyms: [ "c", "d" ] }
-              - { _id: "s3", mappingType: "equivalent", synonyms: [ "e", "f" ] }
-      indexes:
-        - ns: test.movies
-          name: default
-          type: search
-          definition: { mappings: { dynamic: true }, synonyms: [ { name: syn, analyzer: lucene.standard, source: { collection: synonyms } } ] }
-    steps:
-      - wait:
-          until:
-            client: { stream: m, method: manage, send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: { name: default } } } }
-            # SynonymDocumentIndexer.java:58-65. The count is the running total of scanned documents,
-            # so the first number depends on the find batch size; only the prefix is fixed.
-            expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { synonymMappingStatus: FAILED, synonymMappingStatusDetail: [ { status: FAILED, queryable: false, message: { $$regex: "Synonym document field limit exceeded: [0-9]+ > 2" } } ] } } ] } } } } }
-          timeoutMs: 20000
 
   - id: steady-state.synonyms.independent-of-main-stream
     title: Changes to the indexed collection do not trigger a synonym rescan

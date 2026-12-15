@@ -34,8 +34,6 @@ pub struct MongotSetup {
     pub feature_flags: BTreeMap<String, serde_norway::Value>,
     #[serde(default)]
     pub dynamic_feature_flags: BTreeMap<String, serde_norway::Value>,
-    /// Not settable on any image; scenarios that set it fail with an explanation.
-    pub synonym_doc_limit: Option<u64>,
 }
 
 /// The initial state of the replica set.

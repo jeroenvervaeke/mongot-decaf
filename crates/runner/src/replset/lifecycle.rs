@@ -73,6 +73,7 @@ impl ReplicaSet {
             network,
             members,
             changed_parameters: Vec::new(),
+            query_settings_set: false,
         };
         if let Err(e) = set.initiate().await {
             if let Err(cleanup) = set.destroy().await {

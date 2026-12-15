@@ -2940,10 +2940,11 @@ scenarios:
   - *wait-ready-after-backoff
 
 - id: initial-sync.fault.query-rejected-by-settings-real
-  title: A real setQuerySettings reject filter on the scan shape blocks the sync until it is removed
+  title: A real setQuerySettings reject filter on the scan shape blocks a resync until it is removed
   source:
   - src/main/java/com/xgen/mongot/replication/mongodb/common/QueryRejectedBySettingsExceptionUtils.java
-  tags: [replication, error, slow, needs-hook]
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/MetadataNamespace.java
+  tags: [replication, error, slow, needs-hook]     # mongod.adminCommand
   setup:
     mongot: {flags: ["--internalListAllIndexesForTesting"]}
     mongod:
@@ -2951,14 +2952,44 @@ scenarios:
       collections:
       - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, tag: seed}]}
   steps:
-      # needs-hook mongod.adminCommand. The query shape must match mongot's scan aggregate on
-      # test.movies; the pipeline contains the index-specific $addFields key, so the runner must
-      # build the shape after creating the index. The reject is assumed to surface as code 411.
+      # The scan's $addFields key is "<indexId>._id" (MetadataNamespace.java:16-18), so the shape is
+      # only known once the first scan ran. It is taken from that scan. The oplog rolls over while
+      # mongot is stopped, so its stored resume token is gone at start and the index resyncs with
+      # the same scan.
   - *create-dynamic
-  - wait: {index: {ns: test.movies, name: default, status: BUILDING}, timeoutMs: 30000}
-  - mongod: {adminCommand: {setQuerySettings: {aggregate: movies, $db: test, pipeline: [$addFields: {$$type: object}]}, settings: {reject: true}}}
-  - wait: {ms: 35000}
-  - mongod: {adminCommand: {removeQuerySettings: {aggregate: movies, $db: test, pipeline: [$addFields: {$$type: object}]}}}
+  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 60000}
+  - mongod:
+      expectReceived:
+        match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}
+        count: 1
+    capture: {scan: last.pipeline}
+  - mongod: {adminCommand: {setQuerySettings: {aggregate: movies, $db: test, pipeline: {$$ref: scan}}, settings: {reject: true}}}
+  - mongot: stop
+  - mongod: {truncateOplogBefore: now}
+  - mongot: start
+  - wait:
+      until:
+        client:
+          stream: m
+          method: manage
+          send: {manageSearchIndex: movies, collectionUUID: "c0ffee00-0000-4000-8000-000000000001", $db: test, userCommand: {$listSearchIndexes: {name: default}}}
+        expect:
+          reply:
+            $$partial:
+              cursor:
+                $$partial:
+                  firstBatch:
+                  - $$partial:
+                      statusDetail:
+                      - $$partial:
+                              # The resync builds a new generation as the staged index while the
+                              # main one stays STALE; the details are mongod's errmsg.
+                          stagedIndex:
+                            $$partial:
+                              status: BUILDING
+                              message: "Replication rejected by query settings: A replication command was blocked by an operation rejection filter (setQuerySettings with reject: true). The index will keep retrying until the rejection filter is removed. Remove the operation rejection filter for the affected query shape (removeQuerySettings) to allow replication to resume. Details: Query rejected by admin query settings"       # RecoveringStatusReason.java:10
+      timeoutMs: 60000
+  - mongod: {adminCommand: {removeQuerySettings: {aggregate: movies, $db: test, pipeline: {$$ref: scan}}}}
   - *wait-ready-after-backoff
 
 - id: initial-sync.fault.initial-sync-id-mismatch-code

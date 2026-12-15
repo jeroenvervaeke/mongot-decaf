@@ -16,6 +16,7 @@ impl ReplicaSet {
         }
         self.wait_for_primary(Duration::from_secs(60)).await?;
         self.restore_parameters().await?;
+        self.remove_query_settings().await?;
         let databases = self
             .admin_command(doc! { "listDatabases": 1, "nameOnly": true })
             .await?;
@@ -53,6 +54,39 @@ impl ReplicaSet {
             }
         }
         self.command_on_all("admin", command).await
+    }
+
+    /// Runs an admin command on the primary, remembering query settings for the reset.
+    pub async fn run_admin_command(&mut self, command: Document) -> Result<Document, CommandError> {
+        if command.keys().next().map(String::as_str) == Some("setQuerySettings") {
+            self.query_settings_set = true;
+        }
+        self.admin_command(command).await
+    }
+
+    async fn remove_query_settings(&mut self) -> Result<(), CommandError> {
+        if !self.query_settings_set {
+            return Ok(());
+        }
+        let listed = self
+            .admin_command(
+                doc! { "aggregate": 1, "pipeline": [{ "$querySettings": {} }], "cursor": {} },
+            )
+            .await?;
+        let settings = listed
+            .get_document("cursor")
+            .and_then(|c| c.get_array("firstBatch"))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        for hash in settings
+            .iter()
+            .filter_map(|s| s.as_document()?.get_str("queryShapeHash").ok())
+        {
+            self.admin_command(doc! { "removeQuerySettings": hash })
+                .await?;
+        }
+        self.query_settings_set = false;
+        Ok(())
     }
 
     async fn restore_parameters(&mut self) -> Result<(), CommandError> {

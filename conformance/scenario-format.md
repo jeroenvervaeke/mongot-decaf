@@ -422,7 +422,8 @@ steps:
   - mongod: { renameCollection: { from: test.a, to: test.b, dropTarget: true } }
   - mongod: { find: { ns: __mdb_internal_search.indexCatalog, filter: {} } }
     expect: { docs: [ ... ] }
-  - mongod: { adminCommand: { setParameter: 1, notablescan: true } }   # runs on every member
+  - mongod: { adminCommand: { setParameter: 1, notablescan: true } }   # runs on every member; the reset restores it
+  - mongod: { adminCommand: { setQuerySettings: { ... }, settings: { reject: true } } }   # any other command runs on the primary; the result is { reply }; the reset removes query settings
   - mongod: { stopMember: primary }     # primary | secondary | all; real process stop
   - mongod: { startMember: all }
   - mongod: { restartMember: primary }

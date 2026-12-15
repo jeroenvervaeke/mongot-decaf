@@ -36,6 +36,7 @@ The official image is the reference. Each row names the source line that explain
 | `process.auth.x509-unknown-subject` | The log line contains `UserNotFound`, not `AuthenticationFailed` | mongod 9.0.9 and 8.0.40 both answer x509 auth for a subject with no `$external` user with error 11 `UserNotFound`; only SCRAM masks it as `AuthenticationFailed` |
 | `process.crash.quarantined-journal-entry` | `/ready?allowQuarantinedIndexes=true` is polled until 200 instead of asked once | Past the quarantine check, readiness waits for the metadata updater's first refresh of this server's `serverState` entry (`CommunityReadinessChecker.java:85-95`) |
 | `process.datadir.unsupported-format-version-rebuilds`, now `process.datadir.unsupported-format-version-crashes` | Expects startup to crash with "Index format version is not supported" instead of a rebuild | The journal is loaded before `IndexFormatVersionUpgrader` runs, and `IndexDirectoryHelper.getIndexDirectoryPath` throws for Lucene format versions up to 4 (`IndexDirectoryHelper.java:220-223`, called from `ConfigInitializer.java:266`). See the disagreement below |
+| `initial-sync.fault.query-rejected-by-settings-real` | The reject filter uses the shape of the scan mongot sent, set after the first build, and a stop, an oplog rollover and a start force the resync; the message is asserted on the staged index | The scan's `$addFields` key holds the index id (`MetadataNamespace.java:16-18`), so no hand-written shape matches it; the resync builds a staged generation while the main one stays STALE |
 | `process.metrics.startup-families` | The `mongot_mongodb_version` tag is matched as `MongoDbVersion[major=.., minor=.., patch=..]` | The tag is the record's default `toString` (`MongoDbMetadataClient.java:168`, `MongoDbVersion.java:11`) |
 | `vector.autoembed.config.disabled-without-keys` | Expects the parse error `CanonicalModel: voyage-4 not registered yet, supported models are: []` with no code, instead of the validator's BadValue | The definition omits quantization, so parsing looks the model up in the empty catalog before validation (`VectorAutoEmbedFieldSpecification.java:277-290`); the parse error has no code (`AbstractManageSearchIndexCommandFactory.java:34-35`). The validator message stays covered by the fast-path scenario at line 343 |
 | `initial-sync.gapfree.view-membership-changes` | The first update has `multi: true` | It moves `_id` 1 and 2 into the view, but `update` changes one document unless `multi: true` (`scenario-format.md:507`), so `_id` 2 never entered it |
@@ -43,6 +44,12 @@ The official image is the reference. Each row names the source line that explain
 | `initial-sync.resume.kill-during-change-stream-phase` | Same 300-document setup; the 8 s hold and the kill target the initial-sync change stream's getMore | Same cause: the held getMore was steady state's, so the restart resumed steady state |
 | `initial-sync.config.field-limit-exceeded-by-write-during-sync` | Empty collection; the change stream's aggregate is held while the wide document is inserted | `{_id: 1}` alone counts as 4 fields, over the minimum limit of 3, so the scan failed first; and the held getMore was steady state's |
 | `initial-sync.real.rename-during-change-stream`, `initial-sync.real.drop-collection-during-change-stream` | The scan's aggregate is held while the collection is renamed or dropped | The held getMore was steady state's; the event has to fall before the opTime the change stream phase reads up to (`BufferlessInitialSyncManager.java:661`). The drop scenario passed by accident in steady state |
+
+## Scenarios removed
+
+| Scenario | Reason |
+|---|---|
+| `steady-state.synonyms.max-documents-limit` | Community sets no per-collection synonym document limit: `LuceneConfigMapper` passes `Optional.empty()` for `maxDocumentsPerSynonymCollection`, so `SynonymDocumentIndexer` never builds `Limits` (`SynonymDocumentIndexer.java:106`) and the FAILED status cannot occur. The `synonymDocLimit` setup field went with it |
 
 ## Shared files
 

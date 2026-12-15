@@ -41,6 +41,8 @@ pub struct ReplicaSet {
     network: String,
     members: Vec<Member>,
     changed_parameters: Vec<reset::ChangedParameter>,
+    /// Whether a scenario set query settings, which outlive the databases a reset drops.
+    query_settings_set: bool,
 }
 
 /// One member: its container, its name on the network and a direct client from the host.
