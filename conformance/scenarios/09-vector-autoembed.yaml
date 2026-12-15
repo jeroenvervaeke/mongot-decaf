@@ -43,11 +43,12 @@ scenarios:
   # ---------------------------------------------------------------------------------------------
 
 - id: vector.autoembed.config.disabled-without-keys
-  title: Without embedding key files, autoEmbed indexes are rejected as unsupported models
+  title: Without embedding key files, an autoEmbed index that needs the model config fails to parse
   source:
   - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java # both key files required, else the catalog stays empty
   - src/main/java/com/xgen/mongot/config/provider/community/embedding/AutoEmbeddingIndexValidator.java:195
-  - src/main/java/com/xgen/mongot/server/command/management/aic/AicCreateSearchIndexesCommand.java:145 # BAD_VALUE
+  - src/main/java/com/xgen/mongot/index/definition/VectorAutoEmbedFieldSpecification.java:277-290
+  - src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:34-35
   tags: [error]
   setup:
     mongod: &aeMongod
@@ -80,12 +81,14 @@ scenarios:
               - {type: autoEmbed, path: description, model: voyage-4, modality: text, numDimensions: 256, similarity: euclidean}
               - {type: filter, path: category}
               - {type: filter, path: price}
+    # The definition omits quantization, so parsing looks the model up in the empty catalog
+    # (VectorAutoEmbedFieldSpecification.java:277-290, EmbeddingModelCatalog.java:62-68) before the
+    # validator runs. The parse error becomes an IllegalArgumentException
+    # (AbstractManageSearchIndexCommandFactory.java:34-35), which carries no code.
     expect:
       reply:
         ok: 0
-        code: 2
-        codeName: BadValue
-        errmsg: "The following embedding model(s) are not supported: voyage-4. Supported models: none (embedding service not configured)."
+        errmsg: "CanonicalModel: voyage-4 not registered yet, supported models are: []"
 
 - id: vector.autoembed.config.only-query-key
   title: A query key file alone does not enable auto-embedding
