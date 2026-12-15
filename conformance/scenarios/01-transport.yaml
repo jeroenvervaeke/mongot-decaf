@@ -1129,7 +1129,7 @@ scenarios:
   tags: [protocol, error, restart, needs-hook]
   setup: *movies
     # Missing hook: a way to make the config journal entry of the live index unparseable while
-    # mongot is stopped. Proposed `files: { patchJson: ... }` on <dataPath>/configJournal.json, for
+    # mongot is stopped. Proposed `files: { patchJson: ... }` on <dataDir>/configJournal.json, for
     # example setting the index's analyzer to an unknown name. The quarantine is node-local
     # (IncompatibleIndexes.java:120-137).
     #
@@ -1139,7 +1139,7 @@ scenarios:
     # header is present and attempt < max.
   steps:
   - mongot: stop
-  - files: {patchJson: {path: "<dataPath>/configJournal.json", set: {"liveIndexes.0.definition.analyzer": "lucene.doesNotExist"}}}
+  - files: {patchJson: {path: "<dataDir>/configJournal.json", set: {"liveIndexes.0.definition.analyzer": "lucene.doesNotExist"}}}
   - mongot: start
   - client:
       stream: r1

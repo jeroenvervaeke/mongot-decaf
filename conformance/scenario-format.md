@@ -378,6 +378,8 @@ Placeholders filled in by the runner are paths inside the mongot container, or c
 and ports on the test network (chapter 17, "Container manager"): `<dataDir>` is `/data/mongot`,
 `<secretsDir>` is `/conformance/secrets`, `<passwordFile>` is `/conformance/pwfile`, and
 `<grpcPort>`, `<healthPort>` and `<metricsPort>` are 27028, 8080 and 9946. The full list: `<dataDir>`, `<secretsDir>`, `<passwordFile>`,
+`<configFile>` (`/conformance/config.yml`, the rendered config), `<fixtures>`
+(`/conformance/fixtures`), `<mongotUserPassword>` (the content of `<passwordFile>`),
 `<embeddingUrl>`, `<grpcPort>`, `<healthPort>`, `<metricsPort>` and `<proxySeedList>`. In a YAML
 list position `<proxySeedList>` becomes a list of `host:port` strings; inside a string it becomes
 the same entries joined with commas. The embedding endpoint is set with `providerEndpoint` in the embedding service config or with
