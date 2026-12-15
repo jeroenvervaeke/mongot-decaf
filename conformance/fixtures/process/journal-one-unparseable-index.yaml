@@ -1,0 +1,14 @@
+# Fixture for process.crash.quarantined-journal-entry: one search index whose journal entry has
+# mappings that are not a document, so ConfigJournalV1 quarantines it instead of failing the read.
+producedBy: FILL          # written by `runner fixture`: image name and digest
+setup:
+  mongod:
+    collections:
+    - ns: test.movies
+      uuid: "c0ffee00-0000-4000-8000-000000000001"
+      docs: [{_id: 1, title: "Heat"}]
+  indexes:
+  - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+steps:
+- mongot: stop
+- files: {patchJson: {path: "<dataDir>/configJournal.json", set: {"indexes.0.index.mappings": "unparseable"}}}

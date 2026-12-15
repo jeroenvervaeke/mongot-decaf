@@ -1,0 +1,14 @@
+# Fixture for process.datadir.foreign-server-id: a data directory whose serverId.txt names
+# 5f0000000000000000000001 (CommunityServerIdProvider.java), with the serverState entry that
+# server wrote while it ran.
+producedBy: FILL          # written by `runner fixture`: image name and digest
+setup:
+  mongot: {noStart: true}
+steps:
+- files: {write: {path: "<dataDir>/serverId.txt", content: "5f0000000000000000000001"}}
+- mongot: start
+- wait:
+    until:
+      http: {get: /ready, port: healthCheck}
+      expect: {status: 200}
+    timeoutMs: 60000

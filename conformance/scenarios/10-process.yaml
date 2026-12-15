@@ -1557,7 +1557,7 @@ scenarios:
       timeoutMs: 60000
   - http: {get: /ready, port: healthCheck}
     expect: {status: 503, json: {status: NOT_SERVING}}
-  - logs: {expectLine: {$$partial: {attr: {$$partial: {stack_trace: {$$contains: "AuthenticationFailed"}}}}}}
+  - logs: {expectLine: {$$partial: {attr: {$$partial: {stack_trace: {$$contains: "UserNotFound"}}}}}}             # mongod answers x509 auth for a subject without a $external user with error 11 UserNotFound, seen on 9.0.9 and 8.0.40
 
 - id: process.auth.scram-over-tls
   title: scramAuth.tls.enabled true connects with TLS and still uses SCRAM-SHA-256
@@ -2317,7 +2317,7 @@ scenarios:
           # Each family is checked by its TYPE line, which Prometheus text format always writes.
       text: {$$regex: "(?ms)^# TYPE mongot_build_version gauge$.*^mongot_build_version\\{[^}]*version=\"[^\"]+\""}
   - http: {get: /metrics, port: metrics}
-    expect: {status: 200, text: {$$regex: "(?m)^mongot_mongodb_version\\{[^}]*version=\"[0-9]+\\.[0-9]+\\.[0-9]+[^\"]*\"[^}]*\\} 1(\\.0)?$"}}           # MongoDbMetadataClient.java:174
+    expect: {status: 200, text: {$$regex: "(?m)^mongot_mongodb_version\\{[^}]*version=\"MongoDbVersion\\[major=[0-9]+, minor=[0-9]+, patch=[0-9]+\\]\"[^}]*\\} 1(\\.0)?$"}}           # MongoDbMetadataClient.java:166-182; the tag is the record's own toString (MongoDbVersion.java:11)
   - http: {get: /metrics, port: metrics}
     expect: {status: 200, text: {$$regex: "(?m)^# TYPE mongot_cursorManager_trackedCursors gauge$"}}
   - http: {get: /metrics, port: metrics}
@@ -2379,7 +2379,8 @@ scenarios:
     indexes:
     - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
   steps:
-  - mongod: {insert: {ns: test.movies, docs: [{_id: 2, title: "Ronin"}]}}
+      # Only UPDATE events count as witnessed updates (ChangeStreamDocumentUtils.java:540-558).
+  - mongod: {update: {ns: test.movies, filter: {_id: 1}, update: {$set: {title: "Ronin"}}}}
   - wait:
       until:
         client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "ronin", path: title}}}}
