@@ -12,6 +12,8 @@
 #   ignored there). It lives in `syncSource.replicationReader`.
 # scramAuth.tls defaults to `enabled: false` for hostAndPort sources (ScramConfig.java), and the
 # gRPC server has TLS disabled.
+# mongot runs in a container and the runner reaches it through published ports, so the servers
+# bind 0.0.0.0; a loopback address inside the container is unreachable from the host.
 syncSource:
   replicaSet:
     hostAndPort: <proxySeedList>   # list of the proxy ports, one per replica set member
@@ -25,13 +27,13 @@ storage:
   dataPath: "<dataDir>"
 server:
   grpc:
-    address: "127.0.0.1:<grpcPort>"
+    address: "0.0.0.0:<grpcPort>"
     tls:
       mode: "disabled"
 metrics:
   enabled: true
-  address: "127.0.0.1:<metricsPort>"
+  address: "0.0.0.0:<metricsPort>"
 healthCheck:
-  address: "127.0.0.1:<healthPort>"
+  address: "0.0.0.0:<healthPort>"
 logging:
   verbosity: INFO
