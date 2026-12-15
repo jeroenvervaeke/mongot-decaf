@@ -1,0 +1,31 @@
+# Changes to the conformance suite
+
+Every scenario that was changed, removed or quarantined while the suite was run against the
+official Java image, with the reason in one line. The suite was copied from the mongot checkout at
+commit `f3e432cb` (tag `v1.80.0`). Mechanical changes that touch many scenarios of one file are
+listed once per file.
+
+## Format and loader fixes
+
+These changes make the scenarios parse as `scenario-format.md` defines them. They change no
+expectation.
+
+| Scenario or file | Change | Reason |
+|---|---|---|
+| `02-cursors.yaml` (11), `06a` (145), `06b` (106), `06c` (75), `06d` (73) | Bare `$$golden` and `$$absent` strings written as `{$$golden: true}` and `{$$absent: true}` | The format writes operators without an argument as a mapping; a bare string is a literal value |
+| `cursors.explain.execution-stats-known-version` | Removed `$$rest: true` from the `last` document of `expectReceived` | `$$rest` is only valid inside an array; `last` is matched partially anyway |
+| `04-initial-sync.yaml`, 3 scenarios with `generate.docSizeBytes` | Wrote the document size as a `$$fill` field in `doc` | `generate` takes `count` and `doc`; `docSizeBytes` and `payloadField` are not part of the format |
+| `initial-sync.real.natural-resume-*` and one more in `04-initial-sync.yaml`, `vector.autoembed.mv.collection-created` | Moved `capture` from inside `expectReceived` to step level | The format puts `capture` at step level |
+
+## Format extensions
+
+Scenarios used these without the format defining them. They are now part of `scenario-format.md`.
+
+| Extension | Used by |
+|---|---|
+| Several comparison operators in one mapping (`{$$gte: a, $$lte: b}`), which must all hold | `query.count.lower-bound-above-threshold` |
+| `note` on a scenario | 8 scenarios in `09-vector*.yaml` |
+| `multi: true` on an `update` step | `initial-sync.real.large-transaction-during-scan` |
+| `unset: [paths]` in `fault.transformReply` | `04-initial-sync.yaml` |
+| `$$regex` uses look-around (Java regex syntax) | `04-initial-sync.yaml` |
+| `find: {db, collection}` with a `$$ref` as collection | `09-vector-autoembed.yaml` |

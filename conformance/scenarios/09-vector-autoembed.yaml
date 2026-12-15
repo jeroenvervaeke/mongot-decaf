@@ -736,7 +736,7 @@ scenarios:
             create: {$$regex: "^[0-9a-f]{24}-5eb1c7716802069b19eb3fcd56e82386-1-0$"}
             $db: __mdb_internal_search
             collation: {$$absent: true}         # the source collection has the simple collation
-      capture: {mvName: last.create}
+    capture: {mvName: last.create}
 
 - id: vector.autoembed.mv.collection-collation
   title: The MV collection copies a non-simple collation from the source collection

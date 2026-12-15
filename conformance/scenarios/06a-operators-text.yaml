@@ -32,7 +32,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "godfather"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
   - id: operators.text.any-default
     title: "text without matchCriteria matches documents containing any query term"
     source:
@@ -43,7 +43,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "godfather heat"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 3, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java:97
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}, {"_id": 8, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java:97
   - id: operators.text.match-all
     title: "matchCriteria all requires every analyzed query term in the same path"
     source:
@@ -54,7 +54,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "godfather the", "matchCriteria": "all"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.text.match-any-explicit
     title: "matchCriteria any behaves like the default"
     source:
@@ -65,7 +65,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "godfather heat", "matchCriteria": "any"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 3, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}, {"_id": 8, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
   - id: operators.text.case-folded
     title: "the standard analyzer lowercases query terms"
     source:
@@ -76,7 +76,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "THE GODFATHER"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 4, "$searchScore": "$$golden"}, {"_id": 6, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 4, "$searchScore": {"$$golden": true}}, {"_id": 6, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
   - id: operators.text.query-array
     title: "a query array is a disjunction of the analyzed strings"
     source:
@@ -87,7 +87,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": ["heat", "dark"]}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": "$$golden"}, {"_id": 4, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 4, "$searchScore": {"$$golden": true}}, {"_id": 8, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
   - id: operators.text.path-array
     title: "a path array is a disjunction over paths"
     source:
@@ -98,7 +98,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": ["title", "plot"], "query": "heat"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 8, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.text.path-array-all
     title: "matchCriteria all is applied per path, so all terms must be in one path"
     source:
@@ -109,7 +109,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": ["title", "plot"], "query": "the heat", "matchCriteria": "all"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 3, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 3, "$searchScore": {"$$golden": true}}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.text.array-field-values
     title: "each element of a string array is indexed and matched"
     source:
@@ -120,7 +120,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "wave"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 8, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 8, "$searchScore": {"$$golden": true}}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.text.non-string-value
     title: "a numeric value at a string-mapped path is not indexed as text"
     source:
@@ -164,7 +164,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": {"wildcard": "*"}, "query": "heat"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 8, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.text.wildcard-path-suffix
     title: "a wildcard path matches indexed string field names by pattern"
     source:
@@ -175,7 +175,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": {"wildcard": "*line"}, "query": "refuse"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": {"$$golden": true}}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.text.wildcard-path-prefix
     title: "a wildcard path with a prefix selects only matching fields"
     source:
@@ -186,7 +186,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": {"wildcard": "ti*"}, "query": "knight"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 4, "$searchScore": "$$golden"}, {"_id": 5, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 4, "$searchScore": {"$$golden": true}}, {"_id": 5, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.text.multi-keyword
     title: "a multi path uses the multi analyzer; keyword keeps the whole value"
     source:
@@ -197,7 +197,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": {"value": "title", "multi": "keyword"}, "query": "The Godfather"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": {"$$golden": true}}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.text.multi-keyword-case-sensitive
     title: "the keyword analyzer does not lowercase, so case must match"
     source:
@@ -219,7 +219,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": {"value": "title", "multi": "english"}, "query": "knights"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 4, "$searchScore": "$$golden"}, {"_id": 5, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 4, "$searchScore": {"$$golden": true}}, {"_id": 5, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.text.standard-no-stem
     title: "the standard analyzer does not stem, so knights matches nothing on title"
     source:
@@ -266,7 +266,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "godfathr", "fuzzy": {"maxEdits": 1}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
   - id: operators.text.fuzzy-default-two-edits
     title: "fuzzy without options allows two edits"
     source:
@@ -278,7 +278,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "gdfathr", "fuzzy": {}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/query/operators/FuzzyOption.java:28
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/query/operators/FuzzyOption.java:28
   - id: operators.text.fuzzy-one-edit-too-far
     title: "fuzzy maxEdits 1 does not match a term two edits away"
     source:
@@ -302,7 +302,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "hoat", "fuzzy": {"maxEdits": 1, "prefixLength": 1}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 8, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.text.fuzzy-prefix-length-2
     title: "prefixLength 2 excludes terms that differ in the first two characters"
     source:
@@ -326,7 +326,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "knigt", "fuzzy": {"maxEdits": 1, "maxExpansions": 1}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 4, "$searchScore": "$$golden"}, {"_id": 5, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 4, "$searchScore": {"$$golden": true}}, {"_id": 5, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.text.fuzzy-multi-token-any
     title: "fuzzy builds one fuzzy query per analyzed token, combined with any"
     source:
@@ -338,7 +338,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "godfathr hoat", "fuzzy": {"maxEdits": 1}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 3, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}, {"_id": 8, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
   - id: operators.text.fuzzy-multi-token-all
     title: "fuzzy with matchCriteria all needs every token in one document"
     source:
@@ -361,7 +361,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "godfather", "score": {"boost": {"value": 2}}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
   - id: operators.text.score-constant
     title: "a constant score replaces relevance with the given value"
     source:
@@ -383,7 +383,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"text": {"path": "title", "query": "godfather", "score": {"boost": {"path": "year", "undefined": 1}}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
   - id: operators.text.missing-path
     title: "text without path is rejected"
     source:
@@ -721,7 +721,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "title", "query": "the godfather"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.phrase.middle
     title: "phrase matches anywhere in the value"
     source:
@@ -732,7 +732,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "title", "query": "godfather part"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 2, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 2, "$searchScore": {"$$golden": true}}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.phrase.gap-slop-0
     title: "slop 0 does not allow a word in between"
     source:
@@ -754,7 +754,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "title", "query": "the knight", "slop": 1}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 4, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 4, "$searchScore": {"$$golden": true}}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.phrase.reversed-slop-0
     title: "reversed terms do not match with slop 0"
     source:
@@ -776,7 +776,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "title", "query": "godfather the", "slop": 2}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.phrase.query-array
     title: "a query array matches any of the phrases"
     source:
@@ -787,7 +787,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "title", "query": ["dark knight", "knight and"]}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 4, "$searchScore": "$$golden"}, {"_id": 5, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 4, "$searchScore": {"$$golden": true}}, {"_id": 5, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.phrase.path-array
     title: "a path array matches the phrase in any path"
     source:
@@ -798,7 +798,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": ["title", "plot"], "query": "group of"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": "$$golden"}, {"_id": 6, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 6, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.phrase.wildcard-path
     title: "a wildcard path resolves to matching string fields"
     source:
@@ -809,7 +809,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": {"wildcard": "pl*"}, "query": "group of"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": "$$golden"}, {"_id": 6, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 6, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.phrase.single-term
     title: "a one-word phrase behaves like a term query"
     source:
@@ -820,7 +820,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "title", "query": "heat"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 8, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.phrase.docs-only-single-term
     title: "a one-word phrase on a docs-only field needs no positions"
     source:
@@ -831,7 +831,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": "tagline", "query": "refuse"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java:109
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": {"$$golden": true}}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/PhraseQueryFactory.java:109
   - id: operators.phrase.docs-only-multi-term
     title: "a multi-word phrase on a field indexed without positions is a query error"
     source:
@@ -853,7 +853,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"phrase": {"path": {"value": "title", "multi": "keyword"}, "query": "The Godfather"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": {"$$golden": true}}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.phrase.score-constant
     title: "a constant score applies to phrase results"
     source:
@@ -919,7 +919,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"search": {"path": "title", "query": "godfather heat"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 3, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}, {"_id": 8, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
   - id: operators.search.phrase
     title: "search with phrase matches the exact phrase"
     source:
@@ -930,7 +930,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"search": {"path": "title", "query": "the godfather", "phrase": {}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.search.phrase-slop
     title: "search phrase slop allows a gap"
     source:
@@ -941,7 +941,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"search": {"path": "title", "query": "the knight", "phrase": {"slop": 1}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 4, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 4, "$searchScore": {"$$golden": true}}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.search.phrase-prefix
     title: "search phrase prefix expands the last term as a prefix"
     source:
@@ -952,7 +952,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"search": {"path": "title", "query": "the godf", "phrase": {"prefix": true}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.search.multi-path
     title: "search accepts a multi path"
     source:
@@ -963,7 +963,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"search": {"path": {"value": "title", "multi": "keyword"}, "query": "Heat"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 3, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 3, "$searchScore": {"$$golden": true}}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.search.wildcard-path
     title: "search rejects wildcard paths"
     source:
@@ -1062,7 +1062,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "godfather AND part"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 2, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 2, "$searchScore": {"$$golden": true}}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.queryString.or
     title: "OR matches either term"
     source:
@@ -1073,7 +1073,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "godfather OR heat"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 3, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}, {"_id": 8, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
   - id: operators.queryString.default-or
     title: "terms without an operator are combined with OR"
     source:
@@ -1084,7 +1084,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "godfather heat"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 3, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}, {"_id": 8, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
   - id: operators.queryString.not
     title: "NOT excludes documents"
     source:
@@ -1095,7 +1095,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "godfather NOT part"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.queryString.field-prefix
     title: "a field prefix overrides the default path"
     source:
@@ -1106,7 +1106,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "plot:heat"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 3, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 3, "$searchScore": {"$$golden": true}}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.queryString.quoted-phrase
     title: "a quoted string is a phrase"
     source:
@@ -1117,7 +1117,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "\"the godfather\""}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.queryString.prefix
     title: "a trailing star is a prefix query"
     source:
@@ -1128,7 +1128,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "godfath*"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
   - id: operators.queryString.regex
     title: "slashes delimit a regular expression"
     source:
@@ -1139,7 +1139,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "title:/god.*/"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
   - id: operators.queryString.fuzzy
     title: "a tilde makes a fuzzy term"
     source:
@@ -1150,7 +1150,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "godfathr~1"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
   - id: operators.queryString.term-range
     title: "a bracket range matches indexed terms between the bounds"
     source:
@@ -1161,7 +1161,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "title:[a TO c]"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 5, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 5, "$searchScore": {"$$golden": true}}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.queryString.match-all
     title: "*:* matches every document in the index"
     source:
@@ -1172,7 +1172,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"queryString": {"defaultPath": "title", "query": "*:*"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 3, "$searchScore": "$$golden"}, {"_id": 4, "$searchScore": "$$golden"}, {"_id": 5, "$searchScore": "$$golden"}, {"_id": 6, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}, {"_id": 9, "$searchScore": "$$golden"}, {"_id": 10, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "10"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java:93
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 4, "$searchScore": {"$$golden": true}}, {"_id": 5, "$searchScore": {"$$golden": true}}, {"_id": 6, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}, {"_id": 8, "$searchScore": {"$$golden": true}}, {"_id": 9, "$searchScore": {"$$golden": true}}, {"_id": 10, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "10"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/QueryStringParser.java:93
   - id: operators.queryString.dollar-field
     title: "a field name starting with $ is rejected"
     source:
@@ -1263,7 +1263,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"moreLikeThis": {"like": {"title": "The Godfather"}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 4, "$searchScore": "$$golden"}, {"_id": 6, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/MoreLikeThisQueryFactory.java:112
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 4, "$searchScore": {"$$golden": true}}, {"_id": 6, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/MoreLikeThisQueryFactory.java:112
   - id: operators.moreLikeThis.genre
     title: "a single shared term pulls in every document that has it"
     source:
@@ -1274,7 +1274,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"moreLikeThis": {"like": [{"genre": "crime"}]}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 3, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "4"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "4"}}}}, "ok": 1}
   - id: operators.moreLikeThis.min-doc-freq
     title: "a term that occurs in only one document is ignored because minDocFreq is 2"
     source:
@@ -1296,7 +1296,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"moreLikeThis": {"like": [{"title": "Heat"}, {"genre": "horror"}]}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 8, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.moreLikeThis.non-string
     title: "non-string values in the like document contribute no terms"
     source:
@@ -1385,11 +1385,11 @@ scenarios:
       - wait:
           until:
             client: {stream: w, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "car", "synonyms": "syn", "matchCriteria": "any"}}}}
-            expect: {reply: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}, vars: $$any}}
+            expect: {reply: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}, vars: {$$any: true}}}
           timeoutMs: 30000
       - client: {stream: s1, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "car", "synonyms": "syn", "matchCriteria": "any"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.cars"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}]}, "ns": "test.cars"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.text.synonyms-equivalent-reverse
     title: "equivalent mappings work in both directions"
     source:
@@ -1404,11 +1404,11 @@ scenarios:
       - wait:
           until:
             client: {stream: w, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "car", "synonyms": "syn", "matchCriteria": "any"}}}}
-            expect: {reply: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}, vars: $$any}}
+            expect: {reply: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}, vars: {$$any: true}}}
           timeoutMs: 30000
       - client: {stream: s1, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "automobile", "synonyms": "syn", "matchCriteria": "any"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.cars"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}]}, "ns": "test.cars"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.text.synonyms-explicit-not-reverse
     title: "an explicit mapping does not map its synonyms back to the input"
     source:
@@ -1423,11 +1423,11 @@ scenarios:
       - wait:
           until:
             client: {stream: w, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "car", "synonyms": "syn", "matchCriteria": "any"}}}}
-            expect: {reply: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}, vars: $$any}}
+            expect: {reply: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}, vars: {$$any: true}}}
           timeoutMs: 30000
       - client: {stream: s1, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "truck", "synonyms": "syn", "matchCriteria": "any"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 3, "$searchScore": "$$golden"}], "ns": "test.cars"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 3, "$searchScore": {"$$golden": true}}], "ns": "test.cars"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.text.synonyms-default-criteria
     title: "without matchCriteria and with the new syntax flag off, synonyms use phrase matching"
     source:
@@ -1442,11 +1442,11 @@ scenarios:
       - wait:
           until:
             client: {stream: w, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "car", "synonyms": "syn", "matchCriteria": "any"}}}}
-            expect: {reply: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}, vars: $$any}}
+            expect: {reply: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}, vars: {$$any: true}}}
           timeoutMs: 30000
       - client: {stream: s1, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "car", "synonyms": "syn"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.cars"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java:96
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}]}, "ns": "test.cars"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java:96
   - id: operators.text.synonyms-unknown
     title: "an unknown synonym mapping name is a query error"
     source:
@@ -1461,7 +1461,7 @@ scenarios:
       - wait:
           until:
             client: {stream: w, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "car", "synonyms": "syn", "matchCriteria": "any"}}}}
-            expect: {reply: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}, vars: $$any}}
+            expect: {reply: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}, vars: {$$any: true}}}
           timeoutMs: 30000
       - client: {stream: s1, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "car", "synonyms": "nope"}}}}
         expect:
@@ -1480,7 +1480,7 @@ scenarios:
       - wait:
           until:
             client: {stream: w, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "car", "synonyms": "syn", "matchCriteria": "any"}}}}
-            expect: {reply: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}, vars: $$any}}
+            expect: {reply: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}, vars: {$$any: true}}}
           timeoutMs: 30000
       - client: {stream: s1, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "e", "query": "car", "synonyms": "syn"}}}}
         expect:
@@ -1499,8 +1499,8 @@ scenarios:
       - wait:
           until:
             client: {stream: w, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"text": {"path": "d", "query": "car", "synonyms": "syn", "matchCriteria": "any"}}}}
-            expect: {reply: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}, vars: $$any}}
+            expect: {reply: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}, vars: {$$any: true}}}
           timeoutMs: 30000
       - client: {stream: s1, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"phrase": {"path": "d", "query": "red automobile", "synonyms": "syn"}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": "$$golden"}], "ns": "test.cars"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": {"$$golden": true}}], "ns": "test.cars"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}

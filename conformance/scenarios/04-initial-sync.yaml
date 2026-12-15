@@ -589,7 +589,7 @@ scenarios:
           # driver socket timeout) the sync stays open for more than 10 minutes.
       - ns: test.movies
         uuid: "c0ffee00-0000-4000-8000-000000000001"
-        generate: {count: 600, docSizeBytes: 1048576, doc: {tag: seed}}
+        generate: {count: 600, doc: {tag: seed, pad: {$$fill: {char: "x", bytes: 1048576}}}}
   steps:
   - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: always, delayMs: 20000}}
   - *create-dynamic
@@ -667,7 +667,7 @@ scenarios:
       expectReceived:
         match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}
         count: 1
-        capture: {t0: last.readConcern.afterClusterTime}
+    capture: {t0: last.readConcern.afterClusterTime}
   - mongod:
       expectReceived:
         match: {command: aggregate, ns: test.movies, pipeline0: $changeStream}
@@ -1253,7 +1253,7 @@ scenarios:
       expectReceived:
         match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}
         count: 1
-        capture: {t0: last.readConcern.afterClusterTime}
+    capture: {t0: last.readConcern.afterClusterTime}
   - *wait-commit
   - mongot: kill
   - *wait-ready
@@ -2749,7 +2749,7 @@ scenarios:
       - ns: test.movies
         uuid: "c0ffee00-0000-4000-8000-000000000001"
             # One document with a 7 MiB string field named payload.
-        generate: {count: 1, docSizeBytes: 7340032, payloadField: payload, doc: {tag: seed}}
+        generate: {count: 1, doc: {tag: seed, payload: {$$fill: {char: "x", bytes: 7340032}}}}
   steps:
   - mongod: {fault: {match: {command: aggregate, ns: test.movies, pipeline0: $changeStream}, times: 1, delayMs: 5000}}
   - *create-dynamic
@@ -4291,7 +4291,7 @@ scenarios:
           # getMores, each delayed 20 s (below the 30 s socket timeout).
       - ns: test.movies
         uuid: "c0ffee00-0000-4000-8000-000000000001"
-        generate: {count: 400, docSizeBytes: 1048576, doc: {tag: seed}}
+        generate: {count: 400, doc: {tag: seed, pad: {$$fill: {char: "x", bytes: 1048576}}}}
   steps:
   - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 18, delayMs: 20000}}
   - *create-dynamic

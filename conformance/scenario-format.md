@@ -493,3 +493,15 @@ For a text `t` and `dimensions` `d`, element `i` (from 0) of the fake provider's
 `(b - 127.5) / 127.5`, where `b` is byte `i mod 32` of `SHA-256(t + "#" + floor(i / 32))` and `t`
 is UTF-8. The vector is then scaled to unit length. Scenarios that check exact scores give their
 vectors in `vectors` instead, so they don't depend on this algorithm.
+
+### Smaller extensions
+
+Scenarios use these; a complete runner supports them.
+
+- Several comparison operators can share one mapping, and all of them must hold:
+  `{ $$gte: { $numberLong: "2" }, $$lte: { $numberLong: "8" } }`.
+- `$$regex` uses Java regular expression syntax, including look-around.
+- A scenario can have a `note`, like a step.
+- `update` takes `multi: true` to update every matching document.
+- `fault.transformReply` takes `unset: [ "<dotted path>", ... ]` next to `set`.
+- `find` takes `db` and `collection` instead of `ns`, and `collection` may be a `$$ref`.

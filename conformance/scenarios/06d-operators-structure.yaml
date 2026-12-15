@@ -32,7 +32,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"compound": {"must": [{"text": {"path": "title", "query": "godfather"}}], "mustNot": [{"text": {"path": "title", "query": "part"}}]}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.compound.filter-only
     title: "a filter-only compound matches without scoring"
     source:
@@ -65,7 +65,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"compound": {"should": [{"text": {"path": "title", "query": "godfather"}}, {"text": {"path": "title", "query": "heat"}}]}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 3, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}, {"_id": 8, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}, {"_id": 8, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
   - id: operators.compound.minimum-should-match
     title: "minimumShouldMatch counts matching should clauses"
     source:
@@ -76,7 +76,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"compound": {"should": [{"text": {"path": "title", "query": "godfather"}}, {"text": {"path": "title", "query": "the"}}, {"text": {"path": "title", "query": "part"}}], "minimumShouldMatch": 2}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.compound.minimum-should-match-zero-with-must
     title: "should clauses are optional next to must when minimumShouldMatch is 0"
     source:
@@ -87,7 +87,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"compound": {"must": [{"text": {"path": "title", "query": "knight"}}], "should": [{"text": {"path": "title", "query": "dark"}}]}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 4, "$searchScore": "$$golden"}, {"_id": 5, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 4, "$searchScore": {"$$golden": true}}, {"_id": 5, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.compound.must-and-filter
     title: "filter restricts must without changing which clause scores"
     source:
@@ -98,7 +98,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"compound": {"must": [{"text": {"path": "title", "query": "the"}}], "filter": [{"text": {"path": "title", "query": "dark"}}]}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 4, "$searchScore": "$$golden"}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 4, "$searchScore": {"$$golden": true}}], "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.compound.single-clause-document
     title: "a clause may be a single operator document instead of an array"
     source:
@@ -109,7 +109,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"compound": {"must": {"text": {"path": "title", "query": "godfather"}}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
   - id: operators.compound.empty-clause-with-other
     title: "an empty clause array next to a non-empty clause is allowed"
     source:
@@ -120,7 +120,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"compound": {"must": [{"text": {"path": "title", "query": "godfather"}}], "should": []}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
   - id: operators.compound.nested
     title: "compound operators nest"
     source:
@@ -131,7 +131,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"compound": {"must": [{"compound": {"should": [{"text": {"path": "title", "query": "heat"}}, {"text": {"path": "title", "query": "harlem"}}]}}], "mustNot": [{"text": {"path": "title", "query": "red"}}]}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.compound.dismax
     title: "a dismax score takes the best should clause plus a tie breaker"
     source:
@@ -142,7 +142,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"compound": {"should": [{"text": {"path": "title", "query": "godfather"}}, {"text": {"path": "title", "query": "part"}}], "score": {"dismax": {"tieBreakerScore": 0}}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
   - id: operators.compound.dismax-default-tiebreaker
     title: "dismax defaults tieBreakerScore to 1"
     source:
@@ -154,7 +154,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"compound": {"should": [{"text": {"path": "title", "query": "godfather"}}, {"text": {"path": "title", "query": "part"}}], "score": {"dismax": {}}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 7, "$searchScore": "$$golden"}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/query/scores/DismaxScore.java:20
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 7, "$searchScore": {"$$golden": true}}]}, "ns": "test.movies"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/query/scores/DismaxScore.java:20
   - id: operators.compound.constant-score
     title: "a constant score on compound replaces the combined score"
     source:
@@ -392,7 +392,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "schools", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000005"}, "query": {"embeddedDocument": {"path": "teachers", "operator": {"compound": {"must": [{"text": {"path": "teachers.first", "query": "john"}}, {"text": {"path": "teachers.last", "query": "smith"}}]}}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": "$$golden"}], "ns": "test.schools"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": {"$$golden": true}}], "ns": "test.schools"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.embeddedDocument.root-cannot-see-children
     title: "fields under an embeddedDocuments mapping are not indexed on the root document"
     source:
@@ -417,7 +417,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "schools", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000005"}, "query": {"embeddedDocument": {"path": "teachers", "operator": {"text": {"path": "teachers.first", "query": "john"}}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.schools"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}]}, "ns": "test.schools"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.embeddedDocument.single-subdocument
     title: "a single subdocument, not in an array, is one embedded document"
     source:
@@ -429,7 +429,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "schools", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000005"}, "query": {"embeddedDocument": {"path": "teachers", "operator": {"text": {"path": "teachers.first", "query": "alice"}}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 3, "$searchScore": "$$golden"}], "ns": "test.schools"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 3, "$searchScore": {"$$golden": true}}], "ns": "test.schools"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.embeddedDocument.aggregate-sum-default
     title: "the default embedded aggregate sums the element scores"
     source:
@@ -506,7 +506,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "schools", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000005"}, "query": {"embeddedDocument": {"path": "teachers", "operator": {"embeddedDocument": {"path": "teachers.classes", "operator": {"compound": {"must": [{"text": {"path": "teachers.classes.subject", "query": "math"}}, {"range": {"path": "teachers.classes.grade", "gte": 10}}]}}}}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 2, "$searchScore": "$$golden"}], "ns": "test.schools"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 2, "$searchScore": {"$$golden": true}}], "ns": "test.schools"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.embeddedDocument.nested-path-from-root
     title: "a nested embeddedDocuments path can be queried directly from the root"
     source:
@@ -518,7 +518,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "schools", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000005"}, "query": {"embeddedDocument": {"path": "teachers.classes", "operator": {"text": {"path": "teachers.classes.subject", "query": "history"}}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": "$$golden"}], "ns": "test.schools"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": {"$$golden": true}}], "ns": "test.schools"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.embeddedDocument.not-embedded-mapping
     title: "the path must be mapped as embeddedDocuments"
     source:
@@ -748,7 +748,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "schools", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000005"}, "query": {"embeddedDocument": {"path": "teachers", "operator": {"compound": {"must": [{"text": {"path": "teachers.first", "query": "john"}}, {"hasRoot": {"operator": {"text": {"path": "school", "query": "north"}}}}]}}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": "$$golden"}], "ns": "test.schools"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": {"$$golden": true}}], "ns": "test.schools"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.hasRoot.top-level
     title: "hasRoot needs an embedded root"
     source:
@@ -808,7 +808,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "schools", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000005"}, "query": {"embeddedDocument": {"path": "teachers.classes", "operator": {"compound": {"must": [{"text": {"path": "teachers.classes.subject", "query": "math"}}, {"hasAncestor": {"ancestorPath": "teachers", "operator": {"text": {"path": "teachers.last", "query": "doe"}}}}]}}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 2, "$searchScore": "$$golden"}], "ns": "test.schools"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 2, "$searchScore": {"$$golden": true}}], "ns": "test.schools"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.hasAncestor.top-level
     title: "hasAncestor needs an embedded root"
     source:
@@ -933,7 +933,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "geo", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000006"}, "query": {"geoWithin": {"path": "loc", "box": {"bottomLeft": {"type": "Point", "coordinates": [-0.5, -0.5]}, "topRight": {"type": "Point", "coordinates": [1.5, 1.5]}}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}]}, "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.geoWithin.circle-large
     title: "circle radius is in meters"
     source:
@@ -947,7 +947,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "geo", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000006"}, "query": {"geoWithin": {"path": "loc", "circle": {"center": {"type": "Point", "coordinates": [0.0, 0.0]}, "radius": 200000}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 4, "$searchScore": "$$golden"}]}, "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 4, "$searchScore": {"$$golden": true}}]}, "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
   - id: operators.geoWithin.circle-small
     title: "a smaller circle excludes points about 157 km away"
     source:
@@ -961,7 +961,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "geo", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000006"}, "query": {"geoWithin": {"path": "loc", "circle": {"center": {"type": "Point", "coordinates": [0.0, 0.0]}, "radius": 100000}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": "$$golden"}], "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": {"$$golden": true}}], "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.geoWithin.polygon
     title: "a polygon geometry"
     source:
@@ -975,7 +975,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "geo", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000006"}, "query": {"geoWithin": {"path": "loc", "geometry": {"type": "Polygon", "coordinates": [[[-2.0, -2.0], [2.0, -2.0], [2.0, 2.0], [-2.0, 2.0], [-2.0, -2.0]]]}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 4, "$searchScore": "$$golden"}]}, "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 4, "$searchScore": {"$$golden": true}}]}, "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
   - id: operators.geoWithin.multipolygon
     title: "a multipolygon geometry matches points in any polygon"
     source:
@@ -989,7 +989,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "geo", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000006"}, "query": {"geoWithin": {"path": "loc", "geometry": {"type": "MultiPolygon", "coordinates": [[[[-2.0, -2.0], [2.0, -2.0], [2.0, 2.0], [-2.0, 2.0], [-2.0, -2.0]]], [[[9.5, 9.5], [10.5, 9.5], [10.5, 10.5], [9.5, 10.5], [9.5, 9.5]]]]}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 3, "$searchScore": "$$golden"}, {"_id": 4, "$searchScore": "$$golden"}]}, "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "4"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 4, "$searchScore": {"$$golden": true}}]}, "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "4"}}}}, "ok": 1}
   - id: operators.geoWithin.not-geo
     title: "the path must be mapped as geo"
     source:
@@ -1240,7 +1240,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "geo", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000006"}, "query": {"geoShape": {"path": "shape", "relation": "intersects", "geometry": {"type": "Polygon", "coordinates": [[[-1.0, -1.0], [3.0, -1.0], [3.0, 3.0], [-1.0, 3.0], [-1.0, -1.0]]]}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}]}, "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.geoShape.within
     title: "within matches shapes fully inside the query geometry"
     source:
@@ -1252,7 +1252,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "geo", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000006"}, "query": {"geoShape": {"path": "shape", "relation": "within", "geometry": {"type": "Polygon", "coordinates": [[[-1.0, -1.0], [3.0, -1.0], [3.0, 3.0], [-1.0, 3.0], [-1.0, -1.0]]]}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}]}, "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}]}, "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.geoShape.disjoint
     title: "disjoint matches indexed shapes that do not touch; documents without a shape do not match"
     source:
@@ -1264,7 +1264,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "geo", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000006"}, "query": {"geoShape": {"path": "shape", "relation": "disjoint", "geometry": {"type": "Polygon", "coordinates": [[[-1.0, -1.0], [3.0, -1.0], [3.0, 3.0], [-1.0, 3.0], [-1.0, -1.0]]]}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 3, "$searchScore": "$$golden"}], "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 3, "$searchScore": {"$$golden": true}}], "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.geoShape.contains
     title: "contains matches shapes that contain the query geometry"
     source:
@@ -1276,7 +1276,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "geo", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000006"}, "query": {"geoShape": {"path": "shape", "relation": "contains", "geometry": {"type": "Point", "coordinates": [10.0, 10.0]}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 3, "$searchScore": "$$golden"}], "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 3, "$searchScore": {"$$golden": true}}], "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.geoShape.intersects-line
     title: "a line query geometry"
     source:
@@ -1288,7 +1288,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "geo", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000006"}, "query": {"geoShape": {"path": "shape", "relation": "intersects", "geometry": {"type": "LineString", "coordinates": [[-1.0, 1.0], [3.0, 1.0]]}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 2, "$searchScore": "$$golden"}], "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 2, "$searchScore": {"$$golden": true}}], "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.geoShape.geometry-collection
     title: "a geometry collection matches shapes that intersect any member"
     source:
@@ -1300,7 +1300,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "geo", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000006"}, "query": {"geoShape": {"path": "shape", "relation": "intersects", "geometry": {"type": "GeometryCollection", "geometries": [{"type": "Point", "coordinates": [10.0, 10.0]}, {"type": "Polygon", "coordinates": [[[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5], [-0.5, -0.5]]]}]}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 3, "$searchScore": "$$golden"}]}, "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}]}, "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
   - id: operators.geoShape.not-indexed-shapes
     title: "geoShape needs indexShapes true"
     source:
@@ -1455,7 +1455,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "geo", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000006"}, "query": {"near": {"path": "loc", "origin": {"type": "Point", "coordinates": [0.0, 0.0]}, "pivot": 100000}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 1.0}, {"_id": 2, "$searchScore": "$$golden"}, {"_id": 3, "$searchScore": "$$golden"}, {"_id": 4, "$searchScore": "$$golden"}]}, "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "4"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 1.0}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 4, "$searchScore": {"$$golden": true}}]}, "ns": "test.geo"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "4"}}}}, "ok": 1}
   - id: operators.near.geo-not-geo
     title: "a geo origin needs a geo mapping"
     source:
@@ -1490,7 +1490,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "vec", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000007"}, "query": {"knnBeta": {"path": "v", "vector": [1, 0, 0], "k": 2}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 4, "$searchScore": "$$golden"}]}, "ns": "test.vec"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 4, "$searchScore": {"$$golden": true}}]}, "ns": "test.vec"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.knnBeta.nearest-one
     title: "k 1 returns only the nearest"
     source:
@@ -1501,7 +1501,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "vec", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000007"}, "query": {"knnBeta": {"path": "v", "vector": [0, 0, 1], "k": 1}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 3, "$searchScore": "$$golden"}], "ns": "test.vec"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 3, "$searchScore": {"$$golden": true}}], "ns": "test.vec"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.knnBeta.filter
     title: "a filter restricts candidates before taking the k nearest"
     source:
@@ -1512,7 +1512,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "vec", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000007"}, "query": {"knnBeta": {"path": "v", "vector": [1, 0, 0], "k": 1, "filter": {"equals": {"path": "c", "value": "b"}}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 4, "$searchScore": "$$golden"}], "ns": "test.vec"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 4, "$searchScore": {"$$golden": true}}], "ns": "test.vec"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.knnBeta.filter-k-larger
     title: "with a filter, k larger than the filtered set returns the whole filtered set"
     source:
@@ -1523,7 +1523,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "vec", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000007"}, "query": {"knnBeta": {"path": "v", "vector": [1, 0, 0], "k": 3, "filter": {"equals": {"path": "c", "value": "b"}}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 2, "$searchScore": "$$golden"}, {"_id": 4, "$searchScore": "$$golden"}]}, "ns": "test.vec"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 4, "$searchScore": {"$$golden": true}}]}, "ns": "test.vec"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.knnBeta.not-knn-vector
     title: "the path must be mapped as knnVector"
     source:
@@ -1671,7 +1671,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "vec2", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000008"}, "query": {"vectorSearch": {"path": "vv", "queryVector": [1, 0, 0], "limit": 2, "numCandidates": 10}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 4, "$searchScore": "$$golden"}]}, "ns": "test.vec2"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 4, "$searchScore": {"$$golden": true}}]}, "ns": "test.vec2"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.vectorSearch.auto-num-candidates
     title: "numCandidates may be omitted"
     source:
@@ -1684,7 +1684,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "vec2", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000008"}, "query": {"vectorSearch": {"path": "vv", "queryVector": [1, 0, 0], "limit": 2}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 4, "$searchScore": "$$golden"}]}, "ns": "test.vec2"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 4, "$searchScore": {"$$golden": true}}]}, "ns": "test.vec2"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.vectorSearch.exact
     title: "exact vectorSearch returns the limit nearest"
     source:
@@ -1697,7 +1697,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "vec2", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000008"}, "query": {"vectorSearch": {"path": "vv", "queryVector": [1, 0, 0], "limit": 2, "exact": true}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": "$$golden"}, {"_id": 4, "$searchScore": "$$golden"}]}, "ns": "test.vec2"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 4, "$searchScore": {"$$golden": true}}]}, "ns": "test.vec2"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.vectorSearch.filter
     title: "an operator filter restricts candidates"
     source:
@@ -1710,7 +1710,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "vec2", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000008"}, "query": {"vectorSearch": {"path": "vv", "queryVector": [1, 0, 0], "limit": 1, "numCandidates": 10, "filter": {"equals": {"path": "c", "value": "b"}}}}}}
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 4, "$searchScore": "$$golden"}], "ns": "test.vec2"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 4, "$searchScore": {"$$golden": true}}], "ns": "test.vec2"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
   - id: operators.vectorSearch.not-vector
     title: "the path must be mapped as vector"
     source:

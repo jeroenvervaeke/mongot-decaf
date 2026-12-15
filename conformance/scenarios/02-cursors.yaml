@@ -188,7 +188,7 @@ scenarios:
       reply:
         cursor:
           id: {$numberLong: "0"}
-          nextBatch: $$golden            # order and $searchScore are BM25 results; ids are 1 and 2
+          nextBatch: {$$golden: true}            # order and $searchScore are BM25 results; ids are 1 and 2
           ns: test.movies
         vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}
         ok: 1
@@ -1061,7 +1061,7 @@ scenarios:
       send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 1}}, explain: {verbosity: queryPlanner}}
     expect:
       reply:
-        explain: $$golden                # plan shape and timings
+        explain: {$$golden: true}                # plan shape and timings
         ok: 1
 
 - id: cursors.explain.execution-stats-before-8-1
@@ -1088,7 +1088,7 @@ scenarios:
       send: {search: movies, $db: test, collectionUUID: *uMovies, query: {index: default, equals: {path: g, value: 1}}, explain: {verbosity: executionStats}}
     expect:
       reply:
-        explain: $$golden                # execution stats and timings
+        explain: {$$golden: true}                # execution stats and timings
         ok: 1
 
 - id: cursors.explain.execution-stats-8-1
@@ -1118,13 +1118,13 @@ scenarios:
           nextBatch: {$$unordered: [{_id: 1, $searchScore: 1.0}, {_id: 2, $searchScore: 1.0}]}
           ns: test.movies
         vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}
-        explain: $$golden                # execution stats and timings
+        explain: {$$golden: true}                # execution stats and timings
         ok: 1
   - mongod:
       expectReceived:
         match: {command: buildInfo, ns: admin}
         count: {$$gte: 1}
-        last: {buildInfo: true, $db: admin, $$rest: true}
+        last: {buildInfo: true, $db: admin}
 
 - id: cursors.explain.execution-stats-unknown-version
   title: When buildInfo fails at startup the version is unknown and executionStats populates the cursor
@@ -1147,7 +1147,7 @@ scenarios:
       reply:
         cursor: {id: {$numberLong: "0"}, nextBatch: [{_id: 5, $searchScore: 1.0}], ns: test.movies}
         vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}
-        explain: $$golden
+        explain: {$$golden: true}
         ok: 1
 
   # ---------------------------------------------------------------------------------------------
@@ -2426,9 +2426,9 @@ scenarios:
               # exact euclidean distance from [0,0]: 1 < 2 < 3, so the order is fixed; the score
               # value is Lucene's similarity function.
           nextBatch:
-          - {_id: 1, $vectorSearchScore: $$golden}
-          - {_id: 2, $vectorSearchScore: $$golden}
-          - {_id: 3, $vectorSearchScore: $$golden}
+          - {_id: 1, $vectorSearchScore: {$$golden: true}}
+          - {_id: 2, $vectorSearchScore: {$$golden: true}}
+          - {_id: 3, $vectorSearchScore: {$$golden: true}}
           ns: test.vecs
         ok: 1
 
@@ -2565,7 +2565,7 @@ scenarios:
       send: {vectorSearch: vecs, $db: test, collectionUUID: *uVecs, index: vidx, path: v, queryVector: [0.0, 0.0], exact: true, limit: 10, explain: {verbosity: queryPlanner}}
     expect:
       reply:
-        explain: $$golden
+        explain: {$$golden: true}
         ok: 1
 
 - id: cursors.vector.routed-from-another-shard
@@ -2623,9 +2623,9 @@ scenarios:
           $$partial:
             vectorSearch: vecs
             $db: test
-            collectionUUID: $$absent
+            collectionUUID: {$$absent: true}
             queryVector: {$binary: {base64: "JwAAAIA/AAAAAA==", subType: "09"}}           # 0x27 0x00 then float32 LE 1.0, 0.0
-        model: $$absent                  # no text was embedded
+        model: {$$absent: true}                  # no text was embedded
 
 - id: cursors.materialize.index-not-found
   title: materializeVectorSearch for an unknown index fails with code 27 IndexNotFound
