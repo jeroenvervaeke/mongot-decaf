@@ -35,6 +35,7 @@ pub mod grpc;
 pub mod matcher;
 pub mod mongot;
 pub mod namespace;
+pub mod pool;
 pub mod proxy;
 pub mod reference;
 pub mod render;

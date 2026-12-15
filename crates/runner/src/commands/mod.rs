@@ -61,6 +61,9 @@ pub struct Common {
     /// Leave a failed scenario's mongot container running, not only its volumes.
     #[arg(long)]
     keep_failed: bool,
+    /// How many independent replica sets run scenarios at once.
+    #[arg(long, default_value_t = 1)]
+    jobs: usize,
 }
 
 impl Cli {
@@ -71,6 +74,14 @@ impl Cli {
             Command::List(common) => list::run(&common),
         }
     }
+}
+
+/// The scenarios to run and how to start the environments.
+struct Prepared {
+    config: runner::pool::PoolConfig,
+    mongod_version: String,
+    scenarios: Vec<runner::scenario::Scenario>,
+    skipped: usize,
 }
 
 /// The resolved images and selection of a command.
@@ -108,6 +119,32 @@ impl Common {
                 seed: self.seed,
             },
             mongod_version,
+        })
+    }
+
+    /// Resolves the images and selects the scenarios.
+    fn prepare(&self) -> anyhow::Result<Prepared> {
+        let resolved = self.resolve()?;
+        let mut scenarios = Vec::new();
+        let mut skipped = 0;
+        for selected in runner::suite::select(&self.scenarios_dir(), &resolved.selection)? {
+            match selected {
+                runner::suite::Selected::Run(s) => scenarios.push(*s),
+                runner::suite::Selected::Skipped { .. } => skipped += 1,
+            }
+        }
+        Ok(Prepared {
+            config: runner::pool::PoolConfig {
+                prefix: self.run_prefix(),
+                mongod_image: resolved.mongod_image,
+                mongot_image: resolved.mongot_image,
+                conformance_dir: self.conformance.clone(),
+                timeout_factor: self.timeout_factor,
+                on_failure: self.on_failure(),
+            },
+            mongod_version: resolved.mongod_version,
+            scenarios,
+            skipped,
         })
     }
 

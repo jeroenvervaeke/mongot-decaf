@@ -1,10 +1,11 @@
+use std::collections::BTreeSet;
 use std::process::ExitCode;
 
 use clap::Args;
 use runner::executor::Outcome;
-use runner::goldens::ScenarioGoldens;
+use runner::goldens::{self, ScenarioGoldens};
+use runner::pool::{self, Mode, OnFailure, Report};
 use runner::scenario::Tag;
-use runner::suite::{Selected, Suite, select};
 
 use super::Common;
 use super::check::indent;
@@ -19,54 +20,51 @@ pub struct RecordArgs {
 /// directory, and writes the goldens when both runs pass and saw the same values.
 pub async fn run(args: RecordArgs) -> anyhow::Result<ExitCode> {
     let common = &args.common;
-    let resolved = common.resolve()?;
-    let selected = select(&common.scenarios_dir(), &resolved.selection)?;
-    let mut suite = Suite::start(
-        &common.run_prefix(),
-        &resolved.mongod_image,
-        &resolved.mongot_image,
-        &common.conformance,
-        common.timeout_factor,
-        common.on_failure(),
-    )
-    .await?;
-    let mut problems = 0_usize;
-    for item in selected {
-        let Selected::Run(scenario) = item else {
+    let mut prepared = common.prepare()?;
+    prepared.scenarios.retain(|s| s.has_tag(Tag::Golden));
+    println!(
+        "recording {} scenarios with {} jobs",
+        prepared.scenarios.len(),
+        common.jobs
+    );
+    let goldens_dir = common.conformance.join("goldens");
+    let mut running = pool::run(
+        &prepared.config,
+        common.jobs,
+        prepared.scenarios,
+        Mode::Record,
+        OnFailure::Continue,
+    );
+    let mut problems = Vec::new();
+    while let Some(report) = running.reports.recv().await {
+        let Report::Recorded { first, second } = report else {
             continue;
         };
-        if !scenario.has_tag(Tag::Golden) {
-            continue;
-        }
-        let first = suite.record(&scenario).await;
-        let second = suite.record(&scenario).await;
+        let id = first.id.clone();
         match (first.outcome, second.outcome) {
             (Outcome::Passed, Outcome::Passed) => {}
             (Outcome::Failed(f), _) | (_, Outcome::Failed(f)) => {
-                println!("FAIL {}\n  {}", scenario.id, indent(&f.to_string()));
-                problems += 1;
+                println!("FAIL {id}\n  {}", indent(&f.to_string()));
+                problems.push(id);
                 continue;
             }
         }
         let differences = differences(&first.goldens, &second.goldens);
         if differences.is_empty() {
-            suite.write_goldens(&scenario.id, &first.goldens)?;
-            println!(
-                "RECORDED {} ({} values)",
-                scenario.id,
-                first.goldens.values().map(|v| v.len()).sum::<usize>()
-            );
+            goldens::write(&goldens_dir, &id, &first.goldens)?;
+            let values: usize = first.goldens.values().map(|v| v.len()).sum();
+            println!("RECORDED {id} ({values} values)");
         } else {
-            println!(
-                "NONDETERMINISTIC {}\n  {}",
-                scenario.id,
-                differences.join("\n  ")
-            );
-            problems += 1;
+            println!("NONDETERMINISTIC {id}\n  {}", differences.join("\n  "));
+            problems.push(id);
         }
     }
-    suite.stop().await?;
-    Ok(if problems == 0 {
+    running.finish().await?;
+    problems.sort();
+    for id in &problems {
+        println!("  not recorded: {id}");
+    }
+    Ok(if problems.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -75,18 +73,17 @@ pub async fn run(args: RecordArgs) -> anyhow::Result<ExitCode> {
 
 /// Golden paths whose values differ between two runs.
 fn differences(a: &ScenarioGoldens, b: &ScenarioGoldens) -> Vec<String> {
-    let steps: std::collections::BTreeSet<usize> = a.keys().chain(b.keys()).copied().collect();
+    let steps: BTreeSet<usize> = a.keys().chain(b.keys()).copied().collect();
     let mut out = Vec::new();
     for step in steps {
         let (va, vb) = (a.get(&step), b.get(&step));
-        let paths: std::collections::BTreeSet<&String> = va
+        let paths: BTreeSet<&String> = va
             .into_iter()
             .flat_map(|v| v.keys())
             .chain(vb.into_iter().flat_map(|v| v.keys()))
             .collect();
         for path in paths {
-            let x = va.and_then(|v| v.get(path));
-            let y = vb.and_then(|v| v.get(path));
+            let (x, y) = (va.and_then(|v| v.get(path)), vb.and_then(|v| v.get(path)));
             if x != y {
                 out.push(format!("step {step} {path}: {x:?} vs {y:?}"));
             }

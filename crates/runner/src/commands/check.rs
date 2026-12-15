@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use clap::Args;
 use runner::executor::Outcome;
-use runner::suite::{Selected, Suite, select};
+use runner::pool::{self, Mode, OnFailure, Report};
 
 use super::Common;
 
@@ -11,67 +11,63 @@ use super::Common;
 pub struct CheckArgs {
     #[command(flatten)]
     common: Common,
-    /// Stop at the first failing scenario.
+    /// Stop starting scenarios after the first failure.
     #[arg(long)]
     fail_fast: bool,
 }
 
 pub async fn run(args: CheckArgs) -> anyhow::Result<ExitCode> {
     let common = &args.common;
-    let resolved = common.resolve()?;
-    let selected = select(&common.scenarios_dir(), &resolved.selection)?;
+    let prepared = common.prepare()?;
     println!(
-        "mongot {} | mongod {} ({}) | {} scenarios",
-        resolved.mongot_image,
-        resolved.mongod_version,
-        resolved.mongod_image,
-        selected.len()
+        "mongot {} | mongod {} ({}) | {} selected, {} skipped | {} jobs",
+        prepared.config.mongot_image,
+        prepared.mongod_version,
+        prepared.config.mongod_image,
+        prepared.scenarios.len(),
+        prepared.skipped,
+        common.jobs
     );
     let started = Instant::now();
-    let mut suite = Suite::start(
-        &common.run_prefix(),
-        &resolved.mongod_image,
-        &resolved.mongot_image,
-        &common.conformance,
-        common.timeout_factor,
-        common.on_failure(),
-    )
-    .await?;
-    let (mut passed, mut failed, mut skipped) = (Vec::new(), Vec::new(), 0_usize);
-    for item in selected {
-        let scenario = match item {
-            Selected::Run(s) => s,
-            Selected::Skipped { .. } => {
-                skipped += 1;
-                continue;
-            }
+    let on_failure = if args.fail_fast {
+        OnFailure::Stop
+    } else {
+        OnFailure::Continue
+    };
+    let mut running = pool::run(
+        &prepared.config,
+        common.jobs,
+        prepared.scenarios,
+        Mode::Check,
+        on_failure,
+    );
+    let (mut passed, mut failed) = (0_usize, Vec::new());
+    while let Some(report) = running.reports.recv().await {
+        let Report::Checked(result) = report else {
+            continue;
         };
-        let result = suite.check(&scenario).await?;
+        let seconds = result.duration.as_secs_f64();
         match result.outcome {
             Outcome::Passed => {
-                println!("PASS {} ({:.1}s)", result.id, result.duration.as_secs_f64());
-                passed.push(result.id);
+                println!("PASS {} ({seconds:.1}s)", result.id);
+                passed += 1;
             }
             Outcome::Failed(failure) => {
                 println!(
-                    "FAIL {} ({:.1}s)\n  {}",
+                    "FAIL {} ({seconds:.1}s)\n  {}",
                     result.id,
-                    result.duration.as_secs_f64(),
                     indent(&failure.to_string())
                 );
                 failed.push(result.id);
-                if args.fail_fast {
-                    break;
-                }
             }
         }
     }
-    suite.stop().await?;
+    running.finish().await?;
+    failed.sort();
     println!(
-        "\n{} passed, {} failed, {} skipped in {:.0}s",
-        passed.len(),
+        "\n{passed} passed, {} failed, {} skipped in {:.0}s",
         failed.len(),
-        skipped,
+        prepared.skipped,
         started.elapsed().as_secs_f64()
     );
     for id in &failed {
