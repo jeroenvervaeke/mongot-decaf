@@ -1354,7 +1354,6 @@ scenarios:
     expect:
       reply: {ok: 0, errmsg: "Field 'description' uses automated embeddings and cannot be used in filters. To filter on it, index the field you filter on with a non-autoEmbed type, such as a separate filter field."}
 
-
 - id: vector.autoembed.query.filter-on-auto-embed-field-materialized
   title: A filter on the autoEmbed source field fails the filter mapping check
   source:

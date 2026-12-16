@@ -12,8 +12,10 @@ use crate::scenario::{IndexSetup, Namespace};
 
 /// How long `start` waits for the gRPC port.
 const START_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long the `setup.indexes` shortcut waits for READY.
-const INDEX_READY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the `setup.indexes` shortcut waits for READY. An auto-embedding index can lose a race
+/// on its own lease version (`StaticLeaderLeaseManager.java`, "Fenced by a newer leader"), resync,
+/// and reach READY only after two more 30 s status refreshes.
+const INDEX_READY_TIMEOUT: Duration = Duration::from_secs(120);
 const CONFIG_FILE: &str = "config.yml";
 const PASSWORD_FILE: &str = "pwfile";
 /// How many views may stack on each other before the lookup gives up.
