@@ -131,7 +131,10 @@ where
                 return Ok(());
             }
             if let Some(delay) = action.delay {
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {}
+                    () = state.released.notified() => {}
+                }
             }
             match action.reply {
                 Some(reply) => {

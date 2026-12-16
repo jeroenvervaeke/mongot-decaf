@@ -12,6 +12,10 @@ const STEP_DOWN_SECS: i32 = 10;
 const STOP_TIMEOUT_SECS: &str = "60";
 /// The size of one filler document for oplog truncation.
 const FILLER_BYTES: usize = 4 * 1024 * 1024;
+/// CappedPositionLost.
+const CAPPED_POSITION_LOST: i32 = 136;
+/// A batched insert is one oplog entry of at most 32 MB (BSONObjectTooLarge, 10334 above it).
+const FILLER_BATCH: i64 = 5;
 /// Where filler documents go; dropped afterwards and by every reset.
 const FILLER_DB: &str = "conformance_filler";
 const ELECTION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -114,14 +118,17 @@ impl ReplicaSet {
         let filler = "x".repeat(FILLER_BYTES);
         let mut n: i64 = 0;
         while !self.oplog_starts_after(&newest).await? {
-            n += 1;
+            // Batched inserts and no wait for the secondaries: the members roll their oplogs
+            // as fast as their disks allow, and the check above reads every member's oplog.
+            let documents: Vec<Document> = (0..FILLER_BATCH)
+                .map(|_| {
+                    n += 1;
+                    doc! { "_id": n, "pad": &filler }
+                })
+                .collect();
             self.command(
                 FILLER_DB,
-                doc! {
-                    "insert": "filler",
-                    "documents": [{ "_id": n, "pad": &filler }],
-                    "writeConcern": { "w": 3 },
-                },
+                doc! { "insert": "filler", "documents": documents, "writeConcern": { "w": 1 } },
             )
             .await?;
         }
@@ -161,7 +168,19 @@ impl ReplicaSet {
             return Ok(false);
         };
         let command = doc! { "find": "oplog.rs", "sort": { "$natural": 1 }, "limit": 1, "projection": { "ts": 1 } };
-        for reply in self.command_on_all("local", &command).await? {
+        let replies = match self.command_on_all("local", &command).await {
+            // The oldest entry was deleted while the find read it: the oplog is still rolling.
+            Err(CommandError::Driver(e))
+                if matches!(
+                    *e.kind,
+                    mongodb::error::ErrorKind::Command(ref c) if c.code == CAPPED_POSITION_LOST
+                ) =>
+            {
+                return Ok(false);
+            }
+            other => other?,
+        };
+        for reply in replies {
             match first_ts(&reply) {
                 Some(Bson::Timestamp(oldest))
                     if (oldest.time, oldest.increment) > (limit.time, limit.increment) => {}

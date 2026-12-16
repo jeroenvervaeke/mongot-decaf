@@ -40,9 +40,6 @@ description: >-
 #   * setup.mongod.collections[].generate: generate N documents of a given size.
 #   * fault.delayThenReply: a fault with both delayMs and reply (wait, then answer with the reply).
 #   * renameCollection.dropTarget: pass dropTarget to renameCollection.
-#   * setup.mongot.config.internalOverrides.initialSync: set InitialSyncConfig fields that community
-#     config does not expose (enableParallelNaturalOrderScan, parallelPartitionCount,
-#     collectionScanTime), see config/provider/community/InitialSyncConfigMapper.java.
 # - `wait.until` is used with `mongod: expectReceived` and `http` steps as well as `client` steps,
 #   and `expectReceived` is used with `capture`; both read the format's rules as applying to any
 #   step.
@@ -2728,10 +2725,14 @@ scenarios:
       collections:
       - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, tag: seed}, {_id: 2, tag: seed}, {_id: 3, tag: seed}]}
   steps:
-      # needs-hook fault.delayThenReply
-  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, delayMs: 1500, reply: {ok: 0, code: 91, codeName: ShutdownInProgress, errmsg: "injected"}}}
+      # needs-hook fault.delayThenReply. The scan of 3 documents ends in its first batch and the
+      # initial-sync change stream reaches the high-water mark in its aggregate reply, so the
+      # fault goes on that aggregate: a getMore would only be the steady-state stream's.
+  - mongod: {fault: {match: {command: aggregate, ns: test.movies, pipeline0: $changeStream}, times: 1, delayMs: 1500, reply: {ok: 0, code: 91, codeName: ShutdownInProgress, errmsg: "injected"}}}
   - *create-dynamic
-  - *wait-scan-getmore
+  - wait:
+      until: {mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, pipeline0: $changeStream}, count: {$$gte: 1}}}}
+      timeoutMs: 30000
   - mongod: {insert: {ns: test.movies, docs: [{_id: 1001, tag: late}, {_id: 1002, tag: late}, {_id: 1003, tag: late}]}}
   - *wait-ready-after-backoff
   - mongod:
@@ -2799,14 +2800,18 @@ scenarios:
             # One document with a 7 MiB string field named payload.
         generate: {count: 1, doc: {tag: seed, payload: {$$fill: {char: "x", bytes: 7340032}}}}
   steps:
-  - mongod: {fault: {match: {command: aggregate, ns: test.movies, pipeline0: $changeStream}, times: 1, delayMs: 5000}}
+      # The update must fall between T0 and the scan's snapshot: the initial-sync change stream
+      # only applies events up to the scan's position (BufferlessChangeStreamApplier.java:221-222)
+      # and later events go to steady state, which splits large events. So the scan aggregate is
+      # held while the update runs.
+  - mongod: {fault: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, times: 1, delayMs: 5000}}
   - *create-dynamic
   - wait:
-      until: {mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, pipeline0: $changeStream}, count: 1}}}
+      until: {mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, count: 1}}}
       timeoutMs: 30000
       # The document grows to 14 MiB; the event carries the 7 MiB updateDescription plus the 14 MiB
       # updateLookup fullDocument. CommonReplicationConfig.java:85: no $changeStreamSplitLargeEvent
-      # in initial sync, so the server fails the getMore with 10334.
+      # in initial sync, so the server fails the change stream with 10334.
   - mongod: {update: {ns: test.movies, filter: {}, update: [$set: {copy: "$payload"}]}}
   - wait: {index: {ns: test.movies, name: default, status: BUILDING}, timeoutMs: 10000}
   - wait: {ms: 35000}         # crosses the 30 s resync backoff
@@ -2858,8 +2863,9 @@ scenarios:
     expect: {status: 200, text: {$$regex: "failedInitialSyncDueToNotablescan_total(\\{[^}]*\\})? [1-9]"}}
 
 - id: initial-sync.fault.notablescan-real
-  title: With notablescan set on the servers, a natural-order scan fails and the index is FAILED
+  title: With notablescan set on the servers the hinted natural-order scan still runs, but every filtered metadata read fails, so $listSearchIndexes answers CommandFailed
   source:
+  - src/main/java/com/xgen/mongot/server/command/management/aic/AicListSearchIndexesCommand.java
   - src/main/java/com/xgen/mongot/replication/mongodb/common/InitialSyncException.java
   tags: [replication, error, needs-hook]
   setup:
@@ -2869,14 +2875,33 @@ scenarios:
       collections:
       - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, tag: seed}]}
   steps:
-      # needs-hook mongod.adminCommand. Whether a $natural hint is rejected under notablescan with
-      # code 291 and a message containing "notablescan" depends on the server version.
+      # needs-hook mongod.adminCommand. 9.0.9 and 8.0.40 both run a {$natural: 1} hinted scan under
+      # notablescan, so the sync completes; the FAILED path of InitialSyncException.java:39 needs
+      # the injected 291 of initial-sync.fault.notablescan.
   - mongod: {adminCommand: {setParameter: 1, notablescan: true}}
   - *create-dynamic
-  - wait: {index: {ns: test.movies, name: default, status: FAILED}, timeoutMs: 30000}
-  - *list-failed-notablescan
+  - wait:
+      until:
+        client:
+          stream: q
+          method: search
+          send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {path: tag, query: seed}}, cursorOptions: {docsRequested: 1}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {nextBatch: {$$len: 1}}}}}}
+      timeoutMs: 30000
+  - mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, count: 1}}
+      # The catalog read filters on _id.collectionUuid, which the planner cannot answer without a
+      # collection scan; AicListSearchIndexesCommand.java:121-122 turns the metadata error into 125.
+  - client:
+      stream: m
+      method: manage
+      send: {manageSearchIndex: movies, collectionUUID: "c0ffee00-0000-4000-8000-000000000001", $db: test, userCommand: {$listSearchIndexes: {name: default}}}
+    expect:
+      reply:
+        ok: 0
+        code: 125
+        codeName: CommandFailed
+        errmsg: {$$regex: "(?s)error 291 \\(NoQueryExecutionPlans\\).*indexCatalog.*notablescan"}
   - mongod: {adminCommand: {setParameter: 1, notablescan: false}}
-
 - id: initial-sync.fault.no-query-plans-without-notablescan
   title: Code 291 without notablescan in the message resyncs after 30 s
   source:
@@ -3469,11 +3494,14 @@ scenarios:
       collections:
       - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: *docs300}
   steps:
-  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, delayMs: 15000}}
+      # The getMore is held until clearFaults, after the oplog no longer holds T0, however long
+      # rolling 990 MB takes. The sync client has no socket timeout (MongoClientBuilder.buildSyncClient).
+  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, delayMs: 600000}}
   - *create-dynamic
   - *wait-scan-getmore
   - mongod: {insert: {ns: test.movies, docs: [{_id: 1001, tag: late}, {_id: 1002, tag: late}, {_id: 1003, tag: late}]}}
   - mongod: {truncateOplogBefore: now}
+  - mongod: {clearFaults: true}
   - *wait-ready-after-backoff
   - mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, count: 2}}
   - *search-late
@@ -4150,229 +4178,34 @@ scenarios:
   # Parallel natural-order scan (not configurable in community)
   # ---------------------------------------------------------------------------------------------
 
-- id: initial-sync.parallel.planning-and-partitions
-  title: With parallel scan enabled a large collection is planned with collStats, a $sample and showRecordId finds, and scanned per partition
+- id: initial-sync.parallel.community-scans-sequentially
+  title: Community never plans a parallel scan, so a collection over 30 000 documents is scanned with one natural-order cursor
   source:
+  - src/main/java/com/xgen/mongot/config/provider/community/InitialSyncConfigMapper.java
+  - src/main/java/com/xgen/mongot/replication/mongodb/initialsync/config/InitialSyncConfig.java
   - src/main/java/com/xgen/mongot/replication/mongodb/initialsync/InitialSyncPartitionPlanner.java
-  - src/main/java/com/xgen/mongot/replication/mongodb/common/PartitionPlanningMongoClient.java
-  - src/main/java/com/xgen/mongot/replication/mongodb/common/CollectionSamplingMongoClient.java
-  - src/main/java/com/xgen/mongot/replication/mongodb/initialsync/ParallelCollectionScanner.java
-  tags: [protocol, replication, needs-hook]
+  tags: [protocol, replication]
   setup:
-    mongot:
-      flags: ["--internalListAllIndexesForTesting"]
-        # needs-hook: enableParallelNaturalOrderScan and parallelPartitionCount are not community
-        # config keys (InitialSyncConfigMapper passes Optional.empty()); the runner needs an
-        # internal override to set them.
-      config: {internalOverrides: {initialSync: {enableParallelNaturalOrderScan: true, parallelPartitionCount: 4}}}
+    mongot: {flags: ["--internalListAllIndexesForTesting"]}
     mongod:
       topology: replicaSet
       collections:
-          # needs-hook setup.mongod.collections[].generate: at least 30 000 documents
-          # (InitialSyncPartitionPlanner MIN_DOCUMENT_COUNT).
+          # Above InitialSyncPartitionPlanner's MIN_DOCUMENT_COUNT of 30 000, so only the setting
+          # keeps planning off: InitialSyncConfigMapper.java:29-37 passes Optional.empty() for
+          # enableParallelNaturalOrderScan, which defaults to false (InitialSyncConfig.java:196).
       - ns: test.movies
         uuid: "c0ffee00-0000-4000-8000-000000000001"
         generate: {count: 40000, doc: {tag: seed}}
   steps:
   - *create-dynamic
   - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 120000}
-  - mongod: {expectReceived: {match: {command: collStats, ns: test.movies}, count: {$$gte: 1}, last: {collStats: movies}}}
-  - mongod:
-      expectReceived:
-        match: {command: find, ns: test.movies, hint: {$natural: 1}}
-        count: 1
-        last:
-          find: movies
-          hint: {$natural: 1}
-          limit: 1
-          readConcern: {level: majority, afterClusterTime: {$$type: timestamp}}
-          $_requestResumeToken: true
-  - mongod:
-      expectReceived:
-        match: {command: aggregate, ns: test.movies, pipeline0: $sample}
-        count: {$$gte: 1}
-        last:
-          aggregate: movies
-          cursor: {batchSize: 1000.0}
-          pipeline: [$sample: {size: 1000}, $project: {_id: 1}]
-          readConcern: {level: majority}
-          maxTimeMS: {$numberLong: "30000"}
-  - mongod:
-      expectReceived:
-        match: {command: find, ns: test.movies, showRecordId: true}
-        count: {$$gte: 1}
-        last:
-          find: movies
-          projection: {_id: {$literal: 1}}
-          filter: {_id: {$in: {$$type: array}}}
-          limit: 1000
-          batchSize: 1000
-          readConcern: {level: majority, afterClusterTime: {$$type: timestamp}}
-          showRecordId: true
-      # Four partitions: the first has no $_startAt in its first window, the other three start at
-      # their lower bound (ParallelCollectionScanner.java:222).
-  - mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, count: 4}}
-  - mongod:
-      expectReceived:
-        match: {command: aggregate, ns: test.movies, hint: {$natural: 1}, $_startAt: {$$type: object}}
-        count: 3
-        last: {$$partial: {$_startAt: {$recordId: {$$type: long}, $initialSyncId: {$$type: binData}}}}
-  - http: {get: /metrics, port: metrics}
-    expect: {status: 200, text: {$$regex: "partitionPlanningOutcome_total\\{[^}]*outcome="}}
-
-- id: initial-sync.parallel.small-collection-sequential
-  title: With parallel scan enabled a collection under 30 000 documents is scanned sequentially
-  source:
-  - src/main/java/com/xgen/mongot/replication/mongodb/initialsync/InitialSyncPartitionPlanner.java
-  tags: [replication, needs-hook]
-  setup:
-    mongot:
-      flags: ["--internalListAllIndexesForTesting"]
-      config: {internalOverrides: {initialSync: {enableParallelNaturalOrderScan: true}}}           # needs-hook, see above
-    mongod:
-      topology: replicaSet
-      collections:
-      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: *docs300}
-  steps:
-  - *create-dynamic
-  - *wait-ready
+  - mongod: {expectReceived: {match: {command: collStats, ns: test.movies}, count: 0}}
   - mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, pipeline0: $sample}, count: 0}}
   - mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, count: 1}}
-  - http: {get: /metrics, port: metrics}
-    expect: {status: 200, text: {$$regex: "partitionPlanningOutcome_total\\{[^}]*outcome=\"TOO_FEW_DOCUMENTS\""}}
-  - *count-300
-
-- id: initial-sync.parallel.sample-failure-falls-back
-  title: A failing $sample makes planning fall back to a sequential scan
-  source:
-  - src/main/java/com/xgen/mongot/replication/mongodb/initialsync/InitialSyncPartitionPlanner.java
-  tags: [replication, fault, error, needs-hook]
-  setup:
-    mongot:
-      flags: ["--internalListAllIndexesForTesting"]
-      config: {internalOverrides: {initialSync: {enableParallelNaturalOrderScan: true}}}           # needs-hook
-    mongod:
-      topology: replicaSet
-      collections:
-      - ns: test.movies
-        uuid: "c0ffee00-0000-4000-8000-000000000001"
-        generate: {count: 40000, doc: {tag: seed}}           # needs-hook
-  steps:
-  - mongod: {fault: {match: {command: aggregate, ns: test.movies, pipeline0: $sample}, times: always, reply: {ok: 0, code: 2, codeName: BadValue, errmsg: "injected"}}}
-  - *create-dynamic
-  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 120000}
-  - mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, count: 1}}
-  - http: {get: /metrics, port: metrics}
-    expect: {status: 200, text: {$$regex: "partitionPlanningOutcome_total\\{[^}]*outcome=\"(SAMPLE_UNAVAILABLE|PLANNING_FAILED)\""}}
-
-- id: initial-sync.parallel.resume-requires-parallel
-  title: A committed parallel plan cannot be resumed when parallel scan is turned off, and the index resyncs
-  source:
-  - src/main/java/com/xgen/mongot/replication/mongodb/initialsync/BufferlessInitialSyncManager.java
-  tags: [replication, restart, fault, slow, needs-hook]
-  setup:
-    mongot:
-      flags: ["--internalListAllIndexesForTesting"]
-      config:
-        durability: {commitIntervalMs: 200}
-        internalOverrides: {initialSync: {enableParallelNaturalOrderScan: true}}         # needs-hook
-    mongod:
-      topology: replicaSet
-      collections:
-      - ns: test.movies
-        uuid: "c0ffee00-0000-4000-8000-000000000001"
-        generate: {count: 40000, doc: {tag: seed}}           # needs-hook
-  steps:
-  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: always, delayMs: 3000}}
-  - *create-dynamic
-  - *wait-scan-getmore
-  - *wait-commit
-  - mongod: {clearFaults: true}         # needs-hook
-      # BufferlessInitialSyncManager.java:266: "cannot resume a parallel natural-order collection
-      # scan" is REQUIRES_RESYNC; the next attempt is a fresh sequential scan.
-  - mongot: {restartWithConfig: {internalOverrides: {initialSync: {enableParallelNaturalOrderScan: false}}}}               # needs-hook
-  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 120000}
-  - mongod:
-      expectReceived:
-        match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}
-        count: {$$gte: 5}
-        last: {$$partial: {$_startAt: {$$absent: true}}}
-
-- id: initial-sync.parallel.kill-and-resume
-  title: A parallel scan killed mid-way resumes every unfinished partition from its own record id
-  source:
-  - src/main/java/com/xgen/mongot/replication/mongodb/initialsync/ParallelCollectionScanner.java
-  - src/main/java/com/xgen/mongot/replication/mongodb/initialsync/BufferlessInitialSyncManager.java
-  tags: [replication, restart, fault, needs-hook]
-  setup:
-    mongot:
-      flags: ["--internalListAllIndexesForTesting"]
-      config:
-        durability: {commitIntervalMs: 200}
-        internalOverrides: {initialSync: {enableParallelNaturalOrderScan: true, parallelPartitionCount: 4}}         # needs-hook
-    mongod:
-      topology: replicaSet
-      collections:
-      - ns: test.movies
-        uuid: "c0ffee00-0000-4000-8000-000000000001"
-        generate: {count: 40000, doc: {tag: seed}}           # needs-hook
-  steps:
-  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 4, delayMs: 8000}}
-  - *create-dynamic
-  - *wait-scan-getmore
-  - *wait-commit
-  - mongot: kill
-  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 120000}
-      # After the restart every partition resumes with $_startAt; no new planning happens.
-  - mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, pipeline0: $sample}, count: {$$gte: 1}}}
-  - mongod:
-      expectReceived:
-        match: {command: aggregate, ns: test.movies, hint: {$natural: 1}, $_startAt: {$$type: object}}
-        count: {$$gte: 7}
-        last: {$$partial: {$_startAt: {$recordId: {$$type: long}, $initialSyncId: {$$type: binData}}}}
-  - wait:
-      until:
-        client:
-          stream: q
-          method: search
-          send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {path: tag, query: seed}}, cursorOptions: {docsRequested: 1}}
-        expect: {reply: {$$partial: {cursor: {$$partial: {nextBatch: {$$len: 1}}}}}}
-      timeoutMs: 10000
 
   # ---------------------------------------------------------------------------------------------
   # Long-window behaviour (hard-coded 5 minute windows)
   # ---------------------------------------------------------------------------------------------
-
-- id: initial-sync.window.scan-window-ends-and-resumes
-  title: A scan longer than collectionScanTime is split into windows that resume from the scan token
-  source:
-  - src/main/java/com/xgen/mongot/replication/mongodb/initialsync/BufferlessCollectionScanner.java
-  - src/main/java/com/xgen/mongot/replication/mongodb/initialsync/config/InitialSyncConfig.java
-  tags: [protocol, replication, fault, slow, needs-hook]
-  setup:
-    mongot:
-      flags: ["--internalListAllIndexesForTesting"]
-        # needs-hook: collectionScanTime is fixed at 5 minutes in community (InitialSyncConfig.java:106).
-      config: {internalOverrides: {initialSync: {collectionScanTime: 2000}}}
-    mongod:
-      topology: replicaSet
-      collections:
-      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: *docs300}
-  steps:
-  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, delayMs: 4000}}
-  - *create-dynamic
-  - *wait-ready
-      # The first window ends with the cursor open: killCursors, a change stream pass, then a
-      # second scan aggregate with $_startAt.
-  - mongod: {expectReceived: {match: {command: killCursors, ns: test.movies}, count: {$$gte: 2}}}
-  - mongod:
-      expectReceived:
-        match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}
-        count: 2
-        last: {$$partial: {$_startAt: {$recordId: {$$type: long}, $initialSyncId: {$$type: binData}}}}
-  - mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, pipeline0: $changeStream, pipeline: [$changeStream: {$$partial: {startAtOperationTime: {$$type: timestamp}}}, $$rest: true]}, count: 1}}
-  - mongod: {expectReceived: {match: {command: replSetGetStatus}, count: {$$gte: 2}}}
-  - *count-300
 
 - id: initial-sync.window.scan-window-real-five-minutes
   title: Without overrides a scan held open past 5 minutes is split into a second window

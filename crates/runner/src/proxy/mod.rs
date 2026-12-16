@@ -37,6 +37,8 @@ struct State {
     /// that replaces it in `hello` replies.
     host_map: Mutex<Vec<(String, String)>>,
     faults: Mutex<Vec<FaultRule>>,
+    /// Wakes the requests a fault is still delaying, when the faults are cleared.
+    released: tokio::sync::Notify,
     recording: Mutex<Vec<Recorded>>,
     marks: Mutex<HashMap<String, u64>>,
     next_seq: AtomicU64,
@@ -69,6 +71,7 @@ impl Proxy {
             upstreams: Mutex::new(upstreams),
             host_map: Mutex::new(Vec::new()),
             faults: Mutex::new(Vec::new()),
+            released: tokio::sync::Notify::new(),
             recording: Mutex::new(Vec::new()),
             marks: Mutex::new(HashMap::new()),
             next_seq: AtomicU64::new(0),
@@ -129,8 +132,11 @@ impl Proxy {
         lock(&self.state.faults).push(rule);
     }
 
+    /// Removes every armed fault and ends the delays of requests faults are holding, which then
+    /// get their fault reply or go to the member.
     pub fn clear_faults(&self) {
         lock(&self.state.faults).clear();
+        self.state.released.notify_waiters();
     }
 
     /// Names the current point of the recording.

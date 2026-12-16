@@ -54,7 +54,9 @@ impl Run<'_, '_> {
             MongotStep::ReplaceDataDir(name) => self.replace_data_dir(name).await?,
             MongotStep::RestartWithConfig(overlay) => {
                 self.stop_mongot().await?;
-                self.config = self.render_config(Some(overlay.clone()))?;
+                let overlay = crate::render::resolve_yaml_refs(overlay.clone(), &self.captures)
+                    .map_err(|e| StepFailure::scenario(e.to_string()))?;
+                self.config = self.render_config(Some(overlay))?;
                 self.write_conformance_files().await?;
                 self.start_mongot(&[]).await?;
             }

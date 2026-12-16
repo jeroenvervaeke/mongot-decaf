@@ -63,6 +63,51 @@ pub fn render_op(op: &Operator, captures: &Captures) -> Result<Bson, RenderError
     }
 }
 
+/// A YAML value, such as a mongot config overlay, with every `{$$ref: name}` mapping replaced
+/// by the captured value. Config files take plain values, so a capture is written in relaxed
+/// Extended JSON form: strings, numbers and booleans stay as they are.
+pub fn resolve_yaml_refs(
+    value: serde_norway::Value,
+    captures: &Captures,
+) -> Result<serde_norway::Value, ResolveError> {
+    use serde_norway::Value;
+    match value {
+        Value::Mapping(mapping) => {
+            if let (1, Some(Value::String(name))) = (mapping.len(), mapping.get("$$ref")) {
+                let captured = captures.get(name)?.clone().into_relaxed_extjson();
+                return Ok(serde_norway::to_value(captured)?);
+            }
+            mapping
+                .into_iter()
+                .map(|(k, v)| Ok((k, resolve_yaml_refs(v, captures)?)))
+                .collect::<Result<_, ResolveError>>()
+                .map(Value::Mapping)
+        }
+        Value::Sequence(items) => items
+            .into_iter()
+            .map(|v| resolve_yaml_refs(v, captures))
+            .collect::<Result<_, _>>()
+            .map(Value::Sequence),
+        Value::Tagged(tagged) => {
+            let serde_norway::value::TaggedValue { tag, value } = *tagged;
+            Ok(Value::Tagged(Box::new(serde_norway::value::TaggedValue {
+                tag,
+                value: resolve_yaml_refs(value, captures)?,
+            })))
+        }
+        other @ (Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)) => Ok(other),
+    }
+}
+
+/// A `$$ref` in a YAML value that cannot be resolved.
+#[derive(Debug, thiserror::Error)]
+pub enum ResolveError {
+    #[error(transparent)]
+    UnknownCapture(#[from] UnknownCapture),
+    #[error("the captured value cannot be written as YAML: {0}")]
+    Yaml(#[from] serde_norway::Error),
+}
+
 fn render_entries(
     entries: &[(String, Template)],
     captures: &Captures,
@@ -79,6 +124,18 @@ mod tests {
 
     fn template(src: &str) -> Template {
         Template::from_yaml(&serde_norway::from_str(src).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn yaml_refs_become_the_captured_values() {
+        let mut captures = Captures::default();
+        captures.insert("id".to_owned(), Bson::String("6b21".to_owned()));
+        let overlay = serde_norway::from_str("{a: {ids: [{$$ref: id}], keep: 1}}").unwrap();
+        let resolved = resolve_yaml_refs(overlay, &captures).unwrap();
+        assert_eq!(
+            resolved,
+            serde_norway::from_str::<serde_norway::Value>("{a: {ids: ['6b21'], keep: 1}}").unwrap()
+        );
     }
 
     #[test]

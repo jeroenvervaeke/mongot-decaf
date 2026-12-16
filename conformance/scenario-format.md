@@ -427,7 +427,7 @@ steps:
   - mongod: { stopMember: primary }     # primary | secondary | all; real process stop
   - mongod: { startMember: all }
   - mongod: { restartMember: primary }
-  - mongod: { clearFaults: true }       # removes every armed fault, including times: always
+  - mongod: { clearFaults: true }       # removes every armed fault, including times: always, and ends the delay of requests a fault holds
   - mongod: { mark: afterRestart }      # names a point in the proxy recording
   - mongod:
       expectReceived:
