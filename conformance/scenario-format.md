@@ -177,7 +177,8 @@ body with the matching rules below.
 - mongot: restart          # graceful stop (SIGTERM), start with the same data directory
 - mongot: kill             # SIGKILL, then start with the same data directory
 - mongot: stop
-- mongot: start
+- mongot: start            # returns once the gRPC port completes an HTTP/2 handshake
+- mongot: { start: { noWait: true } }   # returns once the container runs; extraArgs and noConfig also go here
 - mongot: { startExpectFailure: { exitCode: { $$ne: 0 }, stderr: { $$contains: "..." } } }
 - mongot: { replaceDataDir: upgrade/java-reference-default-on-test-movies }   # unpacks fixtures/<name>.tar.zst into the data volume, restores its catalog export and rolls the oplog over; a running mongot is restarted, a stopped one stays stopped
 ```

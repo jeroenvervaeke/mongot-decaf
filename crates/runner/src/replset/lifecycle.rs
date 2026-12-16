@@ -209,7 +209,7 @@ async fn start_member(
         None => (String::new(), ""),
     };
     let script = format!(
-        "{write_certs}printf %s {KEY_FILE} > /tmp/keyfile && chmod 400 /tmp/keyfile && exec mongod --replSet {SET_NAME} \
+        "{write_certs}rm -f /tmp/keyfile && printf %s {KEY_FILE} > /tmp/keyfile && chmod 400 /tmp/keyfile && exec mongod --replSet {SET_NAME} \
          --bind_ip_all --port {MONGOD_PORT} --keyFile /tmp/keyfile --oplogSize {OPLOG_SIZE_MB} \
          --wiredTigerCacheSizeGB {CACHE_SIZE_GB}{tls_options}"
     );

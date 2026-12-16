@@ -32,6 +32,15 @@ pub(super) struct IndexTarget {
 const OWNER_ONLY: u32 = 0o600;
 pub(super) const WORLD_READABLE: u32 = 0o644;
 
+/// What a start waits for before the next step runs.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Readiness {
+    /// The container runs.
+    Running,
+    /// The gRPC port completes an HTTP/2 handshake.
+    GrpcHandshake,
+}
+
 impl Run<'_, '_> {
     pub(super) async fn setup(&mut self) -> Result<(), StepFailure> {
         let setup = &self.scenario.setup;
@@ -215,16 +224,26 @@ impl Run<'_, '_> {
     /// Starts mongot with the current config and flags, plus `extra` arguments, and waits until
     /// its gRPC port completes an HTTP/2 handshake.
     pub(super) async fn start_mongot(&mut self, extra: &[String]) -> Result<(), StepFailure> {
+        let args = self.mongot_args(extra);
+        self.start_with_args(args, Readiness::GrpcHandshake).await
+    }
+
+    /// The arguments for a start with the current config and flags, plus `extra`.
+    pub(super) fn mongot_args(&self, extra: &[String]) -> Vec<String> {
         let mut args = vec![
             "--config".to_owned(),
             format!("{}/{CONFIG_FILE}", mongot::CONFORMANCE_DIR),
         ];
         args.extend(self.flags.iter().cloned());
         args.extend(extra.iter().cloned());
-        self.start_with_args(args).await
+        args
     }
 
-    pub(super) async fn start_with_args(&mut self, args: Vec<String>) -> Result<(), StepFailure> {
+    pub(super) async fn start_with_args(
+        &mut self,
+        args: Vec<String>,
+        readiness: Readiness,
+    ) -> Result<(), StepFailure> {
         self.streams.clear();
         let mongot = self.mongot_mut()?;
         mongot.set_args(args);
@@ -237,6 +256,10 @@ impl Run<'_, '_> {
             address.clone(),
             Duration::from_secs(120),
         ));
+        match readiness {
+            Readiness::Running => return Ok(()),
+            Readiness::GrpcHandshake => {}
+        }
         let deadline = tokio::time::Instant::now() + START_TIMEOUT;
         loop {
             let ready = if self.grpc_uses_tls() {

@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use bson::{Bson, Document, doc};
 
+use super::setup::Readiness;
 use super::{Run, StepFailure};
 use crate::matcher::{GoldenMode, Matcher, Path};
 use crate::mongot::CONFORMANCE_DIR;
@@ -71,21 +72,22 @@ impl Run<'_, '_> {
     }
 
     async fn start(&mut self, options: &StartOptions) -> Result<(), StepFailure> {
-        if options.no_config {
-            let placeholders = self.placeholders();
-            let args = options
-                .extra_args
-                .iter()
-                .map(|a| placeholders.fill(a))
-                .collect();
-            return self.start_with_args(args).await;
-        }
+        let readiness = if options.no_wait {
+            Readiness::Running
+        } else {
+            Readiness::GrpcHandshake
+        };
         let extra: Vec<String> = options
             .extra_args
             .iter()
             .map(|a| self.placeholders().fill(a))
             .collect();
-        self.start_mongot(&extra).await
+        let args = if options.no_config {
+            extra
+        } else {
+            self.mongot_args(&extra)
+        };
+        self.start_with_args(args, readiness).await
     }
 
     async fn expect_exit(&mut self, expect: &ExpectExit) -> Result<Document, StepFailure> {

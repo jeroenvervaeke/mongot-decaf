@@ -432,6 +432,9 @@ pub struct StartOptions {
     /// Start without `--config`.
     #[serde(default)]
     pub no_config: bool,
+    /// Return once the container runs, without waiting for the gRPC port.
+    #[serde(default)]
+    pub no_wait: bool,
 }
 
 /// Waits for mongot to exit.

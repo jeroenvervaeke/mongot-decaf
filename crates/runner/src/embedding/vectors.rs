@@ -25,6 +25,7 @@ pub(super) fn respond(
         .get("output_dtype")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("float");
+    let encoding = Encoding::of(request)?;
     let mut data = Vec::new();
     let mut tokens = 0;
     for input in inputs {
@@ -40,7 +41,7 @@ pub(super) fn respond(
             .unwrap_or_else(|| hash_vector(text, dimensions));
         data.push(serde_json::json!({
             "object": "embedding",
-            "embedding": encode(&vector, dtype)?,
+            "embedding": encode(&vector, dtype, encoding)?,
             "index": data.len(),
         }));
     }
@@ -68,19 +69,65 @@ pub fn hash_vector(text: &str, dimensions: usize) -> Vec<f64> {
     vector
 }
 
-fn encode(vector: &[f64], dtype: &str) -> Result<serde_json::Value, String> {
-    match dtype {
-        "float" => Ok(serde_json::json!(vector)),
-        "int8" => Ok(serde_json::json!(
+/// How the response carries each vector, from the request's `encoding_format`.
+#[derive(Debug, Clone, Copy)]
+enum Encoding {
+    /// A JSON array of numbers, Voyage's default.
+    Json,
+    /// Little-endian bytes in base64, which mongot always asks for
+    /// (`VoyageApiSchema.java:27`, decoded at `:250-275`).
+    Base64,
+}
+
+impl Encoding {
+    fn of(request: &serde_json::Value) -> Result<Self, String> {
+        match request.get("encoding_format") {
+            None | Some(serde_json::Value::Null) => Ok(Self::Json),
+            Some(serde_json::Value::String(s)) if s == "base64" => Ok(Self::Base64),
+            Some(other) => Err(format!(
+                "encoding_format {other} is not supported by the fake provider"
+            )),
+        }
+    }
+}
+
+fn encode(vector: &[f64], dtype: &str, encoding: Encoding) -> Result<serde_json::Value, String> {
+    use base64::Engine;
+    let base64 = |bytes: Vec<u8>| {
+        serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(bytes))
+    };
+    match (dtype, encoding) {
+        ("float", Encoding::Json) => Ok(serde_json::json!(vector)),
+        ("float", Encoding::Base64) => Ok(base64(
             vector
                 .iter()
-                .map(|x| quantize(*x))
-                .collect::<Result<Vec<i8>, String>>()?
+                .map(|x| to_f32(*x).map(f32::to_le_bytes))
+                .collect::<Result<Vec<_>, String>>()?
+                .concat(),
         )),
-        other => Err(format!(
+        ("int8", Encoding::Json) => Ok(serde_json::json!(int8(vector)?)),
+        ("int8", Encoding::Base64) => Ok(base64(
+            int8(vector)?
+                .iter()
+                .map(|b| b.to_le_bytes())
+                .collect::<Vec<_>>()
+                .concat(),
+        )),
+        (other, _) => Err(format!(
             "output_dtype {other} is not supported by the fake provider"
         )),
     }
+}
+
+fn int8(vector: &[f64]) -> Result<Vec<i8>, String> {
+    vector.iter().map(|x| quantize(*x)).collect()
+}
+
+/// A component as the float32 Voyage sends.
+fn to_f32(x: f64) -> Result<f32, String> {
+    format!("{x}")
+        .parse::<f32>()
+        .map_err(|e| format!("{x} is not a float32: {e}"))
 }
 
 /// A component in [-1, 1] as int8, the way Voyage scales its int8 output.
@@ -94,6 +141,13 @@ fn quantize(x: f64) -> Result<i8, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base64_floats_are_little_endian_float32() {
+        let encoded = encode(&[1.0, -0.5], "float", Encoding::Base64).unwrap();
+        // 1.0f32 = 00 00 80 3f, -0.5f32 = 00 00 00 bf
+        assert_eq!(encoded, serde_json::json!("AACAPwAAAL8="));
+    }
 
     #[test]
     fn hash_vectors_have_unit_length_and_are_stable() {
