@@ -664,12 +664,14 @@ scenarios:
       name: default
       type: search
       definition: {mappings: {dynamic: false, fields: {f: {type: "string"}}}}
+  # Without a token mapping the value is split: one word gives one token and no match, two words
+  # give two tokens and the error (AnalyzedText.java:77-80).
   steps:
-  - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {equals: {path: "f", value: "x"}}}}       # src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java:122
+  - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {equals: {path: "f", value: "x y"}}}}       # src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java:122
     expect: {reply: {ok: 0, errmsg: "Path 'f' needs to be indexed as token"}}
-  - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {in: {path: "f", value: ["x"]}}}}       # src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java:243
+  - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {in: {path: "f", value: ["x y"]}}}}       # src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java:243
     expect: {reply: {ok: 0, errmsg: "Path 'f' needs to be indexed as token"}}
-  - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {range: {path: "f", gt: "a"}}}}       # src/main/java/com/xgen/mongot/index/lucene/query/StringRangeQueryFactory.java:76
+  - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {range: {path: "f", gt: "a b"}}}}       # src/main/java/com/xgen/mongot/index/lucene/query/StringRangeQueryFactory.java:76
     expect: {reply: {ok: 0, errmsg: "Path 'f' needs to be indexed as token"}}
 
 - id: analyzers.normalizer.string-and-token
