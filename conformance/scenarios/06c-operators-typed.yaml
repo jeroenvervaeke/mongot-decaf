@@ -1045,21 +1045,21 @@ scenarios:
         expect:
           reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
   - id: operators.range.string-not-token
-    title: "string range on a field not indexed as token matches nothing"
+    title: "string range on a field not indexed as token is a query error"
     source:
       - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
       - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
       - src/main/java/com/xgen/mongot/index/query/points/Point.java
       - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
-    tags: [protocol]
+    tags: [error]
     setup: *typed
     steps:
-      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "s", "gte": "a"}}}}
-        # The range reads the $token field (StringRangeQueryFactory.java:37), which `s` does not
-        # have. "needs to be indexed as token" (:76) only follows a token normalizer that does not
-        # give exactly one token (AnalyzedText.java:70-84); the keyword-based normalizers always do.
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "s", "gte": "gamma delta"}}}}
+        # `s` has no token mapping, so the normalizer of StringRangeQueryFactory.java:38 splits the
+        # bound; a bound of two words gives two tokens and the error (AnalyzedText.java:77-80).
+        # A one-word bound gives one token and an empty result.
         expect:
-          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+          reply: {"ok": 0, "errmsg": "Path 's' needs to be indexed as token"}  # src/main/java/com/xgen/mongot/index/lucene/query/StringRangeQueryFactory.java:76
 
   - id: operators.range.no-bounds
     title: "range needs at least one bound"

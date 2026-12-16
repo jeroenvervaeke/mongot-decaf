@@ -140,7 +140,9 @@ scenarios:
       - client:
           stream: s1
           method: search
-          send: { <<: *items_env, query: { equals: { path: genre, value: fruit } } }
+          send: { <<: *items_env, query: { equals: { path: genre, value: "red fruit" } } }
+        # Without a token mapping the value is split; two words give two tokens and the error
+        # (AnalyzedText.java:77-80). A one-word value gives one token and an empty result.
         expect:
           reply: { ok: 0, errmsg: "Path 'genre' needs to be indexed as token" }   # index/lucene/query/EqualsQueryFactory.java:122
 
@@ -471,7 +473,7 @@ scenarios:
             ok: 1
 
   - id: query.typeset.error.undefined-reference
-    title: Referencing an undefined typeSet is rejected when the index is created
+    title: An index that references an undefined typeSet is accepted and then FAILED
     source:
       - src/main/java/com/xgen/mongot/index/definition/SearchIndexDefinition.java
       - src/main/java/com/xgen/mongot/server/command/management/aic/AicCreateSearchIndexesCommand.java
@@ -487,10 +489,15 @@ scenarios:
             $db: test
             collectionUUID: { $uuid: "c0ffee07-0000-4000-8000-000000000001" }
             userCommand: { createSearchIndexes: items, indexes: [ { name: default, definition: { mappings: { dynamic: { typeSet: nope } } } } ] }
+        # The create command does not parse the full definition; the config manager does, and the
+        # index goes FAILED with the parse error (SearchIndexDefinition.java:339, 896-899).
         expect:
-          # Create-time definition errors come back without a code (see 03-index-management.yaml). This
-          # check throws without a field path, so how the command parser prefixes it is not pinned.
-          reply: { ok: 0, errmsg: { $$contains: "Invalid typeSets defined in index definition: [nope]" } }   # index/definition/SearchIndexDefinition.java:898
+          reply: { ok: 1, indexesCreated: [ { name: default, id: { $$type: string } } ] }
+      - wait:
+          until:
+            client: { stream: m, method: manage, send: { manageSearchIndex: items, $db: test, collectionUUID: { $uuid: "c0ffee07-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: { name: default } } } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { status: FAILED, queryable: false, statusDetail: [ { $$partial: { mainIndex: { $$partial: { message: "Invalid definition: Invalid typeSets defined in index definition: [nope]" } } } } ] } } ] } } } } }
+          timeoutMs: 60000
 
   # ---------------------------------------------------------------------------------------------
   # Numeric and date encodings
