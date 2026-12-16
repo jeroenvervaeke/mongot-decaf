@@ -19,6 +19,10 @@ const FILLER_BATCH: i64 = 5;
 /// Where filler documents go; dropped afterwards and by every reset.
 const FILLER_DB: &str = "conformance_filler";
 const ELECTION_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long one filler batch waits for every running member to write it.
+const FILLER_WTIMEOUT_MS: i32 = 60_000;
+/// How long rolling the oplog over may take before the scenario fails.
+const OPLOG_ROLL_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// A member step that failed.
 #[derive(Debug, thiserror::Error)]
@@ -34,6 +38,10 @@ pub enum MemberError {
     },
     #[error("no secondary is running")]
     NoSecondary,
+    #[error("the oplog did not roll over within {0:?}")]
+    OplogRollTimeout(Duration),
+    #[error("{0} running members do not fit a write concern")]
+    TooManyMembers(usize),
 }
 
 /// Which members a member step addresses.
@@ -116,10 +124,16 @@ impl ReplicaSet {
     pub async fn truncate_oplog(&self) -> Result<(), MemberError> {
         let newest = self.newest_oplog_ts().await?;
         let filler = "x".repeat(FILLER_BYTES);
+        let running = self.members.iter().filter(|m| m.running).count();
+        let w = i32::try_from(running).map_err(|_overflow| MemberError::TooManyMembers(running))?;
+        let deadline = tokio::time::Instant::now() + OPLOG_ROLL_TIMEOUT;
         let mut n: i64 = 0;
         while !self.oplog_starts_after(&newest).await? {
-            // Batched inserts and no wait for the secondaries: the members roll their oplogs
-            // as fast as their disks allow, and the check above reads every member's oplog.
+            if tokio::time::Instant::now() > deadline {
+                return Err(MemberError::OplogRollTimeout(OPLOG_ROLL_TIMEOUT));
+            }
+            // Each batch waits for every running member: with w: 1 a slow secondary falls off
+            // the end of the rolling oplog, goes stale and never rolls its own.
             let documents: Vec<Document> = (0..FILLER_BATCH)
                 .map(|_| {
                     n += 1;
@@ -128,7 +142,11 @@ impl ReplicaSet {
                 .collect();
             self.command(
                 FILLER_DB,
-                doc! { "insert": "filler", "documents": documents, "writeConcern": { "w": 1 } },
+                doc! {
+                    "insert": "filler",
+                    "documents": documents,
+                    "writeConcern": { "w": w, "wtimeout": FILLER_WTIMEOUT_MS },
+                },
             )
             .await?;
         }
