@@ -50,7 +50,7 @@ scenarios:
         client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "car", path: "f"}}}}   # query tokens: car@0
         expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
       - mongod: {expectReceived: {match: {command: "find", ns: "test.syn"}, count: {$$gte: 1}, last: {$$partial: {find: "syn", noCursorTimeout: true, readConcern: {level: "majority"}}}}}   # src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymSyncMongoClient.java:47: the source collection is scanned with noCursorTimeout and majority read concern
-      - mongod: {expectReceived: {match: {command: "aggregate", ns: "test.syn", pipeline0: "$changeStream"}, count: {$$gte: 1}, last: {$$partial: {aggregate: "syn", cursor: {batchSize: 1}}}}}   # src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymSyncMongoClient.java:62: changes to the source collection are watched with a change stream
+      - mongod: {expectReceived: {match: {command: "aggregate", ns: "test.syn", pipeline0: "$changeStream"}, count: {$$gte: 1}, last: {$$partial: {aggregate: "syn", cursor: {batchSize: 1.0}}}}}   # src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymSyncMongoClient.java:62: changes to the source collection are watched with a change stream; the driver encodes batchSize(1) as a double
 
   - id: analyzers.synonyms.explicit
     title: "explicit mappings expand the input words only, and keep the original word"
