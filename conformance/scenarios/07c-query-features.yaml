@@ -852,7 +852,7 @@ scenarios:
       - client:
           stream: s1
           method: search
-          send: { <<: *orders_env, query: { embeddedDocument: { path: items, operator: { range: { path: items.qty, gte: 0 } } }, sort: { items.qty: { order: -1, embeddedDocument: { path: items } }, n: 1 } } }
+          send: { <<: *orders_env, query: { embeddedDocument: { path: items, operator: { range: { path: items.qty, gte: 0 } } }, sort: { items.qty: { order: -1, embeddedDocument: { path: items, operator: { range: { path: items.qty, gte: 0 } } } }, n: 1 } } }
         expect:
           reply:
             cursor:
@@ -984,7 +984,7 @@ scenarios:
       - client:
           stream: s1
           method: search
-          send: { <<: *orders_env, query: { equals: { path: items.sku, value: a }, returnScope: { path: items }, returnStoredSource: true, sort: { items.qty: { order: 1, embeddedDocument: { path: items } } } } }
+          send: { <<: *orders_env, query: { equals: { path: items.sku, value: a }, returnScope: { path: items }, returnStoredSource: true, sort: { items.qty: { order: 1, embeddedDocument: { path: items, operator: { exists: { path: items.qty } } } } } } }
         expect:
           reply: { ok: 0, errmsg: "\"sort.items.qty.embeddedDocument\" cannot be used with returnScope" }   # index/query/SearchQuery.java:130
 
@@ -998,7 +998,7 @@ scenarios:
       - client:
           stream: s1
           method: search
-          send: { <<: *orders_env, query: { exists: { path: n }, sort: { customer.x: { order: 1, embeddedDocument: { path: customer } } } } }
+          send: { <<: *orders_env, query: { exists: { path: n }, sort: { customer.x: { order: 1, embeddedDocument: { path: customer, operator: { exists: { path: customer.x } } } } } } }
         expect:
           reply: { ok: 0, errmsg: "Sort scope 'customer' must be indexed as embeddedDocuments" }   # index/lucene/query/LuceneSearchQueryFactoryDistributor.java:536
 
@@ -1012,7 +1012,7 @@ scenarios:
       - client:
           stream: s1
           method: search
-          send: { <<: *orders_env, query: { exists: { path: n }, sort: { items.color: { order: 1, embeddedDocument: { path: items } } } } }
+          send: { <<: *orders_env, query: { exists: { path: n }, sort: { items.color: { order: 1, embeddedDocument: { path: items, operator: { exists: { path: items.color } } } } } } }
         expect:
           reply: { ok: 0, errmsg: "embeddedDocument-scoped sort supports number, date, token, boolean, uuid, and objectId; field 'items.color' is not indexed as sortable under scope 'items'" }   # index/lucene/query/LuceneSearchQueryFactoryDistributor.java:565
 
