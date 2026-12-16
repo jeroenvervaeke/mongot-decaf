@@ -672,7 +672,10 @@ scenarios:
       expectReceived:
         match: {command: aggregate, ns: test.movies, pipeline0: $changeStream}
         count: {$$gte: 1}
-        last: {$$partial: {pipeline: [$changeStream: {$$partial: {startAtOperationTime: {$$gt: {$$ref: t0}}}}, $$rest: true]}}
+        # The first change stream is the sync's. After READY mongot may already have opened the
+        # steady-state stream with startAfter (BufferlessChangeStreamApplier.java:302 covers only
+        # the fresh sync), so `last` can be that one.
+        first: {$$partial: {pipeline: [$changeStream: {$$partial: {startAtOperationTime: {$$gt: {$$ref: t0}}}}, $$rest: true]}}
 
   # ---------------------------------------------------------------------------------------------
   # Gap-free indexing of writes made during the sync
