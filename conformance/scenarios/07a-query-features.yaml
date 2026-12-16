@@ -1545,7 +1545,8 @@ scenarios:
       - client:
           stream: s1
           method: search
-          send: { <<: *items_env, query: { span: { term: { path: title, query: apple }, score: { constant: { value: 2 } } } } }
+          send: { <<: *items_env, query: { span: { term: { path: title, query: apple, score: { constant: { value: 2 } } } } } }
+        # the span term takes the inner term's score (index/query/operators/SpanTermOperator.java:15-18)
         expect:
           reply: { ok: 0, errmsg: "Only 'boost' score is allowed for a span query" }   # index/lucene/query/LuceneQueryScorer.java:81
 
