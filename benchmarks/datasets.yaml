@@ -27,6 +27,7 @@ datasets:
       published: uniform date 1990-01-01 to 2025-12-31
       rating: uniform double 0 to 5
     vocabulary: { minDocFreq: 100, terms: 1000 }   # the `term` generator's pool, see workload-format.md
+    pools: { text: body, numbers: [ year, rating ], dates: [ published ] }   # fields the generators sample
     heldOut: 100000      # rows kept out of the snapshot, used as the text of inserts and updates
     writes:
       insert: a new document from a held-out row, generated fields as above
@@ -43,6 +44,8 @@ datasets:
   synthetic-crud:
     # Defined by the harness code at the version in the snapshot manifest; this is a summary.
     seed: 2
+    vocabulary: { minDocFreq: 100, terms: 1000 }
+    pools: { text: s1, numbers: [ n1, n2, n3 ], dates: [ d1 ] }
     # count is the total; with `collections: n`, it is split evenly over bench.crud_1 to bench.crud_n,
     # otherwise everything goes into bench.crud.
     document:
