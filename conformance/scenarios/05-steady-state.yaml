@@ -1238,6 +1238,9 @@ scenarios:
       indexes:
         - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
     steps:
+      # The rebuild of a one-document index takes about a second, less than the 2 s metadata
+      # refresh, so its scan is held for 10 s to make STALE or BUILDING visible.
+      - mongod: { fault: { match: { command: aggregate, ns: test.movies, hint: { $natural: 1 } }, times: 1, delayMs: 10000 } }
       - mongod:
           fault:
             match: { command: getMore, collection: movies }
@@ -1393,16 +1396,17 @@ scenarios:
             client: { stream: q, method: search, send: { search: films, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
             expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
           timeoutMs: 15000
+      # The mark goes before the restart: mongot resumes its change stream while starting.
+      - mongod: { mark: beforeRestart }        # needs-hook recordingMark
       - mongot: restart
       # If the commit predates the rename, the token before the RENAME is replayed and the rename
       # is seen again (ChangeStreamIndexManager.java:316-327); otherwise the committed namespace is
       # films. Both end on test.films.
-      - mongod: { mark: afterRestart }        # needs-hook recordingMark
       - wait:
           until:
             mongod:
               expectReceived:
-                since: afterRestart
+                since: beforeRestart
                 match: { command: aggregate, ns: test.films, pipeline0: $changeStream }
                 count: { $$gte: 1 }
           timeoutMs: 60000
@@ -1589,6 +1593,9 @@ scenarios:
       indexes:
         - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
     steps:
+      # The rebuild of a one-document index takes about a second, less than the 2 s metadata
+      # refresh, so its scan is held for 10 s to make STALE or BUILDING visible.
+      - mongod: { fault: { match: { command: aggregate, ns: test.movies, hint: { $natural: 1 } }, times: 1, delayMs: 10000 } }
       - mongod: { fault: { match: { command: getMore, collection: movies }, times: 1, reply: { ok: 0, code: 286, codeName: ChangeStreamHistoryLost, errmsg: "Resume of change stream was not possible, as the resume point may no longer be in the oplog." } } }
       - wait:
           until:
@@ -1596,6 +1603,9 @@ scenarios:
             expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { status: { $$regex: "^(STALE|BUILDING)$" }, queryable: true } } ] } } } } }
           timeoutMs: 20000
       - wait: { index: { ns: test.movies, name: default, status: READY }, timeoutMs: 60000 }
+      # The rebuild of a one-document index takes about a second, less than the 2 s metadata
+      # refresh, so its scan is held for 10 s to make STALE or BUILDING visible.
+      - mongod: { fault: { match: { command: aggregate, ns: test.movies, hint: { $natural: 1 } }, times: 1, delayMs: 10000 } }
       - mongod: { fault: { match: { command: getMore, collection: movies }, times: 1, reply: { ok: 0, code: 280, codeName: ChangeStreamFatalError, errmsg: "fatal" } } }
       - wait:
           until:
@@ -1603,6 +1613,9 @@ scenarios:
             expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { status: { $$regex: "^(STALE|BUILDING)$" }, queryable: true } } ] } } } } }
           timeoutMs: 20000
       - wait: { index: { ns: test.movies, name: default, status: READY }, timeoutMs: 60000 }
+      # The rebuild of a one-document index takes about a second, less than the 2 s metadata
+      # refresh, so its scan is held for 10 s to make STALE or BUILDING visible.
+      - mongod: { fault: { match: { command: aggregate, ns: test.movies, hint: { $natural: 1 } }, times: 1, delayMs: 10000 } }
       - mongod: { fault: { match: { command: getMore, collection: movies }, times: 1, reply: { ok: 0, code: 136, codeName: CappedPositionLost, errmsg: "capped position lost" } } }
       - wait:
           until:
@@ -1642,12 +1655,16 @@ scenarios:
             client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
             expect: { reply: { $$partial: { cursor: { $$partial: { nextBatch: { $$unordered: [ { _id: 1, $searchScore: { $$type: double } }, { _id: 2, $searchScore: { $$type: double } } ] } } } } } }
           timeoutMs: 60000
-      - mongod:
-          expectReceived:
-            since: beforeFault
-            match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
-            count: { $$gte: 1 }
-            last: { $$partial: { pipeline: [ { $changeStream: { $$partial: { startAfter: { _data: { $$type: string } } } } }, { $$rest: true } ] } }
+      # The resume comes 30 s after the error, so the new stream is waited for.
+      - wait:
+          until:
+            mongod:
+              expectReceived:
+                since: beforeFault
+                match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
+                count: { $$gte: 1 }
+                last: { $$partial: { pipeline: [ { $changeStream: { $$partial: { startAfter: { _data: { $$type: string } } } } }, { $$rest: true } ] } }
+          timeoutMs: 45000
 
   - id: steady-state.errors.connection-closed-on-getmore
     title: A dropped connection during getMore is a transient error and replication resumes
@@ -1741,7 +1758,9 @@ scenarios:
             reply: { ok: 0, code: 40415, codeName: IDLUnknownField, errmsg: "BSON field '$changeStream.matchCollectionUUIDForUpdateLookup' is an unknown field." }
       - mongod: { mark: afterFault }     # needs-hook recordingMark
       # ReplicationIndexManager.java:1136-1139 sets removeMatchCollectionUuid; the factory then
-      # builds without the option (ChangeStreamMongoClientFactory.java:227-231).
+      # builds without the option (ChangeStreamMongoClientFactory.java:227-231). CursorNotFound and
+      # the rejected aggregate each cost the 30 s transient backoff (ReplicationIndexManager.java:81),
+      # so the aggregate without the option comes about 60 s after the mark.
       - wait:
           until:
             mongod:
@@ -1758,7 +1777,7 @@ scenarios:
                           showMigrationEvents: true
                           matchCollectionUUIDForUpdateLookup: { $$absent: true }
                       - { $$rest: true }
-          timeoutMs: 60000
+          timeoutMs: 90000
 
   - id: steady-state.errors.step-down
     title: A primary step-down does not lose changes
@@ -1923,14 +1942,15 @@ scenarios:
       indexes:
         - { ns: test.movies, name: default, type: search, definition: { mappings: { dynamic: true } } }
     steps:
+      # The mark goes before the restart: mongot resumes its change stream while starting.
+      - mongod: { mark: beforeRestart }   # needs-hook recordingMark
       - mongot: restart
-      - mongod: { mark: afterRestart }   # needs-hook recordingMark
       - wait: { index: { ns: test.movies, name: default, status: READY }, timeoutMs: 60000 }
       - wait:
           until:
             mongod:
               expectReceived:
-                since: afterRestart
+                since: beforeRestart
                 match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
                 count: { $$gte: 1 }
                 last: { $$partial: { pipeline: [ { $changeStream: { $$partial: { startAfter: { _data: { $$type: string } }, startAtOperationTime: { $$absent: true } } } }, { $$rest: true } ] } }
@@ -1938,7 +1958,7 @@ scenarios:
       # A resumed STEADY index goes straight to RESUME_STEADY_STATE (ReplicationIndexManager.java:503).
       - mongod:
           expectReceived:
-            since: afterRestart
+            since: beforeRestart
             match: { command: find, ns: test.movies }
             count: 0
       - client: { stream: q, method: search, send: { search: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, query: { index: default, text: { query: "heat", path: title } } } }
@@ -2034,13 +2054,14 @@ scenarios:
       # The replica set's periodic no-op writes move the oplog forward. An empty batch stores
       # postBatchResumeToken (ChangeStreamIndexManager.java:308-311).
       - wait: { ms: 25000 }
+      # The mark goes before the restart: mongot resumes its change stream while starting.
+      - mongod: { mark: beforeRestart }   # needs-hook recordingMark
       - mongot: restart
-      - mongod: { mark: afterRestart }   # needs-hook recordingMark
       - wait:
           until:
             mongod:
               expectReceived:
-                since: afterRestart
+                since: beforeRestart
                 match: { command: aggregate, ns: test.movies, pipeline0: $changeStream }
                 count: { $$gte: 1 }
                 last: { $$partial: { pipeline: [ { $changeStream: { $$partial: { startAfter: { $$ne: { $$ref: firstToken } } } } }, { $$rest: true } ] } }
@@ -2070,12 +2091,13 @@ scenarios:
           timeoutMs: 15000
       # Nothing was committed after the rename, so the kill replays the rename on test.movies and
       # the index ends on test.films again (ChangeStreamIndexManager.java:316-327).
+      # The mark goes before the restart: mongot resumes its change stream while starting.
+      - mongod: { mark: beforeKill }   # needs-hook recordingMark
       - mongot: kill
-      - mongod: { mark: afterKill }   # needs-hook recordingMark
       - wait:
           until:
             mongod:
-              expectReceived: { since: afterKill, match: { command: aggregate, ns: test.films, pipeline0: $changeStream }, count: { $$gte: 1 } }
+              expectReceived: { since: beforeKill, match: { command: aggregate, ns: test.films, pipeline0: $changeStream }, count: { $$gte: 1 } }
           timeoutMs: 60000
       - wait:
           until:

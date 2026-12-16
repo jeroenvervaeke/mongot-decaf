@@ -513,5 +513,7 @@ Scenarios use these; a complete runner supports them.
 - `update` takes `multi: true` to update every matching document.
 - `fault.transformReply` takes `unset: [ "<dotted path>", ... ]` next to `set`.
 - `find` takes `db` and `collection` instead of `ns`, and `collection` may be a `$$ref`.
+- In an expectation, `{{name}}` inside a string key or a string value is replaced with the
+  captured string, or the hex of a captured ObjectId, before matching.
 - `generate` and `insertGenerated` give each document an int32 `_id`: its position, counted
   from 1. The rest of the document is `doc`.

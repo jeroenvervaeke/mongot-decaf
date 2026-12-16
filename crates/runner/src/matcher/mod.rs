@@ -79,6 +79,17 @@ impl<'a> Matcher<'a> {
         match (expected, actual) {
             (Template::Op(op), _) => self.operator(op, actual, path),
             (_, None) => Err(fail(format!("expected {}", self.show(expected)))),
+            (Template::Scalar(Bson::String(want)), Some(got)) if want.contains("{{") => {
+                let want = self
+                    .captures
+                    .expand(want)
+                    .map_err(|e| fail(e.to_string()))?;
+                if matches!(got, Bson::String(s) if *s == *want) {
+                    Ok(Seen::new())
+                } else {
+                    Err(fail(format!("expected {want:?}")))
+                }
+            }
             (Template::Scalar(want), Some(got)) => {
                 if want == got {
                     Ok(Seen::new())
@@ -87,8 +98,13 @@ impl<'a> Matcher<'a> {
                 }
             }
             (Template::Document(entries), Some(Bson::Document(doc))) => {
+                let keys = entries
+                    .iter()
+                    .map(|(k, _)| self.captures.expand(k))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| fail(e.to_string()))?;
                 for key in doc.keys() {
-                    if !entries.iter().any(|(k, _)| k == key) {
+                    if !keys.iter().any(|k| k == key) {
                         return Err(Mismatch {
                             path: path.key(key).to_string(),
                             reason: "unexpected key".to_owned(),
@@ -127,7 +143,12 @@ impl<'a> Matcher<'a> {
     ) -> Result<Seen, Mismatch> {
         let mut seen = Seen::new();
         for (key, template) in entries {
-            seen.extend(self.check(template, doc.get(key), &path.key(key))?);
+            let key = self.captures.expand(key).map_err(|e| Mismatch {
+                path: path.key(key).to_string(),
+                reason: e.to_string(),
+                actual: None,
+            })?;
+            seen.extend(self.check(template, doc.get(key.as_ref()), &path.key(&key))?);
         }
         Ok(seen)
     }

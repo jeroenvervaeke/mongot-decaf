@@ -28,6 +28,9 @@ pub(super) struct IndexTarget {
     pub uuid: Bson,
     /// The view's name when the index is on a view.
     pub view: Option<String>,
+    /// The pipelines of the views between `ns` and the collection, source view first, as
+    /// mongod sends them in `view.effectivePipeline`.
+    pub effective_pipeline: Vec<Bson>,
 }
 const OWNER_ONLY: u32 = 0o600;
 pub(super) const WORLD_READABLE: u32 = 0o644;
@@ -295,16 +298,19 @@ impl Run<'_, '_> {
             .transpose()
             .map_err(|e| StepFailure::scenario(e.to_string()))?;
         let target = self.index_target(&index.ns).await?;
+        // Without an explicit `view`, send what mongod sends for an index on a view.
+        let view = view.or_else(|| {
+            target.view.as_ref().map(|name| {
+                doc! { "name": name, "effectivePipeline": target.effective_pipeline.clone() }
+            })
+        });
         let collection = target.collection.clone();
         let definition = render::render(&index.definition, &self.captures)
             .map_err(|e| StepFailure::scenario(e.to_string()))?;
-        let mut user_command = doc! {
+        let user_command = doc! {
             "createSearchIndexes": collection.collection(),
             "indexes": [{ "name": &index.name, "type": index.kind.as_str(), "definition": definition }],
         };
-        if let Some(view) = &view {
-            user_command.insert("view", view.clone());
-        }
         let mut command = doc! {
             "manageSearchIndex": collection.collection(),
             "$db": collection.db(),
@@ -330,16 +336,22 @@ impl Run<'_, '_> {
     /// longer exists, such as one a step dropped, is addressed by the UUID setup gave it.
     pub(super) async fn index_target(&self, ns: &Namespace) -> Result<IndexTarget, StepFailure> {
         let mut current = ns.clone();
+        let mut effective_pipeline: Vec<Bson> = Vec::new();
         for _ in 0..MAX_VIEW_DEPTH {
             let Some(info) = self.collection_info(&current).await? else {
                 return self.declared_target(&current, ns);
             };
             match info.get_str("type") {
                 Ok("view") => {
-                    let source = info
+                    let options = info
                         .get_document("options")
-                        .and_then(|o| o.get_str("viewOn"))
                         .map_err(|e| StepFailure::infrastructure(format!("view {current}: {e}")))?;
+                    let source = options
+                        .get_str("viewOn")
+                        .map_err(|e| StepFailure::infrastructure(format!("view {current}: {e}")))?;
+                    let mut pipeline = options.get_array("pipeline").cloned().unwrap_or_default();
+                    pipeline.append(&mut effective_pipeline);
+                    effective_pipeline = pipeline;
                     current = Namespace::try_from(format!("{}.{source}", current.db()))
                         .map_err(|e| StepFailure::infrastructure(e.to_string()))?;
                 }
@@ -357,6 +369,7 @@ impl Run<'_, '_> {
                         collection: current,
                         uuid,
                         view,
+                        effective_pipeline,
                     });
                 }
             }
@@ -391,6 +404,7 @@ impl Run<'_, '_> {
                 uuid.into_bytes(),
             ))),
             view: (collection != ns).then(|| ns.collection().to_owned()),
+            effective_pipeline: Vec::new(),
         })
     }
 
