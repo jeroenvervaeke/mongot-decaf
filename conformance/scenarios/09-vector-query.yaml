@@ -1311,8 +1311,13 @@ scenarios:
   source:
   - src/main/java/com/xgen/mongot/server/command/search/VectorSearchCommand.java:297 # DeadlineExceededException -> Errors.MAX_TIME_MS_EXPIRED
   - src/main/java/com/xgen/mongot/server/command/search/definition/request/VectorSearchCommandDefinition.java:49
-  tags: [error, replication]
-  setup: *eucSetup
+  tags: [error, replication, needs-hook]
+  # The deadline is only applied with mongot.featureFlag.enableVectorSearchQueryTimeout
+  # (VectorSearchCommand.java:798-805), which is off in community (DynamicFeatureFlags.java:104).
+  setup:
+    <<: *eucSetup
+    mongot:
+      dynamicFeatureFlags: {"mongot.featureFlag.enableVectorSearchQueryTimeout": true}       # hook
   steps:
   - client:
       stream: q
