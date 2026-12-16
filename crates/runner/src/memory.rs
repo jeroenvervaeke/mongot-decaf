@@ -10,7 +10,7 @@ pub const MONGOT_MIB: u64 = 2048;
 /// What all jobs together may reach at their limits, in MiB.
 const BUDGET_MIB: u64 = 4096;
 /// Memory left free for everything else on the machine, in MiB.
-const RESERVE_MIB: u64 = 8192;
+const RESERVE_MIB: u64 = 4096;
 
 /// The docker `--memory` value for a limit in MiB.
 pub fn docker_limit(mib: u64) -> String {
@@ -100,8 +100,8 @@ mod tests {
 
     #[rstest::rstest]
     #[case(25_000, BUDGET_MIB)]
-    #[case(10_000, 10_000 - RESERVE_MIB)]
-    #[case(4_000, 0)]
+    #[case(6_000, 6_000 - RESERVE_MIB)]
+    #[case(3_000, 0)]
     fn budget_keeps_the_reserve_free(#[case] available: u64, #[case] budget: u64) {
         assert_eq!(budget_mib(available), budget);
     }
