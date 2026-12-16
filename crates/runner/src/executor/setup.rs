@@ -4,7 +4,7 @@ use bson::{Bson, Document, doc};
 
 use super::{Environment, Run, StepFailure};
 use crate::config::{self, Placeholders};
-use crate::mongot::{self, ConformanceFile, Mongot, MongotSpec};
+use crate::mongot::{self, ConformanceFile, Ending, Mongot, MongotSpec};
 use crate::proxy::PROXY_HOST;
 use crate::render;
 use crate::replset::{MONGOT_PASSWORD, WriteOp};
@@ -457,6 +457,21 @@ impl Environment {
                 ),
             ],
             args: Vec::new(),
+            docker_args: self
+                .coverage_volume
+                .iter()
+                .flat_map(|v| {
+                    [
+                        "--volume".to_owned(),
+                        format!("{v}:{}", super::COVERAGE_DIR),
+                    ]
+                })
+                .collect(),
+            ending: if self.coverage_volume.is_some() {
+                Ending::Stop
+            } else {
+                Ending::Kill
+            },
         }
     }
 

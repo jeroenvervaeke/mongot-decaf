@@ -57,6 +57,8 @@ pub struct Environment {
     pub on_failure: Cleanup,
     /// Names containers and volumes of this environment.
     pub prefix: String,
+    /// The volume every mongot mounts at [`COVERAGE_DIR`], in coverage runs.
+    pub coverage_volume: Option<String>,
     scenarios_run: u64,
 }
 
@@ -124,6 +126,7 @@ impl Environment {
             timeout_factor,
             on_failure,
             prefix,
+            coverage_volume: None,
             scenarios_run: 0,
         }
     }
@@ -184,6 +187,9 @@ pub struct Images {
     pub overrides: Option<String>,
     pub helper: String,
 }
+
+/// The JaCoCo agent of a coverage image writes its execution data into this directory.
+pub const COVERAGE_DIR: &str = "/coverage";
 
 /// The state of one scenario while it runs.
 struct Run<'e, 's> {

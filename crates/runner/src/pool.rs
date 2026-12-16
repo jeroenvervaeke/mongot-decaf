@@ -23,6 +23,8 @@ pub struct PoolConfig {
     pub conformance_dir: PathBuf,
     pub timeout_factor: f64,
     pub on_failure: Cleanup,
+    /// A volume every mongot mounts for its coverage data, in coverage runs.
+    pub coverage_volume: Option<String>,
 }
 
 /// What a pool does with each scenario.
@@ -148,6 +150,7 @@ impl Job {
             c.on_failure,
         )
         .await?;
+        suite.mount_coverage(c.coverage_volume.clone());
         let result = self.run_all(&mut suite, scenarios).await;
         let stopped = suite.stop().await;
         result.and(stopped)

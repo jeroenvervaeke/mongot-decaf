@@ -21,7 +21,9 @@ use super::codec::RawCodec;
 /// the server, not the client, decides about large messages.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 
-/// A connection to mongot's gRPC port, with one channel per set of [`ChannelOptions`].
+/// A connection to mongot's gRPC port, with one channel per set of [`ChannelOptions`]. Clones
+/// share the channels that exist when they are made.
+#[derive(Clone)]
 pub struct GrpcClient {
     address: String,
     channels: HashMap<ChannelOptions, Channel>,
@@ -106,6 +108,11 @@ impl GrpcClient {
             channels: HashMap::new(),
             timeout,
         }
+    }
+
+    /// Creates the channel for `options` now, so clones made afterwards share its connection.
+    pub fn connect(&mut self, options: &ChannelOptions) -> Result<(), GrpcError> {
+        self.channel(options).map(drop)
     }
 
     /// Opens a bidi stream and sends its first message without waiting for a reply.

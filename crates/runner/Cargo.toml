@@ -29,7 +29,7 @@ zstd = "0.13"
 axum = "0.8"
 sha2 = "0.10"
 rand = "0.9"
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["rustls"] }
 rustls = "0.23"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

@@ -159,6 +159,11 @@ impl Suite {
         })
     }
 
+    /// Mounts `volume` into every mongot this suite starts, for the coverage agent's data.
+    pub fn mount_coverage(&mut self, volume: Option<String>) {
+        self.env.coverage_volume = volume;
+    }
+
     /// Runs one scenario, checking `$$golden` against the committed goldens.
     pub async fn check(&mut self, scenario: &Scenario) -> Result<ScenarioResult, SuiteError> {
         let goldens = goldens::read(&self.goldens_dir, &scenario.id)?;

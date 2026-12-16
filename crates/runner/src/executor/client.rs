@@ -13,8 +13,6 @@ use crate::scenario::{ClientStep, Method, MethodName, StreamControl};
 
 /// The stream that steps without a `stream` name use.
 const DEFAULT_STREAM: &str = "";
-/// The wire version the client sends on `mongodb.CommandService`, the highest mongot accepts.
-const WIRE_VERSION: &str = "26";
 
 /// How a method frames its messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,7 +148,10 @@ impl Run<'_, '_> {
             Method::Named(MethodName::Command | MethodName::CommandAuthenticated)
         ) || matches!(method, Method::Full { full_name } if full_name.starts_with("mongodb.CommandService/"));
         if command_service {
-            headers.push(("mongodb-wireversion".to_owned(), WIRE_VERSION.to_owned()));
+            headers.push((
+                "mongodb-wireversion".to_owned(),
+                grpc::WIRE_VERSION.to_owned(),
+            ));
         }
         for (key, value) in &step.headers {
             if key == ":authority" {

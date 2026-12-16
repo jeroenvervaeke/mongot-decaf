@@ -9,6 +9,9 @@ pub use client::{
     UnaryReply,
 };
 
+/// The wire version the client sends on `mongodb.CommandService`, the highest mongot accepts.
+pub const WIRE_VERSION: &str = "26";
+
 /// The gRPC method paths mongot serves.
 pub mod paths {
     pub const COMMAND: &str = "/mongodb.CommandService/UnauthenticatedCommandStream";

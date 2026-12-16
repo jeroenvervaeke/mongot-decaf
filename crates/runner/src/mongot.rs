@@ -40,6 +40,21 @@ pub struct MongotSpec {
     /// `host:ip` entries for `--add-host`, so mongot reaches the in-process proxy and provider.
     pub hosts: Vec<(String, String)>,
     pub args: Vec<String>,
+    /// Extra `docker create` options, after the defaults, such as `--cpus 8` or a larger
+    /// `--memory`.
+    pub docker_args: Vec<String>,
+    /// How the container ends when it is replaced or removed.
+    pub ending: Ending,
+}
+
+/// How a mongot container ends when it is replaced or removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Ending {
+    /// SIGKILL, the fastest.
+    #[default]
+    Kill,
+    /// SIGTERM first, so shutdown hooks run, such as the coverage agent's that writes its data.
+    Stop,
 }
 
 /// A mongot container and its volumes.
@@ -211,6 +226,7 @@ impl Mongot {
     /// Starts mongot in a new container with the current arguments and the root files.
     pub async fn start(&mut self) -> Result<Ports, DockerError> {
         if self.created {
+            self.end().await?;
             docker::run(&["rm", "-f", &self.spec.name]).await?;
         }
         let mut args = self.container_args("create");
@@ -234,6 +250,7 @@ impl Mongot {
     /// the default config path. The volumes are mounted as for [`Mongot::start`].
     pub async fn start_as_user(&mut self, config: &[u8]) -> Result<Ports, DockerError> {
         if self.created {
+            self.end().await?;
             docker::run(&["rm", "-f", &self.spec.name]).await?;
         }
         let mut args = self.container_args("create");
@@ -322,6 +339,7 @@ impl Mongot {
             args.push("--add-host".to_owned());
             args.push(format!("{host}:{ip}"));
         }
+        args.extend(self.spec.docker_args.iter().cloned());
         args
     }
 
@@ -333,6 +351,23 @@ impl Mongot {
         };
         self.ports = Some(ports);
         Ok(ports)
+    }
+
+    /// Lets a container that is to be removed end the way its spec says.
+    async fn end(&self) -> Result<(), DockerError> {
+        match self.spec.ending {
+            Ending::Kill => Ok(()),
+            Ending::Stop => {
+                let timeout = STOP_TIMEOUT_SECS.to_string();
+                docker::run_unchecked(
+                    &["stop", "-t", &timeout, &self.spec.name],
+                    None,
+                    Duration::from_secs(u64::from(STOP_TIMEOUT_SECS) + 30),
+                )
+                .await
+                .map(drop)
+            }
+        }
     }
 
     /// SIGTERM, then SIGKILL after 30 s. Returns the exit code.
@@ -416,6 +451,9 @@ impl Mongot {
     pub async fn remove(self, cleanup: Cleanup) -> Result<(), DockerError> {
         if cleanup == Cleanup::KeepAll {
             return Ok(());
+        }
+        if self.created {
+            self.end().await?;
         }
         docker::remove_containers(&[&self.spec.name]).await?;
         if cleanup == Cleanup::RemoveAll {

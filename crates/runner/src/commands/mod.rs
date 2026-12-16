@@ -1,5 +1,6 @@
 mod build_reference;
 mod check;
+mod coverage;
 mod fixture;
 mod image_check;
 mod list;
@@ -36,6 +37,8 @@ enum Command {
     BuildReference(build_reference::BuildReferenceArgs),
     /// Run a fixture recipe and pack the data directory and catalog it leaves behind.
     Fixture(fixture::FixtureArgs),
+    /// JaCoCo coverage of the Java mongot under the suite.
+    Coverage(coverage::CoverageArgs),
 }
 
 /// Options every command shares.
@@ -79,6 +82,10 @@ pub struct Common {
     /// How many independent replica sets run scenarios at once.
     #[arg(long, default_value_t = 1)]
     jobs: usize,
+    /// A docker volume every mongot mounts at /coverage, for the JaCoCo agent of the image
+    /// `runner build-reference --coverage` builds. Coverage runs never count for the gate.
+    #[arg(long)]
+    coverage: Option<String>,
 }
 
 impl Cli {
@@ -116,6 +123,7 @@ impl Cli {
             Command::List(common) => list::run(&common),
             Command::ImageCheck(args) => image_check::run(args).await,
             Command::BuildReference(args) => build_reference::run(args).await,
+            Command::Coverage(args) => coverage::run(args).await,
             Command::Fixture(args) => fixture::run(args).await,
         }
     }
@@ -209,6 +217,7 @@ impl Common {
                 conformance_dir: self.conformance.clone(),
                 timeout_factor: self.timeout_factor,
                 on_failure: self.on_failure(),
+                coverage_volume: self.coverage.clone(),
             },
             mongod_version: resolved.mongod_version,
             scenarios,
