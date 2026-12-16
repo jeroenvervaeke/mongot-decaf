@@ -3,6 +3,7 @@ mod check;
 mod coverage;
 mod fixture;
 mod image_check;
+mod inventory;
 mod list;
 mod record;
 
@@ -39,6 +40,9 @@ enum Command {
     Fixture(fixture::FixtureArgs),
     /// JaCoCo coverage of the Java mongot under the suite.
     Coverage(coverage::CoverageArgs),
+    /// Check that every error message, error code and parser field of the Java source is in a
+    /// scenario or explained in COVERAGE.md.
+    Inventory(inventory::InventoryArgs),
 }
 
 /// Options every command shares.
@@ -124,6 +128,7 @@ impl Cli {
             Command::ImageCheck(args) => image_check::run(args).await,
             Command::BuildReference(args) => build_reference::run(args).await,
             Command::Coverage(args) => coverage::run(args).await,
+            Command::Inventory(args) => inventory::run(args).await,
             Command::Fixture(args) => fixture::run(args).await,
         }
     }
