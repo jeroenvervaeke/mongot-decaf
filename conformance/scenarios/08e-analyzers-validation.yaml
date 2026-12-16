@@ -27,7 +27,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{tokenizer: {type: "standard"}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].name\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.analyzer.name.null
     title: "A custom analyzer with name null"
@@ -47,7 +47,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: null, tokenizer: {type: "standard"}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].name\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.analyzer.name.type
     title: "A custom analyzer with a numeric name"
@@ -66,7 +66,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: 1, tokenizer: {type: "standard"}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].name\" must be a string"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.analyzer.name.prefix.lucene
     title: "A custom analyzer name may not begin with lucene."
@@ -85,7 +85,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "lucene.mine", tokenizer: {type: "standard"}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].name\" cannot begin with lucene."}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.analyzer.name.prefix.builtin
     title: "A custom analyzer name may not begin with builtin."
@@ -104,7 +104,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "builtin.mine", tokenizer: {type: "standard"}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].name\" cannot begin with builtin."}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.analyzer.name.prefix.mongodb
     title: "A custom analyzer name may not begin with mongodb."
@@ -123,7 +123,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "mongodb.mine", tokenizer: {type: "standard"}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].name\" cannot begin with mongodb."}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.analyzer.name.duplicate
     title: "Two custom analyzers with the same name"
@@ -142,7 +142,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}}, {name: "a", tokenizer: {type: "standard"}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers\" cannot contain elements with the same name"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.analyzer.tokenizer.missing
     title: "A custom analyzer without tokenizer"
@@ -161,7 +161,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a"}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.analyzer.tokenizer.type-missing
     title: "A tokenizer without type"
@@ -180,7 +180,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.type\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.analyzer.tokenizer.not-document
     title: "A tokenizer given as a string"
@@ -199,7 +199,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: "standard"}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer\" must be a document"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.analyzer.tokenizer.unknown-type
     title: "An unknown tokenizer type lists the valid ones"
@@ -219,7 +219,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "letter"}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.type\" must be one of [edgeGram, keyword, nGram, regexCaptureGroup, regexSplit, standard, uaxUrlEmail, whitespace]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.analyzer.tokenizer.type-case
     title: "Tokenizer types are case-sensitive camelCase"
@@ -238,7 +238,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "Standard"}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.type\" must be one of [edgeGram, keyword, nGram, regexCaptureGroup, regexSplit, standard, uaxUrlEmail, whitespace]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.analyzer.unknown-field
     title: "An unknown field in a custom analyzer lists the fields that were read"
@@ -259,7 +259,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, foo: 1}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0]\" unrecognized field \"foo\". Expected fields are: charFilters, name, tokenFilters, tokenizer"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.analyzer.unknown-fields
     title: "Two unknown fields are listed sorted"
@@ -278,7 +278,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, zz: 1, bb: 2}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0]\" unrecognized fields [\"bb\", \"zz\"]. Expected fields are: charFilters, name, tokenFilters, tokenizer"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.analyzer.tokenfilters.not-array
     title: "tokenFilters must be an array"
@@ -298,7 +298,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: {type: "lowercase"}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters\" must be a array"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.analyzer.charfilters.not-array
     title: "charFilters must be an array"
@@ -317,7 +317,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, charFilters: "htmlStrip"}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].charFilters\" must be a array"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.analyzer.analyzers.not-array
     title: "analyzers must be an array"
@@ -336,7 +336,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: {name: "a"}, mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers\" must be a array"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.analyzer.filter.unknown-type
     title: "An unknown token filter type lists the valid ones"
@@ -355,7 +355,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "lowercase"}, {type: "uppercase"}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[1].type\" must be one of [asciiFolding, daitchMokotoffSoundex, doubleMetaphone, edgeGram, englishMinimalStemming, englishPossessive, flattenGraph, icuFolding, icuNormalizer, kStemming, keywordRepeat, length, limitTokenCount, lowercase, nGram, porterStemming, regex, removeDuplicates, reverse, shingle, snowballStemming, spanishPluralStemming, stempel, stopword, trim, wordDelimiterGraph]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.analyzer.charfilter.unknown-type
     title: "An unknown char filter type lists the valid ones"
@@ -374,7 +374,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, charFilters: [{type: "patternReplace"}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].charFilters[0].type\" must be one of [htmlStrip, icuNormalize, mapping, persian]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.edgeGram.min-gt-max
     title: "edgeGram tokenizer with minGram above maxGram"
@@ -393,7 +393,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "edgeGram", minGram: 3, maxGram: 2}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer\" minGram must not be greater than maxGram"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.edgeGram.missing-max
     title: "edgeGram tokenizer without maxGram"
@@ -412,7 +412,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "edgeGram", minGram: 1}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.maxGram\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.edgeGram.negative
     title: "edgeGram tokenizer with negative minGram"
@@ -432,7 +432,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "edgeGram", minGram: -1, maxGram: 2}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.minGram\" cannot be negative"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.edgeGram.null
     title: "edgeGram tokenizer with maxGram null"
@@ -451,7 +451,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "edgeGram", minGram: 1, maxGram: null}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.maxGram\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.nGram.min-gt-max
     title: "nGram tokenizer with minGram above maxGram"
@@ -470,7 +470,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "nGram", minGram: 3, maxGram: 2}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer\" minGram must not be greater than maxGram"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.nGram.missing-max
     title: "nGram tokenizer without maxGram"
@@ -489,7 +489,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "nGram", minGram: 1}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.maxGram\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.nGram.negative
     title: "nGram tokenizer with negative minGram"
@@ -509,7 +509,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "nGram", minGram: -1, maxGram: 2}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.minGram\" cannot be negative"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.nGram.null
     title: "nGram tokenizer with maxGram null"
@@ -528,7 +528,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "nGram", minGram: 1, maxGram: null}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.maxGram\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.edgeGram.string
     title: "minGram given as a string"
@@ -548,7 +548,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "edgeGram", minGram: "1", maxGram: 2}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.minGram\" must be a integer"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.edgeGram.fraction
     title: "minGram given as a non-integral double"
@@ -567,7 +567,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "edgeGram", minGram: 1.5, maxGram: 2}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.minGram\" must be an integer"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.edgeGram.overflow
     title: "maxGram larger than a 32-bit integer"
@@ -586,7 +586,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "edgeGram", minGram: 1, maxGram: {$numberLong: "2147483648"}}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.maxGram\" overflowed, must fit in a 32 bit integer"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.standard.maxtokenlength.zero
     title: "standard maxTokenLength 0 is outside [1..1048576]"
@@ -607,7 +607,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard", maxTokenLength: 0}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.maxTokenLength\" must be within bounds [1..1048576]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.standard.maxtokenlength.negative
     title: "standard maxTokenLength -1 is outside [1..1048576]"
@@ -628,7 +628,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard", maxTokenLength: -1}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.maxTokenLength\" must be within bounds [1..1048576]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.standard.maxtokenlength.too-large
     title: "standard maxTokenLength 1048577 is outside [1..1048576]"
@@ -649,7 +649,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard", maxTokenLength: 1048577}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.maxTokenLength\" must be within bounds [1..1048576]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.uaxUrlEmail.maxtokenlength.zero
     title: "uaxUrlEmail maxTokenLength 0 is outside [1..1048576]"
@@ -670,7 +670,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "uaxUrlEmail", maxTokenLength: 0}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.maxTokenLength\" must be within bounds [1..1048576]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.uaxUrlEmail.maxtokenlength.negative
     title: "uaxUrlEmail maxTokenLength -1 is outside [1..1048576]"
@@ -691,7 +691,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "uaxUrlEmail", maxTokenLength: -1}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.maxTokenLength\" must be within bounds [1..1048576]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.uaxUrlEmail.maxtokenlength.too-large
     title: "uaxUrlEmail maxTokenLength 1048577 is outside [1..1048576]"
@@ -712,7 +712,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "uaxUrlEmail", maxTokenLength: 1048577}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.maxTokenLength\" must be within bounds [1..1048576]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.whitespace.maxtokenlength.zero
     title: "whitespace maxTokenLength 0 is outside [1..1048576]"
@@ -733,7 +733,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "whitespace", maxTokenLength: 0}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.maxTokenLength\" must be within bounds [1..1048576]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.whitespace.maxtokenlength.negative
     title: "whitespace maxTokenLength -1 is outside [1..1048576]"
@@ -754,7 +754,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "whitespace", maxTokenLength: -1}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.maxTokenLength\" must be within bounds [1..1048576]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.whitespace.maxtokenlength.too-large
     title: "whitespace maxTokenLength 1048577 is outside [1..1048576]"
@@ -775,7 +775,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "whitespace", maxTokenLength: 1048577}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.maxTokenLength\" must be within bounds [1..1048576]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.standard.maxtokenlength.limit
     title: "standard maxTokenLength at the upper limit is accepted"
@@ -810,7 +810,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "regexSplit"}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.pattern\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.regexSplit.null
     title: "regexSplit with pattern null"
@@ -829,7 +829,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "regexSplit", pattern: null}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.pattern\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.regexSplit.type
     title: "regexSplit with a numeric pattern"
@@ -848,7 +848,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "regexSplit", pattern: 1}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.pattern\" must be a string"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.regexSplit.invalid
     title: "regexSplit with an invalid java.util.regex pattern reports the PatternSyntaxException message"
@@ -868,7 +868,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "regexSplit", pattern: "(abc"}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: {$$regex: "^\"userCommand\\.indexes\\[0\\]\\.analyzers\\[0\\]\\.tokenizer\" Unclosed group near index 4"}}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.regexSplit.dangling
     title: "regexSplit with a dangling quantifier"
@@ -887,7 +887,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "regexSplit", pattern: "*abc"}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: {$$regex: "^\"userCommand\\.indexes\\[0\\]\\.analyzers\\[0\\]\\.tokenizer\" Dangling meta character '\\*' near index 0"}}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.regexSplit.extra-group
     title: "regexSplit does not accept group"
@@ -907,7 +907,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "regexSplit", pattern: ",", group: 1}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer\" unrecognized field \"group\". Expected fields are: pattern, type"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.regexCaptureGroup.group-too-large
     title: "regexCaptureGroup group above the number of groups"
@@ -926,7 +926,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "regexCaptureGroup", pattern: "(a)b", group: 2}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer\" invalid group specified: pattern only has: 1 capturing groups"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.regexCaptureGroup.group-negative
     title: "regexCaptureGroup negative group"
@@ -945,7 +945,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "regexCaptureGroup", pattern: "(a)", group: -1}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.group\" cannot be negative"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.regexCaptureGroup.group-string
     title: "regexCaptureGroup group as a string"
@@ -964,7 +964,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "regexCaptureGroup", pattern: "(a)", group: "0"}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.group\" must be a integer"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.regexCaptureGroup.group-missing
     title: "regexCaptureGroup without group"
@@ -983,7 +983,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "regexCaptureGroup", pattern: "(a)"}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer.group\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.regexCaptureGroup.invalid
     title: "regexCaptureGroup with an invalid pattern"
@@ -1002,7 +1002,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "regexCaptureGroup", pattern: "[a", group: 0}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: {$$regex: "^\"userCommand\\.indexes\\[0\\]\\.analyzers\\[0\\]\\.tokenizer\" Unclosed character class near index 1"}}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.tokenizer.regexCaptureGroup.group-zero-no-groups
     title: "group 0 is valid for a pattern without groups"
@@ -1037,7 +1037,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "keyword", maxTokenLength: 5}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenizer\" unrecognized field \"maxTokenLength\". Expected fields are: type"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.charfilter.htmlStrip.duplicate-tags
     title: "htmlStrip ignoredTags with a duplicate"
@@ -1056,7 +1056,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, charFilters: [{type: "htmlStrip", ignoredTags: ["a", "a"]}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].charFilters[0].ignoredTags\" cannot contain duplicate elements"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.charfilter.mapping.empty
     title: "mapping with no mappings"
@@ -1075,7 +1075,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, charFilters: [{type: "mapping", mappings: {}}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].charFilters[0].mappings\" cannot be empty"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.charfilter.mapping.empty-key
     title: "mapping with the empty string as a key"
@@ -1095,7 +1095,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, charFilters: [{type: "mapping", mappings: {"": "x"}}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].charFilters[0].mappings\" cannot contain the empty string as a key"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.charfilter.mapping.missing
     title: "mapping without mappings"
@@ -1114,7 +1114,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, charFilters: [{type: "mapping"}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].charFilters[0].mappings\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.charfilter.mapping.value-type
     title: "mapping with a non-string value"
@@ -1133,7 +1133,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, charFilters: [{type: "mapping", mappings: {a: 1}}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].charFilters[0].mappings.a\" must be a string"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.charfilter.icuNormalize.extra
     title: "icuNormalize accepts no options"
@@ -1152,7 +1152,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, charFilters: [{type: "icuNormalize", normalizationForm: "nfc"}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].charFilters[0]\" unrecognized field \"normalizationForm\". Expected fields are: type"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.edgeGram.min-gt-max
     title: "edgeGram filter with minGram above maxGram"
@@ -1171,7 +1171,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "edgeGram", minGram: 3, maxGram: 2}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0]\" minGram must not be greater than maxGram"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.edgeGram.missing-min
     title: "edgeGram filter without minGram"
@@ -1190,7 +1190,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "edgeGram", maxGram: 2}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].minGram\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.edgeGram.termnotinbounds
     title: "edgeGram filter with an unknown termNotInBounds"
@@ -1209,7 +1209,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "edgeGram", minGram: 1, maxGram: 2, termNotInBounds: "keep"}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].termNotInBounds\" must be one of [include, omit]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.nGram.min-gt-max
     title: "nGram filter with minGram above maxGram"
@@ -1228,7 +1228,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "nGram", minGram: 3, maxGram: 2}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0]\" minGram must not be greater than maxGram"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.nGram.missing-min
     title: "nGram filter without minGram"
@@ -1247,7 +1247,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "nGram", maxGram: 2}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].minGram\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.nGram.termnotinbounds
     title: "nGram filter with an unknown termNotInBounds"
@@ -1266,7 +1266,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "nGram", minGram: 1, maxGram: 2, termNotInBounds: "keep"}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].termNotInBounds\" must be one of [include, omit]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.length.min-gt-max
     title: "length with min above max"
@@ -1285,7 +1285,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "length", min: 3, max: 2}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0]\" min must not be greater than max"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.length.min-over-255
     title: "length with min above the default max of 255 and no max"
@@ -1304,7 +1304,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "length", min: 256}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0]\" max must be explicitly defined when min is greater than 255"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.length.min-over-255-with-max
     title: "length with min 256 and an explicit max is accepted"
@@ -1339,7 +1339,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "length", max: -1}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].max\" cannot be negative"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.limitTokenCount.zero
     title: "limitTokenCount 0"
@@ -1358,7 +1358,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "limitTokenCount", maxTokenCount: 0}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].maxTokenCount\" must be positive"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.limitTokenCount.negative
     title: "limitTokenCount -5"
@@ -1377,7 +1377,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "limitTokenCount", maxTokenCount: -5}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].maxTokenCount\" must be positive"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.limitTokenCount.null
     title: "limitTokenCount null"
@@ -1396,7 +1396,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "limitTokenCount", maxTokenCount: null}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].maxTokenCount\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.regex.invalid
     title: "regex filter with an invalid pattern"
@@ -1415,7 +1415,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "regex", pattern: "(abc", replacement: "", matches: "all"}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: {$$regex: "^\"userCommand\\.indexes\\[0\\]\\.analyzers\\[0\\]\\.tokenFilters\\[0\\]\" Unclosed group near index 4"}}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.regex.matches
     title: "regex filter with an unknown matches value"
@@ -1434,7 +1434,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "regex", pattern: "a", replacement: "", matches: "second"}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].matches\" must be one of [all, first]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.regex.missing-replacement
     title: "regex filter without replacement"
@@ -1453,7 +1453,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "regex", pattern: "a", matches: "all"}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].replacement\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.regex.missing-matches
     title: "regex filter without matches"
@@ -1472,7 +1472,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "regex", pattern: "a", replacement: ""}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].matches\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.regex.null-pattern
     title: "regex filter with pattern null"
@@ -1491,7 +1491,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "regex", pattern: null, replacement: "", matches: "all"}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].pattern\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.shingle.min-gt-max
     title: "shingle with minShingleSize above maxShingleSize"
@@ -1510,7 +1510,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "shingle", minShingleSize: 4, maxShingleSize: 3}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0]\" minShingleSize must not be greater than maxShingleSize"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.shingle.min-1
     title: "shingle with minShingleSize 1"
@@ -1529,7 +1529,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "shingle", minShingleSize: 1, maxShingleSize: 3}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].minShingleSize\" must be within bounds [2..2147483647]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.shingle.missing
     title: "shingle without maxShingleSize"
@@ -1548,7 +1548,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "shingle", minShingleSize: 2}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].maxShingleSize\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.shingle.typo
     title: "shingle with a misspelled option"
@@ -1567,7 +1567,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "shingle", minShingleSize: 2, maxShingleSize: 2, unigramBehvior: "x"}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0]\" unrecognized field \"unigramBehvior\". Expected fields are: maxShingleSize, minShingleSize, type"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.snowball.unknown
     title: "snowballStemming with an unknown stemmerName lists the 24 stemmers"
@@ -1586,7 +1586,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "snowballStemming", stemmerName: "german3"}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].stemmerName\" must be one of [arabic, armenian, basque, catalan, danish, dutch, english, estonian, finnish, french, german, german2, hungarian, irish, italian, lithuanian, norwegian, porter, portuguese, romanian, russian, spanish, swedish, turkish]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.snowball.missing
     title: "snowballStemming without stemmerName"
@@ -1605,7 +1605,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "snowballStemming"}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].stemmerName\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.stopword.empty
     title: "stopword with an empty token list"
@@ -1624,7 +1624,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "stopword", tokens: []}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].tokens\" cannot be empty"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.stopword.missing
     title: "stopword without tokens"
@@ -1643,7 +1643,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "stopword"}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].tokens\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.stopword.ignorecase-type
     title: "stopword ignoreCase as a string"
@@ -1662,7 +1662,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "stopword", tokens: ["a"], ignoreCase: "yes"}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].ignoreCase\" must be a boolean"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.wdg.protected.missing-words
     title: "wordDelimiterGraph protectedWords without words"
@@ -1681,7 +1681,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "wordDelimiterGraph", protectedWords: {ignoreCase: true}}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].protectedWords.words\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.wdg.protected.blank-word
     title: "wordDelimiterGraph protectedWords with a blank word"
@@ -1700,7 +1700,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "wordDelimiterGraph", protectedWords: {words: ["ok", " "]}}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].protectedWords.words[1]\" cannot be blank"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.wdg.protected.typo
     title: "wordDelimiterGraph protectedWords with a misspelled ignoreCase"
@@ -1719,7 +1719,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "wordDelimiterGraph", protectedWords: {words: ["a"], ingoreCase: true}}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].protectedWords\" unrecognized field \"ingoreCase\". Expected fields are: ignoreCase, words"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.wdg.delimiter.typo
     title: "wordDelimiterGraph delimiterOptions with an unknown option"
@@ -1738,7 +1738,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "wordDelimiterGraph", delimiterOptions: {splitOnCase: true}}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].delimiterOptions\" unrecognized field \"splitOnCase\". Expected fields are: concatenateAll, concatenateNumbers, concatenateWords, generateNumberParts, generateWordParts, ignoreKeywords, preserveOriginal, splitOnCaseChange, splitOnNumerics, stemEnglishPossessive"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.wdg.delimiter.type
     title: "wordDelimiterGraph delimiterOptions value of the wrong type"
@@ -1757,7 +1757,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "wordDelimiterGraph", delimiterOptions: {preserveOriginal: 1}}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].delimiterOptions.preserveOriginal\" must be a boolean"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.doubleMetaphone.maxcodelength.zero
     title: "doubleMetaphone maxCodeLength 0 is outside [1..8]"
@@ -1776,7 +1776,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "doubleMetaphone", maxCodeLength: 0}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].maxCodeLength\" must be within bounds [1..8]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.doubleMetaphone.maxcodelength.negative
     title: "doubleMetaphone maxCodeLength -2 is outside [1..8]"
@@ -1795,7 +1795,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "doubleMetaphone", maxCodeLength: -2}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].maxCodeLength\" must be within bounds [1..8]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.doubleMetaphone.maxcodelength.too-large
     title: "doubleMetaphone maxCodeLength 9 is outside [1..8]"
@@ -1814,7 +1814,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "doubleMetaphone", maxCodeLength: 9}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].maxCodeLength\" must be within bounds [1..8]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.doubleMetaphone.originaltokens
     title: "doubleMetaphone with an unknown originalTokens"
@@ -1834,7 +1834,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "doubleMetaphone", originalTokens: "keep"}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].originalTokens\" must be one of [include, omit]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.asciiFolding.originaltokens
     title: "asciiFolding with an unknown originalTokens"
@@ -1853,7 +1853,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "asciiFolding", originalTokens: "Include"}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].originalTokens\" must be one of [include, omit]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.daitchMokotoff.originaltokens
     title: "daitchMokotoffSoundex with originalTokens of the wrong type"
@@ -1872,7 +1872,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "daitchMokotoffSoundex", originalTokens: true}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].originalTokens\" must be a string"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.icuNormalizer.unknown
     title: "icuNormalizer with an unknown normalizationForm"
@@ -1891,7 +1891,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "icuNormalizer", normalizationForm: "abc"}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].normalizationForm\" must be one of [nfc, nfd, nfkc, nfkd]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.icuNormalizer.type
     title: "icuNormalizer with a numeric normalizationForm"
@@ -1910,7 +1910,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "icuNormalizer", normalizationForm: 1}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0].normalizationForm\" must be a string"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.icuFolding.extra
     title: "icuFolding accepts no options"
@@ -1929,7 +1929,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "icuFolding", normalizationForm: "nfc"}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[0]\" unrecognized field \"normalizationForm\". Expected fields are: type"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.second-filter-path
     title: "The error path names the index of the failing filter"
@@ -1948,7 +1948,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}, tokenFilters: [{type: "lowercase"}, {type: "trim"}, {type: "length", min: -1}]}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[0].tokenFilters[2].min\" cannot be negative"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.filter.second-analyzer-path
     title: "The error path names the index of the failing analyzer"
@@ -1967,7 +1967,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "a", tokenizer: {type: "standard"}}, {name: "b", tokenizer: {type: "nGram", minGram: 1}}], mappings: {dynamic: true}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].analyzers[1].tokenizer.maxGram\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.index.field.analyzer.empty
     title: "An empty field analyzer name"
@@ -1986,7 +1986,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {fields: {f: {type: "string", analyzer: ""}}}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].mappings.fields.f.analyzer\" cannot be empty"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.index.field.analyzer.type
     title: "A numeric field analyzer name"
@@ -2005,7 +2005,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {fields: {f: {type: "string", analyzer: 5}}}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].mappings.fields.f.analyzer\" must be a string"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.index.token.normalizer
     title: "A token field with an unknown normalizer"
@@ -2024,7 +2024,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {fields: {t: {type: "token", normalizer: "uppercase"}}}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].mappings.fields.t.normalizer\" must be one of [lowercase, none]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.index.autocomplete.min-gt-max
     title: "autocomplete with minGrams above maxGrams"
@@ -2043,7 +2043,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {fields: {f: {type: "autocomplete", minGrams: 5, maxGrams: 3}}}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].mappings.fields.f\" minGrams cannot be greater than maxGrams"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.index.autocomplete.min-gt-default-max
     title: "autocomplete minGrams above the default maxGrams"
@@ -2062,7 +2062,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {fields: {f: {type: "autocomplete", minGrams: 20}}}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].mappings.fields.f\" minGrams must be less than or equal to the default maxGrams value of 15"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.index.autocomplete.max-lt-default-min
     title: "autocomplete maxGrams below the default minGrams"
@@ -2081,7 +2081,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {fields: {f: {type: "autocomplete", maxGrams: 1}}}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].mappings.fields.f\" maxGrams must be greater than or equal to the default minGrams value of 2"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.index.autocomplete.min-zero
     title: "autocomplete minGrams 0"
@@ -2100,7 +2100,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {fields: {f: {type: "autocomplete", minGrams: 0}}}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].mappings.fields.f.minGrams\" must be positive"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.index.autocomplete.tokenization
     title: "autocomplete with an unknown tokenization"
@@ -2119,7 +2119,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {fields: {f: {type: "autocomplete", tokenization: "suffix"}}}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].mappings.fields.f.tokenization\" must be one of [edgeGram, nGram, rightEdgeGram]"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.index.autocomplete.folddiacritics
     title: "autocomplete foldDiacritics as a string"
@@ -2138,7 +2138,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {fields: {f: {type: "autocomplete", foldDiacritics: "true"}}}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].mappings.fields.f.foldDiacritics\" must be a boolean"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.index.autocomplete.equal-grams
     title: "autocomplete with minGrams equal to maxGrams is accepted"
@@ -2173,7 +2173,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {dynamic: true}, synonyms: [{name: "", analyzer: "lucene.standard", source: {collection: "syn"}}]}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].synonyms[0].name\" cannot be empty"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.index.synonyms.analyzer-missing
     title: "A synonym mapping without analyzer"
@@ -2192,7 +2192,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {dynamic: true}, synonyms: [{name: "m", source: {collection: "syn"}}]}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].synonyms[0].analyzer\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.index.synonyms.source-missing
     title: "A synonym mapping without source"
@@ -2211,7 +2211,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {dynamic: true}, synonyms: [{name: "m", analyzer: "lucene.standard"}]}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].synonyms[0].source\" is required"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.index.synonyms.collection-empty
     title: "A synonym mapping with an empty source collection"
@@ -2230,7 +2230,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {dynamic: true}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: ""}}]}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].synonyms[0].source.collection\" cannot be empty"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.index.synonyms.source-extra
     title: "A synonym source with an unknown field"
@@ -2249,7 +2249,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {dynamic: true}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn", db: "other"}}]}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].synonyms[0].source\" unrecognized field \"db\". Expected fields are: collection"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.index.synonyms.duplicate
     title: "Two synonym mappings with the same name"
@@ -2268,7 +2268,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {dynamic: true}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}, {name: "m", analyzer: "lucene.standard", source: {collection: "syn2"}}]}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
         expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].synonyms\" cannot contain elements with the same name"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.references.field-undefined
     title: "A field referencing undefined analyzers fails with the sorted list of names"
@@ -2288,7 +2288,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {fields: {f: {type: "string", analyzer: "zzz"}, g: {type: "string", analyzer: "aaa", searchAnalyzer: "mmm"}}}}}]}}}   # src/main/java/com/xgen/mongot/index/definition/InvalidIndexDefinitionException.java:37
         expect: {reply: {ok: 0, code: 125, codeName: "CommandFailed", errmsg: "references non-existent analyzers: aaa, mmm, zzz"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.references.index-undefined
     title: "An undefined index-level analyzer"
@@ -2308,7 +2308,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {dynamic: true}, analyzer: "custom1"}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/aic/AicCreateSearchIndexesCommand.java:269
         expect: {reply: {ok: 0, code: 125, codeName: "CommandFailed", errmsg: "references non-existent analyzers: custom1"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.references.lucene-typo
     title: "A misspelled stock analyzer name is not a stock analyzer"
@@ -2328,7 +2328,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {dynamic: true}, analyzer: "lucene.englsh"}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/aic/AicCreateSearchIndexesCommand.java:269
         expect: {reply: {ok: 0, code: 125, codeName: "CommandFailed", errmsg: "references non-existent analyzers: lucene.englsh"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.references.multi-undefined
     title: "A multi referencing an undefined analyzer"
@@ -2348,7 +2348,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {fields: {f: {type: "string", multi: {x: {type: "string", analyzer: "nope"}}}}}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/aic/AicCreateSearchIndexesCommand.java:269
         expect: {reply: {ok: 0, code: 125, codeName: "CommandFailed", errmsg: "references non-existent analyzers: nope"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.references.autocomplete-undefined
     title: "An autocomplete field referencing an undefined analyzer"
@@ -2368,7 +2368,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {fields: {f: {type: "autocomplete", analyzer: "nope"}}}}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/aic/AicCreateSearchIndexesCommand.java:269
         expect: {reply: {ok: 0, code: 125, codeName: "CommandFailed", errmsg: "references non-existent analyzers: nope"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.references.synonym-undefined
     title: "A synonym mapping referencing an undefined analyzer"
@@ -2388,7 +2388,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {dynamic: true}, synonyms: [{name: "m", analyzer: "nope", source: {collection: "syn"}}]}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/aic/AicCreateSearchIndexesCommand.java:269
         expect: {reply: {ok: 0, code: 125, codeName: "CommandFailed", errmsg: "references non-existent analyzers: nope"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.references.synonym-lucene-stop
     title: "A synonym mapping using lucene.stop is rejected, because lucene.stop is never built on its own"
@@ -2408,7 +2408,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {dynamic: true}, synonyms: [{name: "m", analyzer: "lucene.stop", source: {collection: "syn"}}]}}]}}}   # src/main/java/com/xgen/mongot/index/definition/InvalidIndexDefinitionException.java:58
         expect: {reply: {ok: 0, code: 125, codeName: "CommandFailed", errmsg: "synonym mapping m references analyzer lucene.stop, which cannot be used on its own"}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.references.index-analyzer-empty
     title: "An empty index-level analyzer name passes parsing and fails the reference check with an empty name"
@@ -2431,7 +2431,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {dynamic: true}, analyzer: ""}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/aic/AicCreateSearchIndexesCommand.java:269
         expect: {reply: {ok: 0, code: 125, codeName: "CommandFailed", errmsg: "references non-existent analyzers: "}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.references.index-searchanalyzer-empty
     title: "An empty index-level searchAnalyzer name passes parsing and fails the reference check"
@@ -2452,7 +2452,7 @@ scenarios:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {dynamic: true}, searchAnalyzer: ""}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/aic/AicCreateSearchIndexesCommand.java:269
         expect: {reply: {ok: 0, code: 125, codeName: "CommandFailed", errmsg: "references non-existent analyzers: "}}
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", firstBatch: []}}}
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.references.custom-defined-ok
     title: "A field referencing a defined custom analyzer is accepted"
@@ -2487,3 +2487,220 @@ scenarios:
     steps:
       - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {analyzers: [{name: "unused", tokenizer: {type: "standard"}}], mappings: {dynamic: true}}}]}}}
         expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: "string"}, name: "default"}]}}
+
+  - id: analyzers.validation.index.field.duplicate-type
+    title: "A field with two string type definitions"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/FieldDefinition.java
+      - src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java
+      - src/main/java/com/xgen/mongot/server/command/management/definition/common/NamedSearchIndex.java
+    tags: ["analysis", "error"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs: []
+    steps:
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {fields: {f: [{type: "string"}, {type: "string"}]}}}}]}}}   # src/main/java/com/xgen/mongot/index/definition/FieldDefinition.java:284-290: the duplicated types are printed as a Set of lowerCamel names
+        expect: {reply: {ok: 0, errmsg: '"userCommand.indexes[0].mappings.fields.f" field contained multiple "[string]" type definitions'}}
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
+
+  - id: analyzers.validation.index.field.sortable-beta-conflict
+    title: "A field with two deprecated sortable beta types"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/FieldDefinition.java
+      - src/main/java/com/xgen/mongot/index/definition/FieldTypeDefinition.java
+      - src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java
+      - src/main/java/com/xgen/mongot/server/command/management/definition/common/NamedSearchIndex.java
+    tags: ["analysis", "error"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs: []
+    steps:
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {fields: {f: [{type: "sortableDateBetaV1"}, {type: "sortableNumberBetaV1"}]}}}}]}}}   # src/main/java/com/xgen/mongot/index/definition/FieldDefinition.java:299-311: deprecated types still parse (FieldTypeDefinition.java:52-59); the list is a fixed string
+        expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].mappings.fields.f\" can only define one of [sortableDateBetaV1, sortableNumberBetaV1, sortableStringBetaV1]"}}
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
+
+  - id: analyzers.validation.index.field.vector-type-conflict
+    title: "A field with both knnVector and vector type definitions"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/FieldDefinition.java
+      - src/main/java/com/xgen/mongot/index/definition/KnnVectorFieldDefinition.java
+      - src/main/java/com/xgen/mongot/index/definition/SearchIndexVectorFieldDefinition.java
+      - src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java
+      - src/main/java/com/xgen/mongot/server/command/management/definition/common/NamedSearchIndex.java
+    tags: ["analysis", "error"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs: []
+    steps:
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {fields: {f: [{type: "knnVector", dimensions: 3, similarity: "cosine"}, {type: "vector", numDimensions: 3, similarity: "cosine"}]}}}}]}}}   # src/main/java/com/xgen/mongot/index/definition/FieldDefinition.java:313-325
+        expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].mappings.fields.f\" can only define one of [autoEmbed, knnVector, vector]"}}
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
+
+  - id: analyzers.validation.index.field.token-sortable-string-conflict
+    title: "A field with both token and sortableStringBetaV1 type definitions"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/FieldDefinition.java
+      - src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java
+      - src/main/java/com/xgen/mongot/server/command/management/definition/common/NamedSearchIndex.java
+    tags: ["analysis", "error"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs: []
+    steps:
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {fields: {f: [{type: "token"}, {type: "sortableStringBetaV1"}]}}}}]}}}   # src/main/java/com/xgen/mongot/index/definition/FieldDefinition.java:327-337: capital C and a different list spelling than the two checks before it
+        expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].mappings.fields.f\" Can only define one of [SortableStringBetaV1, Token]"}}
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
+
+  - id: analyzers.validation.index.multi.not-string
+    title: "A multi definition whose type is not string"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/StringFieldDefinition.java
+      - src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java
+      - src/main/java/com/xgen/mongot/server/command/management/definition/common/NamedSearchIndex.java
+    tags: ["analysis", "error"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs: []
+    steps:
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {fields: {f: {type: "string", multi: {a: {type: "date"}}}}}}}]}}}   # src/main/java/com/xgen/mongot/index/definition/StringFieldDefinition.java:133-138: the map value context is multi.<key> (MapField.java:197)
+        expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].mappings.fields.f.multi.a\" multi definition must be string field"}}
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
+
+  - id: analyzers.validation.index.multi.nested
+    title: "A multi definition that has its own multi"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/StringFieldDefinition.java
+      - src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java
+      - src/main/java/com/xgen/mongot/server/command/management/definition/common/NamedSearchIndex.java
+    tags: ["analysis", "error"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs: []
+    steps:
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {fields: {f: {type: "string", multi: {a: {type: "string", multi: {b: {type: "string"}}}}}}}}}]}}}   # src/main/java/com/xgen/mongot/index/definition/StringFieldDefinition.java:140-145: the inner multi parses, then the outer multi entry rejects it
+        expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].mappings.fields.f.multi.a\" multi definition cannot contain nested multi definition"}}
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
+
+  - id: analyzers.validation.index.string.ignoreabove-zero
+    title: "A string field with ignoreAbove 0"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/StringFieldDefinition.java
+      - src/main/java/com/xgen/mongot/util/bson/parser/NumericField.java
+      - src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java
+      - src/main/java/com/xgen/mongot/server/command/management/definition/common/NamedSearchIndex.java
+    tags: ["analysis", "error"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs: []
+    steps:
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {fields: {f: {type: "string", ignoreAbove: 0}}}}}]}}}   # src/main/java/com/xgen/mongot/index/definition/StringFieldDefinition.java:43-44, NumericField.java:65-68
+        expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].mappings.fields.f.ignoreAbove\" must be positive"}}
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
+
+  - id: analyzers.validation.index.string.norms-unknown
+    title: "A string field with an unknown norms value"
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/StringFieldDefinition.java
+      - src/main/java/com/xgen/mongot/util/bson/parser/EnumField.java
+      - src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java
+      - src/main/java/com/xgen/mongot/server/command/management/definition/common/NamedSearchIndex.java
+    tags: ["analysis", "error"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs: []
+    steps:
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {fields: {f: {type: "string", norms: "none"}}}}}]}}}   # src/main/java/com/xgen/mongot/index/definition/StringFieldDefinition.java:56-61,96-99
+        expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].mappings.fields.f.norms\" must be one of [include, omit]"}}
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
+        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
+
+  - id: analyzers.validation.index.string.ignoreabove-no-effect
+    title: "ignoreAbove is accepted and stored but does not keep longer strings out of the index"
+    # StringFieldDefinition parses ignoreAbove and keeps it in the definition (StringFieldDefinition.java:43-44,121-131),
+    # but IndexableFieldFactory.addStringField indexes every string value without reading it
+    # (IndexableFieldFactory.java:224-270), so an 8-character value is found with ignoreAbove 3.
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/StringFieldDefinition.java
+      - src/main/java/com/xgen/mongot/index/lucene/document/single/IndexableFieldFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "elephant"}         # f: elephant@0
+              - {_id: 2, f: "ant"}         # f: ant@0
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {fields: {f: {type: "string", ignoreAbove: 3}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "elephant", path: "f"}}}}       # query tokens: elephant@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "ant", path: "f"}}}}       # query tokens: ant@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.validation.index.string.norms
+    title: "norms omit drops length normalization, so documents with the same term frequency score the same; include keeps it"
+    # norms maps to Lucene FieldType.omitNorms (StringFieldDefinition.java:56-61, IndexableFieldFactory.java:256-270).
+    # Without norms BM25 sees the same length for every document, so _id 1 and _id 2 (tf 1 each) get
+    # equal scores on f. With norms the 1-token document scores above the 4-token document on g.
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/StringFieldDefinition.java
+      - src/main/java/com/xgen/mongot/index/lucene/document/single/IndexableFieldFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "apple", g: "apple"}         # f, g: apple@0
+              - {_id: 2, f: "apple banana cherry date", g: "apple banana cherry date"}         # f, g: apple@0 banana@1 cherry@2 date@3
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {fields: {f: {type: "string", norms: "omit"}, g: {type: "string", norms: "include"}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "apple", path: "f"}}}}       # query tokens: apple@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+        capture: {omitScore: reply.cursor.nextBatch.0.$searchScore}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "apple", path: "f"}}}}       # both documents score exactly the captured score
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$ref: omitScore}}, {_id: 2, $searchScore: {$$ref: omitScore}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "apple", path: "g"}}}}       # query tokens: apple@0
+        # Same idf and tf; the shorter field length gives _id 1 the higher BM25 score, so the order is fixed.
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}

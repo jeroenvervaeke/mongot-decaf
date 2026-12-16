@@ -1504,3 +1504,35 @@ scenarios:
       - client: {stream: s1, method: search, send: {"search": "cars", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000002"}, "query": {"phrase": {"path": "d", "query": "red automobile", "synonyms": "syn"}}}}
         expect:
           reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": {"$$golden": true}}], "ns": "test.cars"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.text.synonyms-stop-words-only
+    title: "a synonyms query without matchCriteria that analyzes to no tokens is a query error"
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/TextQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/config/LuceneConfig.java
+    tags: [error, replication]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "06000000-0000-4000-8000-0000000000a1"
+            docs:
+              - {"_id": 1, "f": "my car"}
+          - ns: test.syn
+            uuid: "06000000-0000-4000-8000-0000000000a2"
+            docs:
+              - {"_id": 1, "mappingType": "equivalent", "synonyms": ["car", "automobile"]}
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {"mappings": {"dynamic": false, "fields": {"f": {"type": "string", "analyzer": "lucene.english"}}}, "synonyms": [{"name": "m", "analyzer": "lucene.english", "source": {"collection": "syn"}}]}
+    steps:
+      - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "06000000-0000-4000-8000-0000000000a1"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: "default", synonymMappingStatus: "READY"}}]}}}}}}, timeoutMs: 30000}
+      # Without matchCriteria and with enableTextOperatorNewSynonymsSyntax false (the default,
+      # LuceneConfig.java:398), synonyms use the term automaton path (TextQueryFactory.java:94-96,
+      # 199). "the" is an English stop word, so the token stream is empty, Lucene throws an
+      # IndexOutOfBoundsException starting with "Index -1 out", and TextQueryFactory.java:325-327
+      # turns it into this message.
+      - client: {stream: s1, method: search, send: {"search": "t", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-0000000000a1"}, "query": {"text": {"path": "f", "query": "the", "synonyms": "m"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "query analyzed to zero tokens; query must contain non stop words"}

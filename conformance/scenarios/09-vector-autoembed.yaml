@@ -1413,7 +1413,7 @@ scenarios:
   tags: [error, fault, replication, needs-hook]
   setup: *aeSetup
   steps:
-  - embedding: {fault: {times: 1, status: 400, body: "{\"detail\":\"bad input\"}"}}           # needs-hook: embedding.fault.body
+  - embedding: {fault: {times: 1, status: 400, body: {detail: "bad input"}}}
   - client:
       stream: q
       method: vectorSearch
@@ -1465,7 +1465,7 @@ scenarios:
   tags: [fault, replication, needs-hook, slow]
   setup: *aeNoIndexSetup
   steps:
-  - embedding: {fault: {times: 1, status: 400, body: "{\"detail\":\"bad input\"}"}}           # needs-hook: embedding.fault.body
+  - embedding: {fault: {times: 1, status: 400, body: {detail: "bad input"}}}
   - client: *createAe
     expect:
       reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
@@ -1538,3 +1538,198 @@ scenarios:
       send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, queryVector: *e0, limit: 3, exact: true}
     expect:
       reply: *aeRedAll
+
+  # ---------------------------------------------------------------------------------------------
+  # Query vectors, router-materialized commands and search indexes with autoEmbed fields
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.autoembed.query.int8-vector-float-quantization
+  title: An int8 BSON queryVector cannot query an autoEmbed field indexed as float32
+  source:
+  - src/main/java/com/xgen/mongot/index/query/AutoEmbedQueryVectorReconciler.java:28
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java:131 # reconcile against the field quantization
+  tags: [error, replication, needs-hook]
+  note: >
+    The queryVector is a BSON vector (binData subtype 9) with dtype int8 (header bytes 0x03 0x00)
+    and 256 elements, so it passes the dimension check. The ae field resolves to quantization
+    float, which indexes float32 embeddings (AutoEmbedQueryVectorReconciler.java:41-43).
+  setup: *aeSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, queryVector: {$binary: {base64: "AwABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", subType: "09"}}, limit: 3, exact: true}
+    expect:
+      reply:
+        ok: 0
+        errmsg: "queryVector of type int8 cannot be used with autoEmbed quantization 'float' on path 'description', which indexes float32 embeddings. Provide an array of numbers or a BSON vector of type float32, or use 'query' with text so the query embedding is generated automatically."
+
+- id: vector.autoembed.query.expected-model-mismatch-counted
+  title: On a router-materialized command, an expectedModel that differs from the index model is counted and the query still runs
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/VectorSearchCommandDefinition.java:54 # expectedModel
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchCommand.java:644 # observeExpectedModelMismatch
+  - src/main/java/com/xgen/mongot/server/grpc/SearchEnvoyMetadataInterceptor.java:32 # x-mongodb-materialized
+  tags: [protocol, replication, needs-hook]
+  note: >
+    The check runs only when the gRPC request carries the x-mongodb-materialized header. The index
+    model is voyage-4; "not-a-model" is not an allowed query model, so
+    SearchAutoEmbeddingHelper.resolveQueryModel rejects it and the stamp counts as a mismatch
+    (VectorSearchCommand.java:682). The check is observe-only: the query returns its normal
+    results and the counter vectorSearchCommandExpectedModelMismatches goes up by one. The metric
+    namespace prefix is not pinned here, so the regex allows any prefix after mongot_.
+  setup: *aeSetup
+  steps:
+  - client:
+      stream: mq
+      method: vectorSearch
+      headers: {x-mongodb-materialized: "true"}
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: "a red bicycle", numCandidates: 10, limit: 3, expectedModel: not-a-model}
+    expect:
+      reply: *aeRedAll
+  - http: {get: /metrics, port: metrics}
+    expect: {status: 200, text: {$$regex: "(?m)^mongot_\\w*vectorSearchCommandExpectedModelMismatches_total(\\{[^}]*\\})? 1\\.0$"}}
+
+- id: vector.autoembed.search.text-on-auto-embed-path
+  title: In a search index, a type:autoEmbed path can only be queried with the vectorSearch operator
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/AutoEmbedQueryPathValidator.java:131
+  - src/main/java/com/xgen/mongot/index/definition/SearchAutoEmbedFieldDefinition.java
+  tags: [error, replication, needs-hook]
+  setup: &seSetup
+    files: *aeFiles
+                        # needs-hook: setup.files
+    mongot: *aeMongot
+    embedding: *aeEmbedding
+    mongod: *aeMongod
+    indexes:
+    - ns: test.products
+      name: se
+      type: search
+      definition:
+        mappings:
+          dynamic: false
+          fields:
+            description: {type: autoEmbed, model: voyage-4, modality: text, numDimensions: 256, similarity: euclidean, quantization: float}
+            category: {type: token}
+            price: {type: number}
+            meta:
+              type: document
+              dynamic: false
+              fields:
+                note: {type: autoEmbed, model: voyage-4, modality: text, numDimensions: 256, similarity: euclidean, quantization: float}
+  steps:
+  - client:
+      stream: s
+      method: search
+      send: {search: products, $db: test, collectionUUID: {$uuid: *uProd}, query: {index: se, text: {path: description, query: bicycle}}}
+    expect:
+      reply:
+        ok: 0
+        errmsg: "Path 'description' is a type:autoEmbed field and can only be queried with the vectorSearch operator. To use it in other operators, filters, sort, highlight, or facets, also index it with another type, such as string."
+
+- id: vector.autoembed.search.reserved-path
+  title: Paths under the internal _autoEmbed namespace cannot be queried
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/AutoEmbedQueryPathValidator.java:152
+  tags: [error, replication, needs-hook]
+  setup: *seSetup
+  steps:
+  - client:
+      stream: s
+      method: search
+      send: {search: products, $db: test, collectionUUID: {$uuid: *uProd}, query: {index: se, exists: {path: _autoEmbed.description}}}
+    expect:
+      reply: {ok: 0, errmsg: "Path '_autoEmbed.description' is reserved for internal automated embeddings fields. Query the field by its source path instead."}
+
+- id: vector.autoembed.search.document-with-only-auto-embed-fields
+  title: A static document whose only fields are type:autoEmbed cannot be queried by its path
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/AutoEmbedQueryPathValidator.java:139
+  tags: [error, replication, needs-hook]
+  note: >
+    meta is a static document with dynamic false whose only field, note, is type:autoEmbed. The
+    materialized view does not copy such a document, so it has no field-name data
+    (AutoEmbedQueryPathValidator.java emptiedDocumentPaths).
+  setup: *seSetup
+  steps:
+  - client:
+      stream: s
+      method: search
+      send: {search: products, $db: test, collectionUUID: {$uuid: *uProd}, query: {index: se, exists: {path: meta}}}
+    expect:
+      reply:
+        ok: 0
+        errmsg: "Path 'meta' only contains type:autoEmbed fields, which can only be queried with the vectorSearch operator. To query it, also index one of its fields with another type, such as string."
+
+- id: vector.autoembed.search.vector-search-stage-on-auto-embed-path
+  title: The $vectorSearch command cannot query a type:autoEmbed field of a search index
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchStageAutoEmbedValidator.java:93
+  - src/main/java/com/xgen/mongot/server/command/search/DeprecatedVectorSearchCommand.java:174 # search index route
+  tags: [error, replication, needs-hook]
+  setup: *seSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: se, path: description, queryVector: [1.0, 0.0], limit: 3, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "$vectorSearch cannot query type:autoEmbed fields in search index 'se'. Use the vectorSearch operator in $search instead."}
+
+- id: vector.autoembed.search.vector-search-stage-filter-on-auto-embed-path
+  title: A $vectorSearch filter over a search index cannot read a type:autoEmbed field
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchStageAutoEmbedValidator.java:104
+  tags: [error, replication, needs-hook]
+  note: >
+    The queried path price is not an autoEmbed path, so the stage check passes; the filter path
+    description is embedded only, which fails the per-filter check. The check runs before the
+    query is executed, so price need not be a vector field.
+  setup: *seSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: se, path: price, queryVector: [1.0, 0.0], limit: 3, exact: true, filter: {description: "a red bicycle"}}
+    expect:
+      reply:
+        ok: 0
+        errmsg: "Path 'description' is a type:autoEmbed field and can only be queried with the vectorSearch operator. To use it in other operators, filters, sort, highlight, or facets, also index it with another type, such as string."
+
+- id: vector.autoembed.search.operator-text-on-path-without-model
+  title: A vectorSearch operator with query text on a path that is not autoEmbed fails
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchAutoEmbeddingHelper.java:162
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java:393 # maybeEmbedSearchQuery
+  tags: [error, replication, needs-hook]
+  setup: *seSetup
+  steps:
+  - embedding: {expectReceived: {count: {$$gte: 1}}}
+    capture: {before: count}
+  - client:
+      stream: s
+      method: search
+      send: {search: products, $db: test, collectionUUID: {$uuid: *uProd}, query: {index: se, vectorSearch: {path: category, query: "a red bicycle", limit: 3, exact: true}}}
+    expect:
+      reply: {ok: 0, errmsg: "No auto-embedding model configured for field path 'category'"}
+  - embedding: {expectReceived: {count: {$$ref: before}}}
+
+- id: vector.autoembed.search.operator-provider-400
+  title: A 400 from the provider while embedding $search query text fails the query with the provider message
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchAutoEmbeddingHelper.java:193
+  - src/main/java/com/xgen/mongot/embedding/providers/clients/VoyageClient.java:828 # QUERY tier turns a 400 into a per-input error
+  tags: [error, fault, replication, needs-hook]
+  setup: *seSetup
+  steps:
+  - embedding: {fault: {times: 1, status: 400, body: {detail: "bad input"}}}
+  - client:
+      stream: s
+      method: search
+      send: {search: products, $db: test, collectionUUID: {$uuid: *uProd}, query: {index: se, vectorSearch: {path: description, query: "a red bicycle", limit: 3, exact: true}}}
+    expect:
+      reply:
+        ok: 0
+        errmsg: |-
+          Failed to embed query text: Got invalid request, fail fast and give up retries. Response body: {"detail":"bad input"}.

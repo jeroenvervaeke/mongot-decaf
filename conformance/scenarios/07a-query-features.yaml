@@ -1180,7 +1180,7 @@ scenarios:
           method: search
           send: { <<: *items_env, query: { equals: { path: n, value: 1, score: { boost: { value: 680, undefined: 4898 } } } } }
         expect:
-          reply: { ok: 0, errmsg: "\"equals.score.boost\" \"undefined\" cannot be present when \"value\" is present" }   # index/query/scores/Score.java:131
+          reply: { ok: 0, errmsg: '"equals.score.boost" "undefined" cannot be present when "value" is present' }   # index/query/scores/Score.java:131
 
   - id: query.score.error.boost-value-zero
     title: boost.value must be strictly positive
@@ -2478,7 +2478,7 @@ scenarios:
           method: search
           send: { <<: *items_env, query: { exists: { path: n }, sort: { n: { noData: highest } } } }
         expect:
-          reply: { ok: 0, errmsg: "\"sort\" \"order\" is required" }   # index/query/sort/SortOptions.java:89
+          reply: { ok: 0, errmsg: '"sort" "order" is required' }   # index/query/sort/SortOptions.java:89
 
   - id: query.sort.error.empty-options
     title: An empty sort options document reports the missing order
@@ -2646,4 +2646,4 @@ scenarios:
           method: search
           send: { <<: *items_env, query: { exists: { path: n }, sort: { price: { order: 1, embeddedDocument: { path: items } } } } }
         expect:
-          reply: { ok: 0, errmsg: "\"sort.price\" must be a child of embeddedDocument.path \"items\"" }   # index/query/sort/MongotSortField.java:24
+          reply: { ok: 0, errmsg: '"sort.price" must be a child of embeddedDocument.path "items"' }   # index/query/sort/MongotSortField.java:24

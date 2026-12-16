@@ -1766,7 +1766,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"function": {"path": "tag"}}}}}}
         expect:
-          reply: {"ok": 0, "errmsg": "path expression for function score requires path \"tag\" to be indexed as numeric"}  # src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java:128
+          reply: {"ok": 0, "errmsg": 'path expression for function score requires path "tag" to be indexed as numeric'}  # src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java:128
   - id: operators.score.empty
     title: "score needs exactly one type"
     source:

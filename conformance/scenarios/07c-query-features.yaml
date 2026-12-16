@@ -1487,3 +1487,562 @@ scenarios:
           # (server/command/search/SearchCommand.java:783); how the stream reports it is covered by
           # the protocol scenarios, so only the message text is checked here.
           reply: { ok: 0, errmsg: { $$contains: "must be one of [allPlansExecution, executionStats, queryPlanner]" } }
+
+  # ---------------------------------------------------------------------------------------------
+  # embeddedDocument-scoped facets and sorts: errors
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.embedded.error.scoped-facet-token-faceting-disabled
+    title: With token faceting turned off, an embeddedDocument-scoped string facet is rejected
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/EmbeddedScopedStringFacetCounter.java
+      - src/main/java/com/xgen/mongot/featureflag/FeatureFlags.java
+    # Uses the test-only featureFlags override (scenario-format.md, "More mongot steps and setup").
+    tags: [error, needs-hook]
+    setup:
+      <<: *orders_setup
+      mongot: { featureFlags: { enableFacetingOverTokenFields: false } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *orders_env
+            query:
+              facet:
+                facets:
+                  s: { type: string, path: items.sku, embeddedDocument: { path: items, operator: { exists: { path: items.sku } } } }
+        expect:
+          # index/lucene/EmbeddedScopedStringFacetCounter.java:48 the token facets state cache is
+          # empty when Feature.FACETING_OVER_TOKEN_FIELDS is off. Scoped facets skip the unscoped
+          # token check (index/lucene/LuceneMetaResultsBuilder.java:141-155).
+          reply: { ok: 0, errmsg: "Faceting over token fields is not enabled. Facet path 'items.sku' is indexed as a token." }
+
+  - id: query.embedded.error.scoped-facet-disabled
+    title: With enableEmbeddedScopedFacet off, an embeddedDocument-scoped facet is rejected
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneMetaResultsBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneFacetCollectorMetaBatchProducerFactory.java
+      - src/main/java/com/xgen/mongot/featureflag/dynamic/DynamicFeatureFlags.java
+    # Uses the test-only dynamicFeatureFlags override (scenario-format.md, "More mongot steps and setup").
+    tags: [error, needs-hook]
+    setup:
+      <<: *orders_setup
+      mongot: { dynamicFeatureFlags: { mongot.featureFlag.enableEmbeddedScopedFacet: false } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *orders_env
+            query:
+              facet:
+                facets:
+                  s: { type: string, path: items.sku, embeddedDocument: { path: items, operator: { exists: { path: items.sku } } } }
+        expect:
+          # index/lucene/LuceneMetaResultsBuilder.java:550 (DynamicFeatureFlags.java:51 defaults to true).
+          reply: { ok: 0, errmsg: "embeddedDocument-scoped facets are not enabled. Please contact support." }
+
+  - id: query.embedded.error.scoped-facet-with-return-scope
+    title: An embeddedDocument-scoped facet cannot be combined with a top-level returnScope
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneFacetContext.java
+    tags: [error]
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *orders_env
+            query:
+              returnScope: { path: items }
+              returnStoredSource: true
+              facet:
+                operator: { exists: { path: items.sku } }
+                facets:
+                  s: { type: string, path: items.sku, embeddedDocument: { path: items, operator: { exists: { path: items.sku } } } }
+        expect:
+          # index/lucene/LuceneFacetContext.java:61, the first check of validateQuery.
+          reply: { ok: 0, errmsg: "embeddedDocument-scoped facets are not supported together with a top-level returnScope. Remove returnScope, or remove the embeddedDocument block from the facet." }
+
+  - id: query.embedded.error.scoped-facet-with-drill-sideways
+    title: An embeddedDocument-scoped facet cannot be combined with drill-sideways faceting
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchIndexReader.java
+      - src/main/java/com/xgen/mongot/featureflag/dynamic/DynamicFeatureFlags.java
+    # Uses the test-only dynamicFeatureFlags override (scenario-format.md, "More mongot steps and setup").
+    tags: [error, needs-hook]
+    setup:
+      <<: *orders_setup
+      mongot: { dynamicFeatureFlags: { mongot.featureFlag.enableDrillSidewaysFaceting: true } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *orders_env
+            query:
+              facet:
+                operator: { compound: { filter: [ { equals: { path: customer, value: ann, doesNotAffect: c } } ] } }
+                facets:
+                  c: { type: string, path: customer }
+                  s: { type: string, path: items.sku, embeddedDocument: { path: items, operator: { exists: { path: items.sku } } } }
+        expect:
+          # index/lucene/LuceneSearchIndexReader.java:802 runs rejectScopedFacetsWithDrillSideways
+          # (:762) once doesNotAffect yields drill-sideways info and the flag is on.
+          reply: { ok: 0, errmsg: "embeddedDocument-scoped facets are not supported together with drill-sideways (doesNotAffect) faceting. Remove the doesNotAffect option from the operator, or the embeddedDocument block from the facet." }
+
+  - id: query.embedded.error.return-scope-facet-needs-token
+    title: Under returnScope, a string facet on an embedded field indexed only as stringFacet is rejected
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneFacetContext.java
+    tags: [error]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.orders
+            uuid: "c0ffee07-0000-4000-8000-000000000005"
+            docs:
+              - { _id: 1, n: 1, customer: "ann", items: [ { sku: "a", qty: 2, price: 1.0 }, { sku: "b", qty: 4, price: 2.0 } ] }
+              - { _id: 2, n: 2, customer: "bob", items: [ { sku: "a", qty: 1, price: 1.0 } ] }
+      indexes:
+        - ns: test.orders
+          name: default
+          type: search
+          definition:
+            mappings:
+              dynamic: false
+              fields:
+                items:
+                  type: embeddedDocuments
+                  dynamic: false
+                  fields:
+                    sku: { type: token }
+                    color: { type: stringFacet }
+                  storedSource: { include: [ sku ] }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *orders_env
+            query:
+              returnScope: { path: items }
+              returnStoredSource: true
+              facet:
+                operator: { exists: { path: items.sku } }
+                facets:
+                  c: { type: string, path: items.color }
+        expect:
+          # validateDefinition accepts stringFacet or token (index/lucene/LuceneFacetContext.java:281),
+          # then getStringFacetFieldDefinition requires token under a returnScope (:102-105) and
+          # throws from :437. The type names are the lower-cased enum names TOKEN and STRING.
+          reply: { ok: 0, errmsg: "Field 'items.color' at embeddedDocument path 'items' must be indexed as type 'token' to perform string faceting." }
+
+  - id: query.embedded.error.scoped-sort-disabled
+    title: With enableEmbeddedScopedSort off, an embeddedDocument-scoped sort is rejected at parse time
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQuery.java
+      - src/main/java/com/xgen/mongot/featureflag/dynamic/DynamicFeatureFlags.java
+    # Uses the test-only dynamicFeatureFlags override (scenario-format.md, "More mongot steps and setup").
+    tags: [error, needs-hook]
+    setup:
+      <<: *orders_setup
+      mongot: { dynamicFeatureFlags: { mongot.featureFlag.enableEmbeddedScopedSort: false } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *orders_env, query: { exists: { path: n }, sort: { items.qty: { order: 1, embeddedDocument: { path: items, operator: { exists: { path: items.qty } } } } } } }
+        expect:
+          # index/query/SearchQuery.java:127 reports in the context sort -> items.qty -> embeddedDocument.
+          reply: { ok: 0, errmsg: '"sort.items.qty.embeddedDocument" is not currently supported on this cluster' }
+
+  - id: query.embedded.error.scoped-sort-operator-outside-scope
+    title: A scoped sort operator that reads a path outside the scope path is rejected
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributor.java
+      - src/main/java/com/xgen/mongot/index/query/operators/EmbeddedDocumentScope.java
+      - src/main/java/com/xgen/mongot/index/query/operators/EmbeddedDocumentOperator.java
+    tags: [error]
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *orders_env, query: { exists: { path: n }, sort: { items.qty: { order: 1, embeddedDocument: { path: items, operator: { equals: { path: customer, value: ann } } } } } } }
+        expect:
+          # The sort option keeps the operator as raw BSON (index/query/sort/EmbeddedSortScope.java:26).
+          # LuceneSearchQueryFactoryDistributor.java:657 re-parses it from a root parser, so
+          # EmbeddedDocumentOperator.java:51 raises the error without a path prefix, and :664 wraps it.
+          reply: { ok: 0, errmsg: "Could not parse embeddedDocument scope for sort field 'items.qty': customer is not a subfield of items" }
+
+  # ---------------------------------------------------------------------------------------------
+  # Explain: sections and query node arguments
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.explain.node-timings
+    title: At executionStats each query node carries context, match and score timings
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/explain/timing/ExplainTimingBreakdown.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/timing/QueryExecutionArea.java
+    tags: [protocol]
+    setup:
+      <<: *items_setup
+      mongod: { <<: *items_mongod, minVersion: "8.1" }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, explain: { verbosity: executionStats }, query: { text: { path: title, query: cider } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: { $$len: 1 } }
+            vars: { $$any: true }
+            # The plan of the node itself is pinned by other scenarios. Elapsed times and invocation
+            # counts depend on timing and segment layout, so only their BSON types are checked:
+            # millisElapsed is a double and invocationCounts a map of longs
+            # (index/lucene/explain/timing/QueryExecutionArea.java:24-27). The query creates a weight
+            # and scorers, but on 1.80.0 no NEXT_DOC, MATCH or SCORE split is recorded for it
+            # (the timed calls are in explain/profiler/ProfileScorer.java), so those areas count
+            # nothing and QueryExecutionArea.java:146 leaves out their invocationCounts.
+            explain:
+              $$partial:
+                query:
+                  $$partial:
+                    stats:
+                      context: { millisElapsed: { $$type: double }, invocationCounts: { createWeight: { $$type: long }, createScorer: { $$type: long } } }
+                      match: { millisElapsed: { $$type: double } }
+                      score: { millisElapsed: { $$type: double } }
+            ok: 1
+
+  - id: query.explain.resource-usage
+    title: At executionStats explain reports resource usage counters
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/ResourceUsageOutput.java
+    tags: [protocol]
+    setup:
+      <<: *items_setup
+      mongod: { <<: *items_mongod, minVersion: "8.1" }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, explain: { verbosity: executionStats }, query: { equals: { path: n, value: 2 } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { _id: 2, $searchScore: 1.0 } ] }
+            vars: { $$any: true }
+            # Page faults and CPU times are process measurements, so only the BSON types from
+            # index/lucene/explain/information/ResourceUsageOutput.java:36-46 are checked.
+            explain:
+              $$partial:
+                resourceUsage:
+                  majorFaults: { $$type: long }
+                  minorFaults: { $$type: long }
+                  userTimeMs: { $$type: long }
+                  systemTimeMs: { $$type: long }
+                  maxReportingThreads: { $$type: int }
+                  numBatches: { $$type: int }
+            ok: 1
+
+  - id: query.explain.facet-stats
+    title: Explain of a token string facet reports collector timings and facet cardinalities
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/FacetStats.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/CollectorExplainInformation.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/explainers/FacetFeatureExplainer.java
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneMetaResultsBuilder.java
+    tags: [protocol]
+    setup:
+      <<: *items_setup
+      mongod: { <<: *items_mongod, minVersion: "8.1" }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, explain: { verbosity: executionStats }, query: { facet: { facets: { g: { type: string, path: genre } } } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: { $$len: 8 } }
+            vars: { $$any: true }
+            # Explain keeps token facets on the dense path (index/lucene/LuceneMetaResultsBuilder.java:763).
+            # total is the size of the ordinal range of the genre token field, 3 values
+            # (FacetFeatureExplainer.java:56); queried is the number of returned buckets, 3
+            # (FacetFeatureExplainer.java:42). Timings are type-checked only.
+            explain:
+              $$partial:
+                collectors:
+                  allCollectorStats: { $$type: object }
+                  facet:
+                    collectorStats: { $$type: object }
+                    createCountsStats: { $$type: object }
+                    stringFacetCardinalities: { g: { queried: 3, total: 3 } }
+            ok: 1
+
+  - id: query.explain.highlight-stats
+    title: At queryPlanner the highlight section lists the resolved Lucene field names
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/HighlightStats.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/explainers/HighlightFeatureExplainer.java
+    tags: [protocol, golden]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, explain: { verbosity: queryPlanner }, query: { text: { path: title, query: cider }, highlight: { path: title } } }
+        expect:
+          reply:
+            # index/lucene/explain/explainers/HighlightFeatureExplainer.java:43 omits stats at
+            # queryPlanner. The offset source is chosen by Lucene's UnifiedHighlighter from the
+            # field's index options, so it is recorded from the Java mongot.
+            explain:
+              $$partial:
+                highlight:
+                  resolvedHighlightPaths: [ "$type:string/title" ]
+                  offsetSources: { $$golden: true }
+            ok: 1
+
+  - id: query.explain.sort-stats
+    title: At executionStats the sort section reports field types, index sort use and timings
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/SortStats.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/explainers/SortFeatureExplainer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java
+    tags: [protocol, golden]
+    setup:
+      mongod: { <<: *items_mongod, minVersion: "8.1" }
+      indexes:
+        - <<: *items_idx
+          definition:
+            mappings: { dynamic: false, fields: { title: { type: string }, n: { type: number } } }
+            sort: { n: 1 }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, explain: { verbosity: executionStats }, query: { exists: { path: n }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: { $$len: 8 } }
+            vars: { $$any: true }
+            # usesIndexSort is set because the index has a sort (LuceneSortFactory.java:224-228);
+            # its value compares the explain-wrapped query sort with the index sort
+            # (IndexSortUtils.java:44), so only its type is checked. fieldInfos lists the sortable
+            # Lucene type names of n, recorded from the Java mongot. The timings are type-checked.
+            explain:
+              $$partial:
+                collectors:
+                  allCollectorStats: { $$type: object }
+                  sort:
+                    stats:
+                      prunedResultIterator: { $$type: object }
+                      comparator: { $$type: object }
+                    fieldInfos: { $$golden: true }
+                    usesIndexSort: { $$type: bool }
+            ok: 1
+
+  - id: query.explain.scoped-sort-embedded-documents
+    title: Explain of an embeddedDocument-scoped sort reports the scope path and its child query
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/SortStats.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/explainers/SortFeatureExplainer.java
+    tags: [protocol, golden]
+    setup: *orders_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *orders_env, explain: { verbosity: queryPlanner }, query: { exists: { path: n }, sort: { items.qty: { order: 1, embeddedDocument: { path: items, operator: { range: { path: items.qty, gte: 2 } } } } } } }
+        expect:
+          reply:
+            # index/lucene/explain/explainers/SortFeatureExplainer.java:118-129 maps each scoped
+            # sort key to {path, query}, where query is the child query plan at queryPlanner. The
+            # plan shape and fieldInfos are recorded from the Java mongot.
+            explain:
+              $$partial:
+                collectors:
+                  sort:
+                    fieldInfos: { $$golden: true }
+                    embeddedDocuments:
+                      items.qty: { path: items, query: { $$golden: true } }
+            ok: 1
+
+  - id: query.explain.function-score-args
+    title: A function score query node reports the score function and the wrapped query
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/FunctionScoreQuerySpec.java
+    tags: [protocol, golden]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, explain: { verbosity: queryPlanner }, query: { range: { path: n, lte: 3, score: { function: { multiply: [ { path: n }, { constant: 2 } ] } } } } }
+        expect:
+          reply:
+            # FunctionScoreQuerySpec.java holds the score function as a string, the description
+            # of the Lucene DoubleValuesSource, and the wrapped query plan; both are recorded.
+            explain:
+              $$partial:
+                query:
+                  type: FunctionScoreQuery
+                  args: { scoreFunction: { $$golden: true }, query: { $$golden: true } }
+            ok: 1
+
+  - id: query.explain.point-in-set-args
+    title: An in query over dates reports the field and the sorted points of each PointInSetQuery
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/PointInSetQuerySpec.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/creator/PointInSetQuerySpecCreator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+    tags: [protocol]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, explain: { verbosity: queryPlanner }, query: { in: { path: d, value: [ { $date: { $numberLong: "1609459200000" } }, { $date: { $numberLong: "1577836800000" } } ] } } }
+        expect:
+          reply:
+            # With numericV2Semantics off (the default), index/lucene/query/InQueryFactory.java:145-152
+            # builds ConstantScore(should[PointInSet(single-valued d), PointInSet(multi-valued d)]).
+            # PointInSetQuerySpecCreator strips the Lucene type prefix from the field and decodes
+            # the packed points, which Lucene keeps sorted. The node and BooleanQuery keys other
+            # than these args are out of scope here.
+            explain:
+              $$partial:
+                query:
+                  type: ConstantScoreQuery
+                  args:
+                    query:
+                      $$partial:
+                        type: BooleanQuery
+                        args:
+                          $$partial:
+                            should:
+                              - $$partial: { type: PointInSetQuery, args: { path: d, points: [ { $numberLong: "1577836800000" }, { $numberLong: "1609459200000" } ] } }
+                              - $$partial: { type: PointInSetQuery, args: { path: d, points: [ { $numberLong: "1577836800000" }, { $numberLong: "1609459200000" } ] } }
+            ok: 1
+
+  - id: query.explain.blended-wrapper-args
+    title: A wildcard query rewritten by the blended constant score rewrite lists its term queries
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/MultiTermQueryConstantScoreBlendedWrapperSpec.java
+    tags: [protocol, golden]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, explain: { verbosity: queryPlanner }, query: { wildcard: { path: title, query: "app*", allowAnalyzedField: true } } }
+        expect:
+          reply:
+            # The explain tree is built from the rewritten query (ProfilingIndexSearcher.java).
+            # Lucene's default MultiTermQuery rewrite turns the WildcardQuery into a
+            # MultiTermQueryConstantScoreBlendedWrapper whose children are the matched term queries;
+            # the list is recorded from the Java mongot.
+            explain:
+              $$partial:
+                query:
+                  type: MultiTermQueryConstantScoreBlendedWrapper
+                  args: { queries: { $$golden: true } }
+            ok: 1
+
+  - id: query.explain.index-sort-range
+    title: With the index sort range optimization on, a date range on the index sort field reports useIndexSort
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/NullnessAwareIndexSortRangeQuerySpec.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/DateRangeQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/IndexSortUtils.java
+    # Uses the test-only dynamicFeatureFlags override (scenario-format.md, "More mongot steps and setup").
+    tags: [protocol, golden, needs-hook]
+    setup:
+      mongod: *items_mongod
+      mongot:
+        dynamicFeatureFlags:
+          mongot.featureFlag.numericV2Semantics: true
+          mongot.featureFlag.indexSortRangeQueryOptimizationEnabled: true
+      indexes:
+        - <<: *items_idx
+          definition:
+            mappings: { dynamic: false, fields: { title: { type: string }, d: { type: date } } }
+            sort: { d: 1 }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, explain: { verbosity: queryPlanner }, query: { range: { path: d, gte: { $date: { $numberLong: "1600000000000" } }, lt: { $date: { $numberLong: "1700000000000" } } } } }
+        expect:
+          reply:
+            # index/lucene/query/DateRangeQueryFactory.java:65-87 uses IndexSortUtils.rangeQuery on
+            # the dateV2 field, which wraps Lucene's IndexSortSortedNumericDocValuesRangeQuery in
+            # NullnessAwareIndexSortRangeQuery (IndexSortUtils.java:154), which explains itself at
+            # the top. useIndexSort is a best-effort flag (NullnessAwareIndexSortRangeQuery.java:170),
+            # so only its type is checked; the wrapped plan is recorded.
+            explain:
+              $$partial:
+                query:
+                  type: NullnessAwareIndexSortRangeQuery
+                  args: { useIndexSort: { $$type: bool }, query: { $$golden: true } }
+            ok: 1
+
+  - id: query.explain.optimizer-rules-fired
+    title: With the query optimizer on, explain lists the rewrite rules that fired
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/explain/explainers/OptimizerFeatureExplainer.java
+      - src/main/java/com/xgen/mongot/index/query/optimizer/rules/RangeBoundsMergeOperatorRule.java
+    # Uses the test-only dynamicFeatureFlags override (scenario-format.md, "More mongot steps and setup").
+    tags: [protocol, needs-hook]
+    setup:
+      <<: *items_setup
+      mongot:
+        dynamicFeatureFlags:
+          mongot.featureFlag.queryOptimizer: true
+          mongot.featureFlag.rangeBoundsMergeOptimization: true
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, explain: { verbosity: queryPlanner }, query: { compound: { filter: [ { range: { path: n, gte: 2 } }, { range: { path: n, lt: 5 } } ] } } }
+        expect:
+          reply:
+            # RangeBoundsMergeOperatorRule.java fuses the two half-open ranges on n in the filter
+            # slot; its NAME is "RangeBoundsMergeOperatorRule". OptimizerFeatureExplainer emits the
+            # list at every verbosity.
+            explain: { $$partial: { optimizerRulesFired: [ RangeBoundsMergeOperatorRule ] } }
+            ok: 1
+
+  - id: query.explain.partitioned-index
+    title: Explain of a partitioned index reports one plan per index partition
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/SearchExplainInformationBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/tracing/ExplainQueryState.java
+    tags: [protocol, golden]
+    setup:
+      mongod: *items_mongod
+      indexes:
+        - <<: *items_idx
+          definition:
+            mappings: { dynamic: false, fields: { title: { type: string } } }
+            numPartitions: 2
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, explain: { verbosity: queryPlanner }, query: { text: { path: title, query: apple } } }
+        expect:
+          reply:
+            # SearchExplainInformationBuilder.java:186-201 moves query, collectors and highlight
+            # into indexPartitionExplain, one entry per partition (ExplainQueryState.java:189), and
+            # leaves the top-level query absent. Each per-partition plan is recorded.
+            explain:
+              $$partial:
+                query: { $$absent: true }
+                indexPartitionExplain:
+                  - $$partial: { query: { $$golden: true } }
+                  - $$partial: { query: { $$golden: true } }
+            ok: 1

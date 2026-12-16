@@ -1723,7 +1723,7 @@ scenarios:
     steps:
       - client: {stream: s1, method: search, send: {"search": "vec2", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000008"}, "query": {"vectorSearch": {"path": "c", "queryVector": [1, 0, 0], "limit": 1, "numCandidates": 1}}}}
         expect:
-          reply: {"ok": 0, "errmsg": "c must be indexed as \"vector\"."}  # src/main/java/com/xgen/mongot/index/query/SearchQueryTimeMappingChecks.java:119
+          reply: {"ok": 0, "errmsg": 'c must be indexed as "vector".'}  # src/main/java/com/xgen/mongot/index/query/SearchQueryTimeMappingChecks.java:119
   - id: operators.vectorSearch.dimension-mismatch
     title: "the query vector must have the indexed dimensions"
     source:
@@ -2020,3 +2020,38 @@ scenarios:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"exists": "title"}}}
         expect:
           reply: {"ok": 0, "errmsg": "\"exists\" must be a document"}
+  - id: operators.compound.too-many-clauses
+    title: "a compound with more clauses than maxClauseLimit is a query error"
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributor.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/CompoundQueryFactory.java
+      - src/main/java/com/xgen/mongot/config/provider/community/CommunityQueryingConfig.java
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneGlobalSettings.java
+    tags: [error]
+    setup:
+      <<: *movies
+      mongot: {config: {advancedConfigs: {querying: {lucene: {maxClauseLimit: 2}}}}}
+    steps:
+      # LuceneGlobalSettings.java:18 sets IndexSearcher.maxClauseCount to 2. BooleanQuery.Builder.add
+      # throws IndexSearcher.TooManyClauses ("maxClauseCount is set to 2") on the third should
+      # clause, and LuceneSearchQueryFactoryDistributor.java:766 prefixes its message.
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"compound": {"should": [{"exists": {"path": "title"}}, {"exists": {"path": "plot"}}, {"exists": {"path": "year"}}]}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "query has expanded into too many sub-queries internally: maxClauseCount is set to 2"}
+  - id: operators.compound.dismax-explain
+    title: "explain of a dismax compound reports the disjuncts and the tie breaker"
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/CompoundQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/DisjunctionMaxQuerySpec.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/creator/DisjunctionMaxQuerySpecCreator.java
+    tags: [protocol, golden]
+    setup: *movies
+    steps:
+      # CompoundQueryFactory.java:174 puts the should clauses in a DisjunctionMaxQuery, the only
+      # clause of a BooleanQuery, which Lucene rewrites to the DisjunctionMaxQuery itself. The
+      # explain tree is built from the rewritten query (ProfilingIndexSearcher.rewrite). tieBreaker
+      # is the float 0.5 from the request. The disjuncts are Lucene term queries whose shape is
+      # recorded from the Java mongot. queryPlanner verbosity has no timings.
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "explain": {"verbosity": "queryPlanner"}, "query": {"compound": {"should": [{"text": {"path": "title", "query": "godfather"}}, {"text": {"path": "title", "query": "heat"}}], "score": {"dismax": {"tieBreakerScore": 0.5}}}}}}
+        expect:
+          reply: {"explain": {"$$partial": {"query": {"type": "DisjunctionMaxQuery", "args": {"disjuncts": {"$$golden": true}, "tieBreaker": 0.5}}}}, "ok": 1}

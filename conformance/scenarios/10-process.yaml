@@ -1121,7 +1121,9 @@ scenarios:
       # window between the two servers is wide. Prometheus starts at
       # OnPremMongotBootstrapper.java:279-284, the health server at :478.
   - mongod: {stopMember: all}
-  - mongot: start
+      # A plain start waits for the gRPC port, which opens 30 ms before the health server
+      # (OnPremMongotBootstrapper.java:465-478), so this start returns at once.
+  - mongot: {start: {noWait: true}}
   - wait:
       until:
         http: {get: /metrics, port: metrics}
@@ -2715,3 +2717,1003 @@ scenarios:
       expectReceived:
         match: {command: {$$regex: "^(hello|isMaster)$"}, client: {$$partial: {application: {name: "mongot steady state sync"}}}}
         count: {$$gte: 1}
+
+  # ---------------------------------------------------------------------------------------------
+  # Config parsing: messages from the community config classes and the BSON/YAML/JSON codecs
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.config.oidc-not-supported-in-community
+  title: A complete, valid syncSource.replicaSet.oidc block fails the community edition check
+  source:
+  - src/main/java/com/xgen/mongot/util/bson/parser/BsonDocumentParser.java
+  - src/main/java/com/xgen/mongot/config/provider/community/MongoConnectionConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/OidcConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/CustomOidcConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart, files.write
+  setup:
+    mongot: {noStart: true}
+  steps:
+      # OidcConfig.validateStrict (OidcConfig.java:296-332) parses the block with an ENTERPRISE
+      # context first; every field is valid and known, so it passes. The main parse then reaches
+      # the oidc field, which is declared ENTERPRISE (MongoConnectionConfig.java:76-79), and
+      # validateEdition rejects it before parsing the value (BsonDocumentParser.java:146-149).
+  - files:
+      write:
+        path: "<configFile>"
+        fromBaseConfig: true
+        remove: [syncSource.replicaSet.scramAuth]
+        merge:
+          syncSource:
+            replicaSet:
+              oidc:
+                environment: custom
+                tokenEndpoint: "https://idp.example.com/oauth2/token"
+                clientId: mongot
+                clientSecretFile: "<passwordFile>"
+                idpCaFile: "<fixtures>/certs/ca.pem"
+                scope: "api://mongod/.default"
+                audience: "api://mongod"
+                resource: "https://mongod.example.com"
+                tls: {caFile: "<fixtures>/certs/ca.pem"}
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"syncSource.replicaSet.oidc" is not supported in the COMMUNITY edition'}}}}}
+
+- id: process.config.oidc-unknown-key-is-fatal
+  title: An unknown key inside an otherwise valid oidc block is fatal, ahead of the edition check
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/OidcConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/CustomOidcConfig.java
+  - src/main/java/com/xgen/mongot/util/bson/parser/BsonParseContext.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart, files.write
+  setup:
+    mongot: {noStart: true}
+  steps:
+      # The strict pre-parse succeeds and then throws its first unknown-field exception
+      # (OidcConfig.java:325-330). The expected list is every field the parser asked for, sorted
+      # (OidcConfig.java:278-283, CustomOidcConfig.java:35-46).
+  - files:
+      write:
+        path: "<configFile>"
+        fromBaseConfig: true
+        remove: [syncSource.replicaSet.scramAuth]
+        merge:
+          syncSource:
+            replicaSet:
+              oidc:
+                environment: custom
+                tokenEndpoint: "https://idp.example.com/oauth2/token"
+                clientId: mongot
+                clientSecretFile: "<passwordFile>"
+                idpCaFile: "<fixtures>/certs/ca.pem"
+                tls: {caFile: "<fixtures>/certs/ca.pem"}
+                clientSecret: "inline-secret"
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"syncSource.replicaSet.oidc" unrecognized field "clientSecret". Expected fields are: audience, clientId, clientSecretFile, environment, idpCaFile, resource, scope, tls, tokenEndpoint'}}}}}
+
+- id: process.config.scram-tls-ca-without-tls
+  title: A scramAuth caFile with tls disabled is rejected
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/TlsConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/SyncSourceConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        syncSource:
+          replicaSet:
+            scramAuth: {tls: {enabled: false, caFile: "<fixtures>/certs/ca.pem"}}
+  steps:
+      # Validation runs on the syncSource parser (SyncSourceConfig.java:81), so the path is
+      # "syncSource". TlsConfig.java:39-40.
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"syncSource" tls must be enabled when caFile is configured'}}}}}
+
+- id: process.config.scram-tls-password-without-cert
+  title: A scramAuth tlsCertificateKeyFilePasswordFile without tlsCertificateKeyFile is rejected
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/TlsConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        syncSource:
+          replicaSet:
+            scramAuth: {tls: {enabled: true, tlsCertificateKeyFilePasswordFile: "<passwordFile>"}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"syncSource" tlsCertificateKeyFile is required when tlsCertificateKeyFilePasswordFile is provided'}}}}}           # TlsConfig.java:43-49
+
+- id: process.config.x509-without-cert
+  title: x509 auth requires tlsCertificateKeyFile
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/X509Config.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart, files.write
+  setup:
+    mongot: {noStart: true}
+  steps:
+  - files:
+      write:
+        path: "<configFile>"
+        fromBaseConfig: true
+        remove: [syncSource.replicaSet.scramAuth]
+        merge: {syncSource: {replicaSet: {x509: {caFile: "<fixtures>/certs/ca.pem"}}}}
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"syncSource" tlsCertificateKeyFile is required using x509 auth'}}}}}           # X509Config.java:92-93
+
+- id: process.config.metrics-tls-blank-cert
+  title: An empty metrics.tls.certificateKeyFile is rejected
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/MetricsConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        metrics: {tls: {certificateKeyFile: "", caFile: "<fixtures>/certs/ca.pem"}}
+  steps:
+      # Path.of("") is a valid empty path, so PathField accepts it and the blank check fires
+      # (MetricsConfig.java:133-135).
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"metrics.tls" certificateKeyFile must not be empty'}}}}}
+
+- id: process.config.metrics-tls-blank-ca
+  title: An empty metrics.tls.caFile is rejected
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/MetricsConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        metrics: {tls: {certificateKeyFile: "<fixtures>/certs/mongot-server.pem", caFile: ""}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"metrics.tls" caFile must not be empty'}}}}}           # MetricsConfig.java:136-137
+
+- id: process.config.path-with-nul
+  title: A path containing a NUL character is rejected by the path parser
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/parser/PathField.java
+  - src/main/java/com/xgen/mongot/config/provider/community/MetricsConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        metrics: {tls: {certificateKeyFile: "cert\0.pem", caFile: "<fixtures>/certs/ca.pem"}}
+  steps:
+      # On Linux, Path.of throws InvalidPathException("Nul character not allowed") for a NUL in
+      # the string, and PathField prefixes its message (PathField.java:17-19).
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"metrics.tls.certificateKeyFile" could not parse as path: Nul character not allowed'}}}}}
+
+- id: process.config.disk-initial-sync-pause-below-resume
+  title: pauseInitialSyncThreshold must not be below resumeInitialSyncThreshold
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/DiskMonitorConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+            # Replication thresholds keep their defaults (0.90 / 0.85), so the first check passes.
+        advancedConfigs: {diskMonitor: {pauseInitialSyncThreshold: 0.70, resumeInitialSyncThreshold: 0.75}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"advancedConfigs.diskMonitor" pauseInitialSyncThreshold must be greater than or equal to resumeInitialSyncThreshold'}}}}}           # DiskMonitorConfig.java:55-61
+
+- id: process.config.ftdc-directory-too-small
+  title: advancedConfigs.ftdc.directorySizeMb below 10 is rejected
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/FtdcCommunityConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+        advancedConfigs: {ftdc: {directorySizeMb: 9, fileSizeMb: 1}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"advancedConfigs.ftdc" directorySizeMb must be greater than or equal to 10mb'}}}}}           # FtdcCommunityConfig.java:102-106
+
+- id: process.config.ftdc-file-too-small
+  title: advancedConfigs.ftdc.fileSizeMb below 1 is rejected
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/FtdcCommunityConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  setup:
+    mongot:
+      noStart: true
+      config:
+            # The field has no positivity check of its own, so 0 reaches the semantic check.
+        advancedConfigs: {ftdc: {directorySizeMb: 20, fileSizeMb: 0}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: '"advancedConfigs.ftdc" fileSizeMb must be greater than or equal to 1mb'}}}}}           # FtdcCommunityConfig.java:108-110
+
+- id: process.config.empty-config-file
+  title: An empty config file has no root document
+  source:
+  - src/main/java/com/xgen/mongot/util/bson/YamlCodec.java
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfig.java
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart, files.write
+  setup:
+    mongot: {noStart: true}
+  steps:
+      # SnakeYAML loads an empty stream as null, which is not a Map, and String.format renders it
+      # as "null" (YamlCodec.java:37-49).
+  - files: {write: {path: "<configFile>", content: ""}}
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to parse config file", attr: {$$partial: {crashLog: {$$contains: "no document at root level: null"}}}}}
+
+- id: process.crash.config-journal-not-json-message
+  title: The config journal crash carries the JSON parser's message with the file content
+  source:
+  - src/main/java/com/xgen/mongot/util/bson/JsonCodec.java
+  - src/main/java/com/xgen/mongot/config/backup/ConfigJournalV1.java
+  - src/main/java/com/xgen/mongot/config/manager/DefaultConfigManager.java
+  tags: [restart, error, needs-hook]     # files.write, startExpectFailure.log
+  steps:
+  - mongot: stop
+  - files: {write: {path: "<dataDir>/configJournal.json", content: "{ this is not json"}}
+      # ConfigJournalV1.fromFileIfExists reads the file and calls JsonCodec.fromJson
+      # (ConfigJournalV1.java:196-197), which wraps the driver's JSON error as
+      # "Failed to parse:" + json with no space (JsonCodec.java:126-131).
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to read config journal", attr: {$$partial: {crashLog: {$$contains: "Failed to parse:{ this is not json"}}}}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Index catalog entries that do not parse
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.catalog.created-at-not-a-date
+  title: A catalog definition whose definitionVersionCreatedAt is not a date is logged as unparsable
+  source:
+  - src/main/java/com/xgen/mongot/util/bson/parser/DateUtil.java
+  - src/main/java/com/xgen/mongot/index/definition/IndexDefinition.java
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfigUpdater.java
+  tags: [error, needs-hook]     # logs.expectLine
+  setup:
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+      - ns: __mdb_internal_search.indexCatalog
+        docs:
+        - _id: {collectionUuid: {$binary: {base64: "wP/uAAAAQACAAAAAAAAAAQ==", subType: "04"}}, indexName: baddate}
+          indexId: {$oid: "65a0000000000000000000a3"}
+          schemaVersion: 1
+          definition: {indexID: {$oid: "65a0000000000000000000a3"}, name: baddate, database: test, lastObservedCollectionName: movies, collectionUUID: {$binary: {base64: "wP/uAAAAQACAAAAAAAAAAQ==", subType: "04"}}, mappings: {dynamic: true}, definitionVersion: {$numberLong: "1"}, definitionVersionCreatedAt: "yesterday"}
+          customerDefinition: {mappings: {dynamic: true}}
+  steps:
+      # The format is yyyy-MM-dd'T'HH:mm:ss'Z' (DateUtil.java:14-15). DateTimeParseException's
+      # message is "Text '<input>' could not be parsed at index <n>", and DateUtil reports it on
+      # the definitionVersionCreatedAt child context (DateUtil.java:22-27). The updater logs the
+      # parse error once per entry (CommunityConfigUpdater.java:180-192).
+  - logs:
+      expectLine:
+        $$partial:
+          s: WARN
+          msg: "Index definition in Authoritative Index Catalog is unparsable; keeping local index as unreadable"
+          attr: {$$partial: {indexName: baddate, parseError: "\"definitionVersionCreatedAt\" could not be parsed: Text 'yesterday' could not be parsed at index 0"}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Config manager change plan
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.config-manager.change-plan-logged
+  title: Each config change logs the plan as JSON with added, dropped, modified and unmodified indexes
+  source:
+  - src/main/java/com/xgen/mongot/config/manager/DesiredConfigStateUpdater.java
+  - src/main/java/com/xgen/mongot/config/manager/ConfigManagerChangePlan.java
+  - src/main/java/com/xgen/mongot/config/manager/ModifiedIndexInformation.java
+  - src/main/java/com/xgen/mongot/config/manager/ConfigManagerChangePlanner.java
+  - src/main/java/com/xgen/mongot/util/bson/JsonCodec.java
+  tags: [needs-hook]     # logs.expectLine
+  setup:
+    mongot:
+      flags: ["--internalListAllIndexesForTesting"]
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "Heat"}]
+  steps:
+      # logPlanInfo logs JsonCodec.toJson(plan) only when the plan has changes
+      # (DesiredConfigStateUpdater.java:215-221). The community defaults leave losslessJsonCodec
+      # off (Feature.java:65, FeatureFlags.java:288-308), so the lossy relaxed writer is used and
+      # ObjectIds are bare strings (JsonCodec.java:82-86). Field order is the toBson order
+      # (ConfigManagerChangePlan.java:57-67, ModifiedIndexInformation.java:87-95).
+  - client:
+      stream: m
+      method: manage
+      send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {createSearchIndexes: movies, indexes: [{name: default, definition: {mappings: {dynamic: true}}}]}}
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: default}]}}
+  - logs:
+      expectLine:
+        $$partial:
+          s: INFO
+          msg: "Created plan"
+          attr: {$$partial: {configManagerChangePlan: {$$regex: '^\{"addedIndexDefinitions": \[\{.*"name": "default".*\}\], "droppedIndexes": \[\], "modifiedIndexes": \[\], "unmodifiedIndexes": \[\]\}$'}}}
+  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 60000}
+      # Changing the mappings bumps definitionVersion (AicUpdateSearchIndexCommand.java:187), so the
+      # reasons are MAPPINGS then DEFINITION_VERSION, in the order the planner checks them
+      # (ConfigManagerChangePlanner.java:351-375, IndexChangeReason.java:8,14). There is no staged
+      # generation yet, so the type is DIFFERENT_FROM_LIVE_NO_STAGED.
+  - client:
+      stream: m
+      method: manage
+      send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {updateSearchIndex: movies, name: default, definition: {mappings: {dynamic: false, fields: {title: {type: string}}}}}}
+    expect: {reply: {ok: 1}}
+  - logs:
+      expectLine:
+        $$partial:
+          s: INFO
+          msg: "Created plan"
+          attr: {$$partial: {configManagerChangePlan: {$$regex: '^\{"addedIndexDefinitions": \[\], "droppedIndexes": \[\], "modifiedIndexes": \[\{"indexId": "[0-9a-f]{24}", "type": "DIFFERENT_FROM_LIVE_NO_STAGED", "existingDefinitions": \[\{.*\}\], "desiredDefinition": \{.*\}, "reasons": \["mappings have changed", "definitionVersion has changed"\]\}\], "unmodifiedIndexes": \[\]\}$'}}}
+  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 60000}
+  - client:
+      stream: m
+      method: manage
+      send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {dropSearchIndex: movies, name: default}}
+    expect: {reply: {ok: 1}}
+  - logs:
+      expectLine:
+        $$partial:
+          s: INFO
+          msg: "Created plan"
+          attr: {$$partial: {configManagerChangePlan: {$$regex: '^\{"addedIndexDefinitions": \[\], "droppedIndexes": \["[0-9a-f]{24}"\], "modifiedIndexes": \[\], "unmodifiedIndexes": \[\]\}$'}}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Tuning keys that have an observable effect, or at least must start and serve
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.config.querying-max-clause-limit
+  title: advancedConfigs.querying.lucene.maxClauseLimit sets the Lucene clause limit for queries
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityQueryingConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/LuceneConfigMapper.java
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneGlobalSettings.java
+  - src/main/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributor.java
+  tags: [error, needs-hook]     # logs.expectLine
+  setup:
+    mongot:
+      config:
+        advancedConfigs:
+          querying:
+            lucene: {maxClauseLimit: 5, vectorFloorSegmentMB: 4.0}
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "heat wave"}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - logs:
+      expectLine: {$$partial: {s: INFO, msg: "Lucene max clause count set", attr: {$$partial: {maxClauseCount: 5}}}}           # LuceneGlobalSettings.java:13-22, LuceneConfigMapper.java:75
+  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 60000}
+  - client: {stream: s1, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "heat wave", path: title}}}}
+    expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: [{_id: 1, $searchScore: {$$type: double}}]}}}}}
+      # Eight terms make eight SHOULD clauses under lucene.standard. Lucene's TooManyClauses
+      # message is "maxClauseCount is set to 5" (its nested-clause variant ends the same way);
+      # the query factory wraps it as "query has expanded into too many sub-queries internally:"
+      # (LuceneSearchQueryFactoryDistributor.java:763-766), and a TooManyClauses reaching the
+      # command handler is user-facing as well (UserFacingException.java:12-17).
+  - client: {stream: s1, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "one two three four five six seven eight", path: title}}}}
+    expect: {reply: {$$partial: {ok: 0, errmsg: {$$contains: "maxClauseCount is set to 5"}}}}
+
+- id: process.config.admission-virtual-queue
+  title: searchQueryAdmissionControl.virtualQueueCapacity turns the bounded queue into an unbounded one with a virtual capacity
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/SearchQueryAdmissionControlConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/SearchQueryAdmissionControlConfigMapper.java
+  - src/main/java/com/xgen/mongot/server/executors/RegularBlockingRequestSettings.java
+  - src/main/java/com/xgen/mongot/server/executors/BulkheadCommandExecutor.java
+  tags: [needs-hook]     # logs.expectLine
+  setup:
+    mongot:
+      config:
+        advancedConfigs:
+          searchQueryAdmissionControl: {threadPoolSizeMultiplier: 1.0, queueCapacityMultiplier: 2.0, virtualQueueCapacity: true}
+  steps:
+      # A pool and a queue multiplier with virtualQueueCapacity true select
+      # FIXED_POOL_UNBOUNDED_QUEUE (RegularBlockingRequestSettings.java:73-90). The pool size and
+      # capacity are ceil(multiplier * CPUs) (RegularBlockingRequestSettings.java:39-60), so only
+      # their form is fixed here.
+  - logs:
+      expectLine: {$$partial: {s: INFO, msg: {$$regex: "^Regular blocking bulkhead executor configured: mode=FIXED_POOL_UNBOUNDED_QUEUE, poolSize=[0-9]+, virtualQueueCapacity=[0-9]+$"}}}           # BulkheadCommandExecutor.java:133-138
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+
+- id: process.config.indexing-replication-tuning-starts
+  title: Merge, synonym and change stream decoding keys at non-default values start and index
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityIndexingConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityReplicationConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/LuceneConfigMapper.java
+  tags: [needs-hook]     # logs.expectNoLine
+  setup:
+    mongot:
+      config:
+        advancedConfigs:
+          indexing:
+            lucene:
+              mergePolicy: {tiered: {vectorMergePolicy: {mergeBudgetMb: 512}}}
+              mergeScheduler: {concurrent: {maxThreadCount: 2}}
+          replication:
+            mongodb: {numConcurrentSynonymSyncs: 2, numChangeStreamDecodingThreads: 2}
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "heat"}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+      # These keys only size thread pools and merge budgets, which have no protocol-visible effect.
+  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 60000}
+  - client: {stream: s1, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "heat", path: title}}}}
+    expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: [{_id: 1, $searchScore: {$$type: double}}]}}}}}
+  - logs:
+      expectNoLine: {$$partial: {msg: {$$contains: "Ignoring unrecognized field(s)"}}}
+
+- id: process.config.auto-embedding-materialized-view-tuning
+  title: autoEmbedding.materializedView keys at non-default values are applied and an autoEmbed index still reaches READY
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityAutoEmbeddingConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/AutoEmbeddingMaterializedViewConfigMapper.java
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/AutoEmbeddingMaterializedViewConfig.java
+  - src/main/java/com/xgen/mongot/index/mongodb/MaterializedViewWriter.java
+  - src/main/java/com/xgen/mongot/embedding/mongodb/leasing/Lease.java
+  tags: [replication, needs-hook]     # setup.files, logs.expectLine, logs.expectNoLine, mongod.find
+  setup: &procAeSetup
+    files:
+    - {path: "<secretsDir>/query.key", content: "test-query-key", mode: "0600"}
+    - {path: "<secretsDir>/indexing.key", content: "test-indexing-key", mode: "0600"}
+    mongot:
+      config:
+        embedding:
+          providerEndpoint: "<embeddingUrl>"
+          queryKeyFile: "<secretsDir>/query.key"
+          indexingKeyFile: "<secretsDir>/indexing.key"
+          isAutoEmbeddingViewWriter: true
+        advancedConfigs:
+          autoEmbedding:
+            materializedView:
+              numEmbeddingThreads: 2
+              matViewWriterMaxConnections: 8
+              maxInFlightEmbeddingGetMores: 3
+              embeddingGetMoreBatchSize: 50
+              numChangeStreamDecodingThreads: 2
+              requestRateLimitBackoffMs: 200
+              mvWriteRateLimitRps: 50
+              embeddingProviderRpsLimit: 20
+              globalMemoryBudgetHeapPercent: 80
+              perBatchMemoryBudgetHeapPercent: 25
+    embedding: {model: voyage-4, dimensions: 256, vector: hash}
+    mongod:
+      collections:
+      - ns: test.products
+        uuid: "09000000-0000-4000-8000-0000000000a1"
+        docs:
+        - {_id: 1, description: "a red bicycle"}
+        - {_id: 2, description: "a blue car"}
+  steps:
+      # The rate limiter is built only when mvWriteRateLimitRps is set (MaterializedViewWriter.java:438-444).
+  - logs:
+      expectLine: {$$partial: {s: INFO, msg: "MV write rate limiter configured at 50 RPS"}}
+      # The memory budget percents log a default line only when unset
+      # (AutoEmbeddingMaterializedViewConfig.java:955-966).
+  - logs:
+      expectNoLine: {$$partial: {msg: "globalMemoryBudgetHeapPercent not configured, defaulting to 100%."}}
+  - logs:
+      expectNoLine: {$$partial: {msg: "perBatchMemoryBudgetHeapPercent not configured, defaulting to 50%."}}
+  - client: &procCreateAe
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: products
+        collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}
+        $db: test
+        userCommand:
+          createSearchIndexes: products
+          indexes:
+          - name: ae
+            type: vectorSearch
+            definition:
+              fields:
+              - {type: autoEmbed, path: description, model: voyage-4, modality: text, numDimensions: 256, similarity: euclidean}
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 60000}
+      # The lease keeps one status entry per index definition version; the new index is version 0
+      # and STEADY once READY (Lease.java:52-58, 320-361).
+  - wait:
+      until:
+        mongod: {find: {ns: __mdb_internal_search.auto_embedding_leases, filter: {}}}
+        expect: {docs: [{$$partial: {latestIndexDefinitionVersion: "0", indexDefinitionVersionStatusMap: {"0": {isQueryable: true, indexStatusCode: STEADY}}}}]}
+      timeoutMs: 30000
+
+- id: process.config.tracing-otlp-ca-certificate
+  title: tracing.otlp.caCertificateFile is read and validated at startup, even with tracing disabled
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/OtlpTracingConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/OtlpExporterFactory.java
+  tags: [needs-hook]     # logs.expectNoLine
+  setup:
+    mongot:
+      config:
+        tracing: {enabled: false, otlp: {endpoint: "https://collector.example.com:4317", caCertificateFile: "<fixtures>/certs/ca.pem"}}
+  steps:
+      # The value is validated by reading the PEM bundle while the config is parsed
+      # (OtlpTracingConfig.java:22-27, OtlpExporterFactory.java:116-132), so a valid CA file lets
+      # mongot start.
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - logs:
+      expectNoLine: {$$partial: {msg: {$$contains: "Ignoring unrecognized field(s)"}}}
+
+  # ---------------------------------------------------------------------------------------------
+  # mongod error codes with a mongot-visible effect
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.mongod-errors.overload-rejection-steady-state
+  title: An AdmissionQueueOverflow (433) on a change stream getMore is counted as an overload rejection
+  source:
+  - src/main/java/com/xgen/mongot/util/mongodb/Errors.java
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/OverloadRejectionMetrics.java
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamMongoCursorClient.java
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/MongoExceptionUtils.java
+  tags: [replication, fault]
+  setup:
+    mongot:
+      flags: ["--internalListAllIndexesForTesting"]
+    mongod:
+      topology: replicaSet
+      collections:
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, title: "heat"}]}
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 60000}
+      # AdmissionQueueOverflow is in OVERLOAD_REJECTION_ERROR_CODES (Errors.java:77,123-127). The
+      # change stream cursor client records it with phase steadyState
+      # (ChangeStreamMongoCursorClient.java:163,222; OverloadRejectionMetrics.java:52-61).
+  - mongod: {fault: {match: {command: getMore, collection: movies}, times: 1, reply: {ok: 0, code: 433, codeName: AdmissionQueueOverflow, errmsg: "injected"}}}
+  - wait:
+      until:
+        http: {get: /metrics, port: metrics}
+        expect: {status: 200, text: {$$regex: "(?m)^mongot_replication_overloadRejections_total\\{[^}]*code=\"433\"[^}]*phase=\"steadyState\"[^}]*\\} [1-9]"}}
+      timeoutMs: 30000
+  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 60000}
+
+- id: process.mongod-errors.overload-rejection-initial-sync
+  title: An InterruptedDueToOverload (473) on the initial sync scan is counted as an overload rejection
+  source:
+  - src/main/java/com/xgen/mongot/util/mongodb/Errors.java
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/OverloadRejectionMetrics.java
+  - src/main/java/com/xgen/mongot/replication/mongodb/initialsync/DefaultInitialSyncMongoClient.java
+  tags: [replication, fault]
+  setup:
+    mongot:
+      flags: ["--internalListAllIndexesForTesting"]
+    mongod:
+      topology: replicaSet
+      collections:
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, title: "heat"}, {_id: 2, title: "wave"}]}
+  steps:
+      # DefaultInitialSyncMongoClient wraps the scan and change stream clients and records
+      # overload codes with phase initialSync (DefaultInitialSyncMongoClient.java:65-100).
+  - mongod: {fault: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, times: 1, reply: {ok: 0, code: 473, codeName: InterruptedDueToOverload, errmsg: "injected"}}}
+  - client:
+      stream: m
+      method: manage
+      send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {createSearchIndexes: movies, indexes: [{name: default, definition: {mappings: {dynamic: true}}}]}}
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: default}]}}
+  - wait:
+      until:
+        http: {get: /metrics, port: metrics}
+        expect: {status: 200, text: {$$regex: "(?m)^mongot_replication_overloadRejections_total\\{[^}]*code=\"473\"[^}]*phase=\"initialSync\"[^}]*\\} [1-9]"}}
+      timeoutMs: 30000
+  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 120000}
+
+- id: process.mongod-errors.auth-restriction-unmet
+  title: AuthenticationRestrictionUnmet (214) during SCRAM authentication counts a handshake failure
+  source:
+  - src/main/java/com/xgen/mongot/util/mongodb/Errors.java
+  - src/main/java/com/xgen/mongot/util/mongodb/InstrumentedServerListenerFactory.java
+  tags: [fault, restart, needs-hook]     # mongod.member
+  steps:
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+      # Restarting the members drops every pooled connection, so the clients authenticate again
+      # and every saslContinue fails. A code in INVALID_AUTHENTICATION_ERROR_CODES
+      # (Errors.java:147-153) on the resulting server description increments
+      # mongoClient.auth.handshakeFailure with mechanism "scram" for a credential without an
+      # explicit mechanism (InstrumentedServerListenerFactory.java:143-167,335-352).
+  - mongod: {fault: {match: {command: saslContinue}, times: always, reply: {ok: 0, code: 214, codeName: AuthenticationRestrictionUnmet, errmsg: "injected"}}}
+  - mongod: {stopMember: all}
+  - mongod: {startMember: all}
+  - wait:
+      until:
+        http: {get: /metrics, port: metrics}
+        expect: {status: 200, text: {$$regex: "(?m)^mongot_[A-Za-z_]*mongoClient_auth_handshakeFailure_total\\{[^}]*mechanism=\"scram\"[^}]*stage=\"handshake\"[^}]*\\} [1-9]"}}
+      timeoutMs: 60000
+  - mongod: {clearFaults: true}
+
+- id: process.mongod-errors.auth-schema-incompatible
+  title: AuthSchemaIncompatible (69) during SCRAM authentication counts a handshake failure
+  source:
+  - src/main/java/com/xgen/mongot/util/mongodb/Errors.java
+  - src/main/java/com/xgen/mongot/util/mongodb/InstrumentedServerListenerFactory.java
+  tags: [fault, restart, needs-hook]     # mongod.member
+  steps:
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - mongod: {fault: {match: {command: saslContinue}, times: always, reply: {ok: 0, code: 69, codeName: AuthSchemaIncompatible, errmsg: "injected"}}}
+  - mongod: {stopMember: all}
+  - mongod: {startMember: all}
+  - wait:
+      until:
+        http: {get: /metrics, port: metrics}
+        expect: {status: 200, text: {$$regex: "(?m)^mongot_[A-Za-z_]*mongoClient_auth_handshakeFailure_total\\{[^}]*mechanism=\"scram\"[^}]*stage=\"handshake\"[^}]*\\} [1-9]"}}
+      timeoutMs: 60000
+  - mongod: {clearFaults: true}
+
+- id: process.mongod-errors.initial-sync-id-mismatch-logged
+  title: A changed $initialSyncId resync is logged with the synthesized InitialSyncIdMismatch error
+  source:
+  - src/main/java/com/xgen/mongot/util/mongodb/Errors.java
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/CollectionScanCommandMongoClient.java
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/InitialSyncException.java
+  - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java
+  tags: [replication, fault, error, needs-hook]     # fault.transformReply, logs.expectLine, setup.mongod.collections[].generate
+  setup:
+    mongot: {flags: ["--internalListAllIndexesForTesting"]}
+    mongod:
+      topology: replicaSet
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        generate: {count: 300, doc: {tag: seed}}
+  steps:
+      # A changed $initialSyncId between batches throws a MongoCommandException with code 8132701
+      # and codeName InitialSyncIdMismatch (CollectionScanCommandMongoClient.java:269-271,
+      # InitialSyncException.java:319-325). The driver renders it as
+      # "Command execution failed on MongoDB server with error 8132701 (InitialSyncIdMismatch)". REQUIRES_RESYNC without
+      # RETAIN_FAILED_INITIAL_SYNC_DATA_ON_DISK (off in community, FeatureFlags.java:288-308)
+      # schedules a resync that logs the cause (ReplicationIndexManager.java:788-793,1306-1310).
+  - mongod:
+      fault:
+        match: {command: getMore, ns: test.movies}
+        times: 1
+        transformReply: {set: {cursor.postBatchResumeToken.$initialSyncId: {$binary: {base64: "AAAAAAAAQACAAAAAAAAAAA==", subType: "04"}}}}
+  - client:
+      stream: m
+      method: manage
+      send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {createSearchIndexes: movies, indexes: [{name: default, definition: {mappings: {dynamic: true}}}]}}
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: default}]}}
+  - logs:
+      expectLine:
+        $$partial:
+          s: INFO
+          msg: {$$regex: "^Error while trying to sync .*\\. Retrying in [0-9]+ seconds$"}
+          attr: {$$partial: {stack_trace: {$$contains: "Command execution failed on MongoDB server with error 8132701 (InitialSyncIdMismatch)"}}}
+
+- id: process.mongod-errors.missing-initial-sync-id-logged
+  title: A postBatchResumeToken without $initialSyncId is logged with the synthesized IDLFailedToParse error
+  source:
+  - src/main/java/com/xgen/mongot/util/mongodb/Errors.java
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/CollectionScanCommandMongoClient.java
+  - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java
+  tags: [replication, fault, error, needs-hook]     # fault.transformReply, logs.expectLine, setup.mongod.collections[].generate
+  setup:
+    mongot: {flags: ["--internalListAllIndexesForTesting"]}
+    mongod:
+      topology: replicaSet
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        generate: {count: 300, doc: {tag: seed}}
+  steps:
+      # getMissingFieldMongoCommandException builds code 40414, codeName IDLFailedToParse and
+      # errmsg "Missing field initialSyncId" (CollectionScanCommandMongoClient.java:265-282). The
+      # natural-order failure resyncs through failRetainOrResync (ReplicationIndexManager.java:796-801).
+  - mongod:
+      fault:
+        match: {command: getMore, ns: test.movies}
+        times: 1
+        transformReply: {unset: [cursor.postBatchResumeToken.$initialSyncId]}
+  - client:
+      stream: m
+      method: manage
+      send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {createSearchIndexes: movies, indexes: [{name: default, definition: {mappings: {dynamic: true}}}]}}
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: default}]}}
+  - logs:
+      expectLine:
+        $$partial:
+          s: INFO
+          msg: {$$regex: "^Error while trying to sync .*\\. Retrying in [0-9]+ seconds$"}
+          attr: {$$partial: {stack_trace: {$$contains: "Command execution failed on MongoDB server with error 40414 (IDLFailedToParse): 'Missing field initialSyncId'"}}}
+
+- id: process.mongod-errors.synonym-scan-shard-not-found
+  title: ShardNotFound (70) on the synonym collection scan is a known transient code and is retried without a warning
+  source:
+  - src/main/java/com/xgen/mongot/util/mongodb/Errors.java
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/SynonymSyncException.java
+  - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymMappingManager.java
+  tags: [replication, fault, slow, needs-hook]     # logs.expectNoLine
+  setup:
+    mongod:
+      collections:
+      - ns: test.t
+        uuid: "c0ffee00-0000-4000-8000-0000000000f1"
+        docs: [{_id: 1, f: "my car"}, {_id: 2, f: "an automobile"}]
+      - ns: test.syn
+        uuid: "c0ffee00-0000-4000-8000-0000000000f2"
+        docs: [{_id: 1, mappingType: "equivalent", synonyms: ["car", "automobile"]}]
+  steps:
+      # Codes in NON_INVALIDATING_MONGO_ERROR_CODES_REQUIRING_SCAN become TRANSIENT without the
+      # "unknown exception from mongo client" warning that other codes get
+      # (SynonymSyncException.java:170-184). TRANSIENT schedules another collection scan after the
+      # 30 s transient backoff (SynonymMappingManager.java:39,444-447).
+  - mongod: {fault: {match: {command: find, ns: test.syn}, times: 1, reply: {ok: 0, code: 70, codeName: ShardNotFound, errmsg: "injected"}}}
+  - client:
+      stream: m
+      method: manage
+      send: {manageSearchIndex: t, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-0000000000f1"}, userCommand: {createSearchIndexes: t, indexes: [{name: default, definition: {mappings: {dynamic: false, fields: {f: {type: string}}}, synonyms: [{name: m, analyzer: lucene.standard, source: {collection: syn}}]}}]}}
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: default}]}}
+  - wait:
+      until:
+        client: {stream: w, method: manage, send: {manageSearchIndex: t, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-0000000000f1"}, $db: test, userCommand: {$listSearchIndexes: {}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {name: default, synonymMappingStatus: READY}}]}}}}}
+      timeoutMs: 90000
+  - mongod: {expectReceived: {match: {command: find, ns: test.syn}, count: {$$gte: 2}}}
+  - logs:
+      expectNoLine: {$$partial: {msg: "unknown exception from mongo client"}}
+
+- id: process.mongod-errors.mv-user-writes-blocked
+  title: UserWritesBlocked (371) on a materialized view write is counted and retried
+  source:
+  - src/main/java/com/xgen/mongot/util/mongodb/Errors.java
+  - src/main/java/com/xgen/mongot/embedding/utils/MongoClientOperationExecutor.java
+  - src/main/java/com/xgen/mongot/index/mongodb/MaterializedViewWriter.java
+  tags: [replication, fault, needs-hook]     # setup.files
+  setup: *procAeSetup
+  steps:
+      # MV writes go through MongoClientOperationExecutor with the "materializedViewWriter" metrics
+      # namespace (MaterializedViewWriter.java:166, 438). 371 is not retryable inside the executor
+      # (MongoClientOperationExecutor.java:280-303), so it increments
+      # mongodUserWritesBlockedErrors and becomes a MaterializedViewTransientException that the
+      # writer retries later (MongoClientOperationExecutor.java:176-180).
+  - mongod: {fault: {match: {command: update, update: {$$regex: "^[0-9a-f]{24}-[0-9a-f]{32}-1-0$"}}, times: 1, reply: {ok: 0, code: 371, codeName: UserWritesBlocked, errmsg: "injected"}}}
+  - client: *procCreateAe
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 120000}
+  - http: {get: /metrics, port: metrics}
+    expect: {status: 200, text: {$$regex: "(?m)^mongot_materializedViewWriter_mongodUserWritesBlockedErrors_total(\\{[^}]*\\})? [1-9]"}}
+
+- id: process.mongod-errors.mv-disk-full
+  title: ExceededDiskLimit (14031) on a materialized view write is counted and retried
+  source:
+  - src/main/java/com/xgen/mongot/util/mongodb/Errors.java
+  - src/main/java/com/xgen/mongot/embedding/utils/MongoClientOperationExecutor.java
+  tags: [replication, fault, needs-hook]     # setup.files
+  setup: *procAeSetup
+  steps:
+  - mongod: {fault: {match: {command: update, update: {$$regex: "^[0-9a-f]{24}-[0-9a-f]{32}-1-0$"}}, times: 1, reply: {ok: 0, code: 14031, codeName: ExceededDiskLimit, errmsg: "injected"}}}
+  - client: *procCreateAe
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 120000}
+  - http: {get: /metrics, port: metrics}
+    expect: {status: 200, text: {$$regex: "(?m)^mongot_materializedViewWriter_mongodDiskFullErrors_total(\\{[^}]*\\})? [1-9]"}}           # MongoClientOperationExecutor.java:171-175,235-238
+
+- id: process.mongod-errors.mv-system-overloaded
+  title: PooledConnectionAcquisitionRejected (450) on a materialized view write is counted as system overload
+  source:
+  - src/main/java/com/xgen/mongot/util/mongodb/Errors.java
+  - src/main/java/com/xgen/mongot/embedding/utils/MongoClientOperationExecutor.java
+  tags: [replication, fault, needs-hook]     # setup.files
+  setup: *procAeSetup
+  steps:
+  - mongod: {fault: {match: {command: update, update: {$$regex: "^[0-9a-f]{24}-[0-9a-f]{32}-1-0$"}}, times: 1, reply: {ok: 0, code: 450, codeName: PooledConnectionAcquisitionRejected, errmsg: "injected"}}}
+  - client: *procCreateAe
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 120000}
+  - http: {get: /metrics, port: metrics}
+    expect: {status: 200, text: {$$regex: "(?m)^mongot_materializedViewWriter_mongodSystemOverloadErrors_total(\\{[^}]*\\})? [1-9]"}}           # MongoClientOperationExecutor.java:181-185,245-248
+
+  # ---------------------------------------------------------------------------------------------
+  # Embedding provider responses that do not parse
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.embedding.response-invalid-base64
+  title: A Voyage response whose embedding is not base64 fails the query with the parse error
+  source:
+  - src/main/java/com/xgen/mongot/embedding/providers/configs/VoyageApiSchema.java
+  - src/main/java/com/xgen/mongot/embedding/providers/clients/VoyageClient.java
+  tags: [error, fault, replication, needs-hook]     # setup.files, embedding.fault.body
+  setup: *procAeSetup
+  steps:
+  - client: *procCreateAe
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 60000}
+      # The response is parsed with EmbedResponse.fromBson (VoyageClient.java:886-891); the
+      # embedding string fails Base64 decoding (VoyageApiSchema.java:256-282) and the
+      # BsonParseException becomes a transient RESPONSE_PARSE_ERROR (VoyageClient.java:928-935).
+  - embedding:
+      fault:
+        times: 1
+        status: 200
+        body: {object: list, data: [{object: embedding, embedding: "!!!not-base64!!!", index: 0}], usage: {total_tokens: 3}}
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}, index: ae, path: description, query: "a red bicycle", limit: 2, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: {$$contains: "Invalid base64 for embedding"}}
+
+- id: process.embedding.response-float-length
+  title: A float embedding whose byte length is not a multiple of 4 fails the query
+  source:
+  - src/main/java/com/xgen/mongot/embedding/providers/configs/VoyageApiSchema.java
+  - src/main/java/com/xgen/mongot/embedding/providers/clients/VoyageClient.java
+  tags: [error, fault, replication, needs-hook]     # setup.files, embedding.fault.body
+  setup: *procAeSetup
+  steps:
+  - client: *procCreateAe
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 60000}
+      # The index has no quantization, so the requested dtype is float
+      # (VoyageClient.getOutputDataType). "AAAA" decodes to 3 bytes (VoyageApiSchema.java:270-275).
+  - embedding:
+      fault:
+        times: 1
+        status: 200
+        body: {object: list, data: [{object: embedding, embedding: "AAAA", index: 0}], usage: {total_tokens: 3}}
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}, index: ae, path: description, query: "a red bicycle", limit: 2, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: {$$contains: "float embedding byte length is not a multiple of 4"}}
+
+- id: process.journal.dynamic-feature-flags
+  title: dynamicFeatureFlagsJournal.json in the data directory is read at startup; a bad entry is logged, not fatal
+  source:
+  - src/main/java/com/xgen/mongot/config/manager/DefaultConfigManager.java
+  - src/main/java/com/xgen/mongot/config/backup/DynamicFeatureFlagJournal.java
+  - src/main/java/com/xgen/mongot/featureflag/dynamic/DynamicFeatureFlagConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  tags: [restart, needs-hook]     # files.write, logs.expectLine, logs.expectNoLine
+  steps:
+      # The journal lives at <dataDir>/dynamicFeatureFlagsJournal.json
+      # (OnPremMongotBootstrapper.java:1091). Community has no initial conf call, so the registry
+      # is always initialized from the journal when it exists (DefaultConfigManager.java:288-305).
+      # Unknown flag names are stored without effect (DynamicFeatureFlagRegistry.java:416-429).
+  - mongot: stop
+  - files:
+      write:
+        path: "<dataDir>/dynamicFeatureFlagsJournal.json"
+        content: '{"dynamicFeatureFlags": [{"featureFlagName": "conformanceProbe", "phase": "CONTROLLED", "allowedList": [{"$oid": "65a0000000000000000000a1"}], "blockedList": [{"$oid": "65a0000000000000000000a2"}], "rolloutPercentage": 10, "scope": "MONGOT_QUERY"}]}'
+  - mongot: start
+  - logs:
+      expectLine: {$$partial: {s: INFO, msg: "Initializing configState featureflags from dynamicFeatureflagJournal"}}
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - logs:
+      expectNoLine: {$$partial: {msg: "failed to initialize feature flags from config journal"}}
+      # rolloutPercentage is an int field (DynamicFeatureFlagConfig.java:76-77), so a string fails
+      # the parse. The error is caught and logged, and startup continues
+      # (DefaultConfigManager.java:241-247).
+  - mongot: stop
+  - files:
+      write:
+        path: "<dataDir>/dynamicFeatureFlagsJournal.json"
+        content: '{"dynamicFeatureFlags": [{"featureFlagName": "conformanceProbe", "rolloutPercentage": "ten"}]}'
+  - mongot: start
+  - logs:
+      expectLine: {$$partial: {s: ERROR, msg: "failed to initialize feature flags from config journal"}}
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+
+- id: process.catalog.index-stats-recovering-optime
+  title: A non-invalidating change stream error persists RECOVERING_NON_TRANSIENT with the last optime in indexStats
+  source:
+  - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java
+  - src/main/java/com/xgen/mongot/index/status/IndexStatus.java
+  - src/main/java/com/xgen/mongot/catalogservice/IndexStatusMapper.java
+  - src/main/java/com/xgen/mongot/catalogservice/schema/IndexStatusP.java
+  - src/main/java/com/xgen/mongot/catalogservice/schema/IndexStatsEntry.java
+  tags: [replication, fault, needs-hook]     # mongod.find
+  setup:
+    mongot:
+      flags: ["--internalListAllIndexesForTesting"]
+    mongod:
+      topology: replicaSet
+      collections:
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, title: "heat"}]}
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 60000}
+      # Hold the rebuild's first aggregate so the RECOVERING_NON_TRANSIENT status stays long
+      # enough for the indexStats writer (every 2 s under --internalListAllIndexesForTesting).
+  - mongod: {fault: {match: {command: aggregate, ns: test.movies}, times: 1, delayMs: 20000}}
+      # 286 is NON_INVALIDATING_RESYNC; handleSteadyStateNonInvalidatingResync sets
+      # IndexStatus.recoveringNonTransient(lastOptime), which carries a message and the optime
+      # (ReplicationIndexManager.java:1222-1230, IndexStatus.java:186-191). IndexStatusP persists
+      # statusCode, message and optime (IndexStatusP.java:69-84, IndexStatusMapper.java:21-27).
+  - mongod: {fault: {match: {command: getMore, collection: movies}, times: 1, reply: {ok: 0, code: 286, codeName: ChangeStreamHistoryLost, errmsg: "Resume of change stream was not possible, as the resume point may no longer be in the oplog."}}}
+  - wait:
+      until:
+        mongod: {find: {ns: __mdb_internal_search.indexStats, filter: {}}}
+        expect: {docs: [{$$partial: {mainIndex: {$$partial: {status: {statusCode: RECOVERING_NON_TRANSIENT, message: {$$type: string}, optime: {$$type: timestamp}}}}}}]}
+      timeoutMs: 20000
+  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 60000}
+
+- id: process.mongod-errors.mv-create-namespace-exists
+  title: NamespaceExists (48) on the materialized view create is treated as success
+  source:
+  - src/main/java/com/xgen/mongot/util/mongodb/Errors.java
+  - src/main/java/com/xgen/mongot/embedding/mongodb/MaterializedViewCollectionResolver.java
+  tags: [replication, fault, needs-hook]     # setup.files, logs.expectLine
+  setup: *procAeSetup
+  steps:
+      # The resolver compares the create error with 48, the code of Errors.NAMESPACE_EXISTS
+      # (Errors.java:32), and logs instead of failing (MaterializedViewCollectionResolver.java:72,
+      # 415-425). The MV writes are replaceOne upserts (MaterializedViewWriter.java:196,210), which
+      # create the collection implicitly.
+  - mongod: {fault: {match: {command: create, create: {$$regex: "^[0-9a-f]{24}-[0-9a-f]{32}-1-0$"}}, times: 1, reply: {ok: 0, code: 48, codeName: NamespaceExists, errmsg: "Collection already exists."}}}
+  - client: *procCreateAe
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}}
+  - logs:
+      expectLine: {$$partial: {s: INFO, msg: "MatView collection already exists, skipping creation", attr: {$$partial: {database: __mdb_internal_search, collectionName: {$$regex: "^[0-9a-f]{24}-[0-9a-f]{32}-1-0$"}}}}}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 60000}

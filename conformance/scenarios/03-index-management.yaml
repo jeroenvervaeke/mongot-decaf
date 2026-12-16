@@ -4150,3 +4150,315 @@ scenarios:
                         definition: { mappings: { dynamic: true } }
                         # IndexDefinition.java:81 name is mustNotBeEmpty; StringField.java:72.
                         message: 'Invalid definition: "name" cannot be empty'
+
+  # ---------------------------------------------------------------------------------------------
+  # Index-level definition checks in index/definition that the earlier create scenarios do not
+  # reach: the remaining index sort validators, hnswOptions on a flat vector field, and the strict
+  # catalog parse (IndexDefinition.fromBson) for definitions that only another writer of
+  # __mdb_internal_search.indexCatalog can produce.
+  # ---------------------------------------------------------------------------------------------
+
+  - id: index-management.create.sort-field-not-sortable
+    title: An index sort on a field whose only type is string is BadValue with the type map
+    source:
+      - src/main/java/com/xgen/mongot/server/command/management/aic/AicCreateSearchIndexesCommand.java
+      - src/main/java/com/xgen/mongot/index/definition/SearchIndexDefinition.java
+      - src/main/java/com/xgen/mongot/index/definition/IndexSortValidator.java
+      - src/main/java/com/xgen/mongot/index/definition/FieldDefinition.java
+    tags: [protocol, error]
+    setup:
+      mongod:
+        collections: [ { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [] } ]
+    steps:
+      - client:
+          method: manage
+          send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { createSearchIndexes: movies, indexes: [ { definition: { mappings: { fields: { title: { type: string } } }, sort: { title: 1 } } } ] } }
+        expect:
+          # validateSortDefinition (SearchIndexDefinition.java:598-604) runs the validators in order
+          # (IndexSortValidator.java:180-183). title is statically defined, so the sortable check
+          # fails: the map is a LinkedHashMap of field to Type enum names (IndexSortValidator.java:100-127)
+          # and the sortable set is the ImmutableSet FieldDefinition.INDEXING_SORTABLE_TYPES in
+          # declaration order (FieldDefinition.java:101-108). BadValue from AicCreateSearchIndexesCommand.java:144-146.
+          reply: { ok: 0, code: 2, codeName: BadValue, errmsg: "Sort fields are not sortable: {title=[STRING]}. Sortable types are: [BOOLEAN, DATE, NUMBER, OBJECT_ID, TOKEN, UUID]" }   # IndexSortValidator.java:128-132
+      - mongod:
+          expectReceived: { match: { command: insert, ns: __mdb_internal_search.indexCatalog }, count: 0 }
+
+  - id: index-management.create.sort-embedded-scope
+    title: An index sort field with an embeddedDocument scope is BadValue, before the static-definition check
+    source:
+      - src/main/java/com/xgen/mongot/server/command/management/aic/AicCreateSearchIndexesCommand.java
+      - src/main/java/com/xgen/mongot/index/definition/IndexSortValidator.java
+      - src/main/java/com/xgen/mongot/index/query/sort/SortOptions.java
+      - src/main/java/com/xgen/mongot/index/query/sort/EmbeddedSortScope.java
+    tags: [protocol, error]
+    setup:
+      mongod:
+        collections: [ { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [] } ]
+    steps:
+      - client:
+          method: manage
+          send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { createSearchIndexes: movies, indexes: [ { definition: { mappings: { dynamic: true }, sort: { variants.price: { order: 1, embeddedDocument: { path: variants, operator: { exists: { path: variants.price } } } } } } } ] } }
+        expect:
+          # The scope parses (SortOptions.java:40-45, EmbeddedSortScope.java:22-31; the operator is
+          # kept as raw BSON). validateNoEmbeddedScope runs before validateSortFieldsStaticallyDefined
+          # (IndexSortValidator.java:181-182), so the undefined path is not what is reported.
+          # Single field, so the HashSet print order does not matter.
+          reply: { ok: 0, code: 2, codeName: BadValue, errmsg: "embeddedDocument is not supported on an index sort for fields: [variants.price]" }   # IndexSortValidator.java:59-63
+      - mongod:
+          expectReceived: { match: { command: insert, ns: __mdb_internal_search.indexCatalog }, count: 0 }
+
+  - id: index-management.create.vector-hnsw-options-flat
+    title: hnswOptions on a vector field with indexingMethod flat is a parse error at the field
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/VectorFieldSpecification.java
+      - src/main/java/com/xgen/mongot/index/definition/VectorDataFieldDefinition.java
+      - src/main/java/com/xgen/mongot/server/command/management/definition/common/UserVectorIndexDefinition.java
+    tags: [protocol, error]
+    setup:
+      mongod:
+        collections: [ { ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [] } ]
+    steps:
+      - client:
+          method: manage
+          send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { createSearchIndexes: movies, indexes: [ { type: vectorSearch, definition: { fields: [ { type: vector, path: v, numDimensions: 3, similarity: cosine, indexingMethod: flat, hnswOptions: {} } ] } } ] } }
+        expect:
+          # VectorDataFieldDefinition.java:33 hands the field's own parser to VectorFieldSpecification,
+          # so the context is the list element (UserVectorIndexDefinition.java:41-47).
+          reply: { ok: 0, errmsg: '"userCommand.indexes[0].fields[0]" hnswOptions is only supported with "indexingMethod: hnsw".' }   # VectorFieldSpecification.java:224-230
+      - mongod:
+          expectReceived: { match: { command: insert, ns: __mdb_internal_search.indexCatalog }, count: 0 }
+
+  - id: index-management.catalog.version-id-fields-accepted
+    title: definitionVersionId, indexIDAtCreationTime and autoEmbeddingDefinitionVersion in a catalog definition pass the strict parse
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/IndexDefinition.java
+      - src/main/java/com/xgen/mongot/index/definition/SearchIndexDefinition.java
+      - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfigUpdater.java
+      - src/main/java/com/xgen/mongot/server/command/management/util/IndexMapper.java
+    tags: [protocol, replication]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        collections:
+          - *movies3
+          - ns: __mdb_internal_search.indexCatalog
+            docs:
+              - _id: { collectionUuid: { $binary: { base64: "wP/uAAAAQACAAAAAAAAAAQ==", subType: "04" } }, indexName: multi }
+                indexId: { $oid: "65a0000000000000000000a1" }
+                schemaVersion: 1
+                # The create command writes indexIDAtCreationTime (the new index id) but never
+                # definitionVersionId or autoEmbeddingDefinitionVersion (IndexMapper.java:71-74).
+                # IndexDefinition declares all three (IndexDefinition.java:92-106) and
+                # SearchIndexDefinition.fromBson reads them (SearchIndexDefinition.java:365-367), so the
+                # strict parse in CommunityConfigUpdater.java:181-183 accepts values another writer chose.
+                definition: { indexID: { $oid: "65a0000000000000000000a1" }, name: multi, database: test, lastObservedCollectionName: movies, collectionUUID: { $binary: { base64: "wP/uAAAAQACAAAAAAAAAAQ==", subType: "04" } }, mappings: { dynamic: true }, definitionVersion: { $numberLong: "2" }, definitionVersionCreatedAt: "2024-01-02T03:04:05Z", definitionVersionId: { $oid: "65c0000000000000000000c1" }, indexIDAtCreationTime: { $oid: "65c0000000000000000000c2" }, autoEmbeddingDefinitionVersion: { $numberLong: "3" } }
+                customerDefinition: { mappings: { dynamic: true } }
+    steps:
+      - wait:
+          until:
+            client: { method: manage, send: *listMulti }
+            expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { status: READY } } ] } } } } }
+          timeoutMs: 30000
+      - client: { method: manage, send: *listMulti }
+        expect:
+          reply:
+            ok: 1
+            cursor:
+              id: 0
+              ns: test.movies
+              firstBatch:
+                - { id: "65a0000000000000000000a1", name: multi, type: search, status: READY, queryable: true, latestDefinitionVersion: *lv2, latestDefinition: { mappings: { dynamic: true } }, numDocs: { $numberLong: "3" }, statusDetail: [ *realHost ] }
+
+  - id: index-management.catalog.vector-stored-source-true-unreadable
+    title: A catalog vector definition with storedSource true fails the strict parse and is reported FAILED
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/VectorIndexDefinition.java
+      - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfigUpdater.java
+      - src/main/java/com/xgen/mongot/config/provider/community/CommunityMetadataUpdater.java
+      - src/main/java/com/xgen/mongot/server/command/management/util/IndexEntryMapper.java
+    tags: [protocol, replication]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        collections:
+          - *movies3
+          - ns: __mdb_internal_search.indexCatalog
+            docs:
+              - _id: { collectionUuid: { $binary: { base64: "wP/uAAAAQACAAAAAAAAAAQ==", subType: "04" } }, indexName: vec }
+                indexId: { $oid: "65a0000000000000000000a1" }
+                schemaVersion: 1
+                definition: { type: vectorSearch, indexID: { $oid: "65a0000000000000000000a1" }, name: vec, database: test, lastObservedCollectionName: movies, collectionUUID: { $binary: { base64: "wP/uAAAAQACAAAAAAAAAAQ==", subType: "04" } }, fields: [ { type: vector, path: v, numDimensions: 3, similarity: cosine } ], storedSource: true }
+                customerDefinition: { fields: [ { type: vector, path: v, numDimensions: 3, similarity: cosine } ], storedSource: true }
+    steps:
+      - note: >-
+          The create command never stores this (index-management.create.vector-stored-source-true),
+          so only another catalog writer can. VectorIndexDefinition.fromBson rejects it with the
+          root parser context, so the message has no path (VectorIndexDefinition.java:418-421,
+          BsonParseContext.java:111-112). The type still thin-parses as vectorSearch.
+        wait:
+          until:
+            client:
+              method: manage
+              send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: {} } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { status: FAILED } } ] } } } } }
+          timeoutMs: 30000
+      - client:
+          method: manage
+          send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: {} } }
+        expect:
+          reply:
+            ok: 1
+            cursor:
+              id: 0
+              ns: test.movies
+              firstBatch:
+                - id: "65a0000000000000000000a1"
+                  name: vec
+                  type: vectorSearch
+                  status: FAILED
+                  queryable: false
+                  latestDefinitionVersion: { version: 0, createdAt: { $$type: date } }
+                  latestDefinition: { fields: [ { type: vector, path: v, numDimensions: 3, similarity: cosine } ], storedSource: true }
+                  statusDetail:
+                    - hostname: { $$regex: "^[0-9a-f]{24}$" }
+                      status: FAILED
+                      queryable: false
+                      mainIndex:
+                        status: FAILED
+                        queryable: false
+                        definitionVersion: { version: 0, createdAt: { $$type: date } }
+                        # The lenient parse fails too, so the host shows the userDefinition (IndexEntryMapper.java:180-187).
+                        definition: { fields: [ { type: vector, path: v, numDimensions: 3, similarity: cosine } ], storedSource: true }
+                        message: "Invalid definition: storedSource true not allowed for vector indexes"   # CommunityMetadataUpdater.java:573-577
+
+  - id: index-management.catalog.view-without-pipeline-unreadable
+    title: A catalog definition whose view exists without effectivePipeline fails the strict parse and is reported FAILED
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/ViewDefinition.java
+      - src/main/java/com/xgen/mongot/index/definition/IndexDefinition.java
+      - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfigUpdater.java
+      - src/main/java/com/xgen/mongot/config/provider/community/CommunityMetadataUpdater.java
+      - src/main/java/com/xgen/mongot/server/command/management/aic/AicListSearchIndexesCommand.java
+    tags: [protocol, replication]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        collections:
+          - *movies3
+          - ns: __mdb_internal_search.indexCatalog
+            docs:
+              - _id: { collectionUuid: { $binary: { base64: "wP/uAAAAQACAAAAAAAAAAQ==", subType: "04" } }, indexName: onview }
+                indexId: { $oid: "65a0000000000000000000a1" }
+                schemaVersion: 1
+                definition: { indexID: { $oid: "65a0000000000000000000a1" }, name: onview, database: test, lastObservedCollectionName: movies, collectionUUID: { $binary: { base64: "wP/uAAAAQACAAAAAAAAAAQ==", subType: "04" } }, view: { name: recent, exists: true }, mappings: { dynamic: true } }
+                customerDefinition: { mappings: { dynamic: true } }
+    steps:
+      - note: >-
+          exists is required and true while effectivePipeline is absent (ViewDefinition.java:35-41,
+          159-168). The error is raised in the view field's context, so the path is "view".
+          $listSearchIndexes filters only on collectionUUID, name and id, not on the view
+          (AicListSearchIndexesCommand.java:184-203), so the entry is listed for test.movies.
+        wait:
+          until:
+            client:
+              method: manage
+              send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: {} } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { status: FAILED } } ] } } } } }
+          timeoutMs: 30000
+      - client:
+          method: manage
+          send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: {} } }
+        expect:
+          reply:
+            ok: 1
+            cursor:
+              id: 0
+              ns: test.movies
+              firstBatch:
+                - id: "65a0000000000000000000a1"
+                  name: onview
+                  type: search
+                  status: FAILED
+                  queryable: false
+                  latestDefinitionVersion: { version: 0, createdAt: { $$type: date } }
+                  latestDefinition: { mappings: { dynamic: true } }
+                  statusDetail:
+                    - hostname: { $$regex: "^[0-9a-f]{24}$" }
+                      status: FAILED
+                      queryable: false
+                      mainIndex:
+                        status: FAILED
+                        queryable: false
+                        definitionVersion: { version: 0, createdAt: { $$type: date } }
+                        definition: { mappings: { dynamic: true } }
+                        message: 'Invalid definition: "view" View recent exists but the pipeline is not present'   # ViewDefinition.java:162-168
+
+  - id: index-management.catalog.autoembed-geo-conflict-unreadable
+    title: A catalog definition with autoEmbed and geo on the same path fails the strict parse and is reported FAILED
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/SearchIndexDefinition.java
+      - src/main/java/com/xgen/mongot/index/definition/SearchAutoEmbedFieldDefinition.java
+      - src/main/java/com/xgen/mongot/index/definition/VectorAutoEmbedFieldSpecification.java
+      - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfigUpdater.java
+      - src/main/java/com/xgen/mongot/config/provider/community/CommunityMetadataUpdater.java
+    tags: [protocol, replication]
+    setup:
+      mongot:
+        flags: [ "--internalListAllIndexesForTesting" ]
+      mongod:
+        collections:
+          - *movies3
+          - ns: __mdb_internal_search.indexCatalog
+            docs:
+              - _id: { collectionUuid: { $binary: { base64: "wP/uAAAAQACAAAAAAAAAAQ==", subType: "04" } }, indexName: geoembed }
+                indexId: { $oid: "65a0000000000000000000a1" }
+                schemaVersion: 1
+                # numDimensions, similarity and quantization are all given, so the autoEmbed field
+                # resolves without the model catalog (VectorAutoEmbedFieldSpecification.java:276-281)
+                # and parses with no embedding configuration.
+                definition: { indexID: { $oid: "65a0000000000000000000a1" }, name: geoembed, database: test, lastObservedCollectionName: movies, collectionUUID: { $binary: { base64: "wP/uAAAAQACAAAAAAAAAAQ==", subType: "04" } }, mappings: { dynamic: false, fields: { loc: [ { type: geo }, { type: autoEmbed, model: voyage-4, modality: text, numDimensions: 8, similarity: cosine, quantization: float } ] } } }
+                customerDefinition: { mappings: { dynamic: false, fields: { loc: [ { type: geo }, { type: autoEmbed, model: voyage-4, modality: text, numDimensions: 8, similarity: cosine, quantization: float } ] } } }
+    steps:
+      - note: >-
+          The create command checks the same conflict in AutoEmbeddingIndexValidator, but only after
+          the model registration check, which fails without embedding credentials. The strict
+          catalog parse runs SearchIndexDefinition's own copy after the mappings parse
+          (SearchIndexDefinition.java:342, 849-859); the exception has no path.
+        wait:
+          until:
+            client:
+              method: manage
+              send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: {} } }
+            expect: { reply: { $$partial: { cursor: { $$partial: { firstBatch: [ { $$partial: { status: FAILED } } ] } } } } }
+          timeoutMs: 30000
+      - client:
+          method: manage
+          send: { manageSearchIndex: movies, $db: test, collectionUUID: { $uuid: "c0ffee00-0000-4000-8000-000000000001" }, userCommand: { $listSearchIndexes: {} } }
+        expect:
+          reply:
+            ok: 1
+            cursor:
+              id: 0
+              ns: test.movies
+              firstBatch:
+                - id: "65a0000000000000000000a1"
+                  name: geoembed
+                  type: search
+                  status: FAILED
+                  queryable: false
+                  latestDefinitionVersion: { version: 0, createdAt: { $$type: date } }
+                  latestDefinition: { mappings: { dynamic: false, fields: { loc: [ { type: geo }, { type: autoEmbed, model: voyage-4, modality: text, numDimensions: 8, similarity: cosine, quantization: float } ] } } }
+                  statusDetail:
+                    - hostname: { $$regex: "^[0-9a-f]{24}$" }
+                      status: FAILED
+                      queryable: false
+                      mainIndex:
+                        status: FAILED
+                        queryable: false
+                        definitionVersion: { version: 0, createdAt: { $$type: date } }
+                        definition: { mappings: { dynamic: false, fields: { loc: [ { type: geo }, { type: autoEmbed, model: voyage-4, modality: text, numDimensions: 8, similarity: cosine, quantization: float } ] } } }
+                        # FieldPath set printed by ImmutableSet.toString.
+                        message: "Invalid definition: autoEmbed path(s) [loc] conflict with a document-shaped mapping: document, embeddedDocuments, and geo fields cannot be autoEmbed sources"   # SearchIndexDefinition.java:853-858

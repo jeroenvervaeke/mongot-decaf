@@ -1099,7 +1099,7 @@ scenarios:
         expect:
           reply:
             ok: 0
-            errmsg: "Cannot facet on field \"weight\" because it was not indexed as a \"number\" field of a document type. If \"weight\" is indexed inside an embeddedDocuments field, add an embeddedDocument block to the facet to scope to that path; otherwise index it as a document-level \"number\" field."
+            errmsg: 'Cannot facet on field "weight" because it was not indexed as a "number" field of a document type. If "weight" is indexed inside an embeddedDocuments field, add an embeddedDocument block to the facet to scope to that path; otherwise index it as a document-level "number" field.'
 
   - id: query.facet.error.date-on-number-field
     title: A date facet on a field indexed only as a number fails with the date message
@@ -1160,7 +1160,13 @@ scenarios:
           method: search
           send: { <<: *items_env, query: { facet: { operator: { vectorSearch: { path: v, queryVector: [ 1.0 ], numCandidates: 10, limit: 2 } }, facets: { g: { type: string, path: genre } } } } }
         expect:
-          reply: { ok: 0, errmsg: { $$regex: "Facets are not supported with the 'vectorSearch' operator\\.$" } }   # index/query/operators/Operator.java:218; the path prefix depends on the facet.operator parse context
+          # index/query/operators/Operator.java:218 raises the error in the parse context of the
+          # facet collector ("facet", Collector.java) and its operator field ("operator",
+          # FacetCollector.java), so the message carries the "facet.operator" prefix.
+          reply:
+            ok: 0
+            errmsg: |-
+              "facet.operator" Facets are not supported with the 'vectorSearch' operator.
 
   - id: query.facet.error.missing-facets
     title: facet.facets is required
@@ -1771,3 +1777,184 @@ scenarios:
           send: { <<: *items_env, query: { facet: { facets: { g: { type: string, path: genre, aggregations: { m: { type: min, path: title } } } } } } }
         expect:
           reply: { ok: 0, errmsg: { $$regex: "^Cannot use a min/max aggregation on field \"title\" because it was not indexed as any of the following types: " } }   # index/query/collectors/AggregationValidator.java:253
+
+  - id: query.agg.error.first-needs-return-stored-source
+    title: first over a string field that only storedSource covers asks for returnStoredSource
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneAggregationContextFieldResolver.java
+      - src/main/java/com/xgen/mongot/index/query/aggregation/MetricFieldPaths.java
+    tags: [error]
+    setup:
+      mongod: { topology: replicaSet, collections: [ *items_coll ] }
+      indexes:
+        - <<: *items_idx
+          definition:
+            mappings: { dynamic: false, fields: { title: { type: string }, genre: [ { type: token }, { type: string } ], n: { type: number } } }
+            storedSource: { include: [ title ] }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            query:
+              facet:
+                facets:
+                  g: { type: string, path: genre, aggregations: { f: { type: first, path: title } } }
+              sort: { n: 1 }
+        expect:
+          # index/lucene/LuceneAggregationContextFieldResolver.java:154 first and last are token-valued
+          # metrics (MetricFieldPaths.java:56). A string field has no doc values search aggregation
+          # can read, and storedSource covers title, so the message names returnStoredSource.
+          reply:
+            ok: 0
+            errmsg: |-
+              Cannot use a token-valued aggregation on field "title" because it is indexed with no type search aggregation can read from doc values. Set "returnStoredSource" to read it from the index's storedSource instead.
+
+  - id: query.agg.error.sum-on-string
+    title: sum over a field that is not indexed as number is rejected with an empty returnScope part
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneAggregationContextFieldResolver.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { g: { type: string, path: genre, aggregations: { s: { type: sum, path: title } } } } } } }
+        expect:
+          # index/lucene/LuceneAggregationContextFieldResolver.java:267 the second quoted part holds
+          # the returnScope, which is always empty here (withResolvedFields passes Optional.empty()).
+          reply:
+            ok: 0
+            errmsg: 'Cannot facet on field "title" "" because it was not indexed as a "number" field.'
+
+  - id: query.facet.error.token-faceting-disabled
+    title: With token faceting turned off, a string facet over a token field is rejected
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneMetaResultsBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneFacetCollectorMetaBatchProducerFactory.java
+      - src/main/java/com/xgen/mongot/featureflag/FeatureFlags.java
+    # Uses the test-only featureFlags override (scenario-format.md, "More mongot steps and setup").
+    # Community enables Feature.FACETING_OVER_TOKEN_FIELDS by default (FeatureFlags.java:290).
+    tags: [error, needs-hook]
+    setup:
+      <<: *items_setup
+      mongot: { featureFlags: { enableFacetingOverTokenFields: false } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { g: { type: string, path: genre } } } } }
+        expect:
+          # index/lucene/LuceneMetaResultsBuilder.java:747 and
+          # index/lucene/LuceneFacetCollectorMetaBatchProducerFactory.java:373 build the same text:
+          # the token facets state cache is empty when the flag is off.
+          reply:
+            ok: 0
+            errmsg: "Faceting over token fields is not enabled. Facets [g] are indexed as tokens. Please remove them from this query, or index the fields as stringFacet"
+
+  - id: query.agg.explain-stats
+    title: At executionStats explain reports the aggregation phases, the aggregation tree and query statistics
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/explain/explainers/AggregationFeatureExplainer.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/AggregationStats.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/AggregationNodeStatsSpec.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/AggregationQueryStats.java
+    tags: [protocol, golden]
+    setup:
+      mongod: { topology: replicaSet, collections: [ *items_coll ], minVersion: "8.1" }
+      indexes: [ *items_idx ]
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            explain: { verbosity: executionStats }
+            query:
+              facet:
+                facets:
+                  g: { type: string, path: genre, aggregations: { total: { type: sum, path: price } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: { $$len: 8 } }
+            vars: { $$any: true }
+            # AggregationFeatureExplainer.java:198 emits nothing at queryPlanner. The phase timings
+            # are type-checked. The tree root is the synthetic "_top" node without type or path
+            # (AggregationNodeStatsSpec.java:31-33); g is a terms node with the default numBuckets
+            # 10; sum reports the Lucene field name as its path, so that path is recorded. Bucket
+            # and invocation counts are summed over search slices (AggregationNodeStatsSpec.java:24-28),
+            # so they are recorded too. partitionCount is 1 for an unpartitioned index;
+            # observedHeapBytes is a measurement.
+            explain:
+              $$partial:
+                aggregation:
+                  collect: { $$type: object }
+                  accumulatorCollect: { $$type: object }
+                  tree:
+                    name: _top
+                    observedBuckets: { $$golden: true }
+                    collectInvocations: { $$golden: true }
+                    children:
+                      - name: g
+                        type: terms
+                        path: genre
+                        requestedBuckets: 10
+                        observedBuckets: { $$golden: true }
+                        collectInvocations: { $$golden: true }
+                        children:
+                          - { name: total, type: metric, path: { $$golden: true }, observedBuckets: { $$golden: true }, collectInvocations: { $$golden: true } }
+                  query:
+                    cursorId: { $$type: long }
+                    partitionCount: 1
+                    treeDepth: { $$golden: true }
+                    nodeCountsByType: { $$golden: true }
+                    observedBuckets: { $$golden: true }
+                    observedHeapBytes: { $$type: long }
+            ok: 1
+
+  - id: query.agg.explain-partition-merge
+    title: On a partitioned index the aggregation section also reports the partition merge phase
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/explain/explainers/AggregationFeatureExplainer.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/AggregationStats.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/SearchExplainInformationBuilder.java
+    tags: [protocol, golden]
+    setup:
+      mongod: { topology: replicaSet, collections: [ *items_coll ], minVersion: "8.1" }
+      indexes:
+        - <<: *items_idx
+          definition:
+            mappings: { dynamic: false, fields: { genre: [ { type: token }, { type: string } ], price: { type: number } } }
+            numPartitions: 2
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            explain: { verbosity: executionStats }
+            query:
+              facet:
+                facets:
+                  g: { type: string, path: genre, aggregations: { total: { type: sum, path: price } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: { $$len: 8 } }
+            vars: { $$any: true }
+            # In a partitioned explain the top-level aggregation holds only partitionMerge
+            # (AGGREGATION_MERGE timing, AggregationFeatureExplainer.java:215), which runs after the
+            # partitions join; each partition reports its own collect timings and tree. Timings
+            # depend on the run, so only their types are checked. The tree is pinned by
+            # query.agg.explain-stats.
+            explain:
+              $$partial:
+                indexPartitionExplain:
+                  - $$partial:
+                      aggregation: { $$partial: { collect: { $$type: object }, accumulatorCollect: { $$type: object }, tree: { $$type: object } } }
+                  - $$partial:
+                      aggregation: { $$partial: { collect: { $$type: object }, accumulatorCollect: { $$type: object }, tree: { $$type: object } } }
+                aggregation:
+                  partitionMerge: { $$type: object }
+            ok: 1

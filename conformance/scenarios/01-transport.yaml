@@ -369,7 +369,7 @@ scenarios:
   - client: {stream: s1, method: command, headers: {mongodb-wireversion: "abc"}, send: {ping: 1, $db: admin}}
     expect:
       grpcStatus: INVALID_ARGUMENT
-      grpcMessage: "Invalid wire version: \"abc\""         # MongoDbGrpcProtocolInterceptor.java:67-73
+      grpcMessage: 'Invalid wire version: "abc"'         # MongoDbGrpcProtocolInterceptor.java:67-73
       headers: {mongodb-maxwireversion: "26"}
   - client: {stream: s2, method: command, headers: {mongodb-wireversion: "21.0"}, send: {ping: 1, $db: admin}}
     expect: {grpcStatus: INVALID_ARGUMENT, grpcMessage: "Invalid wire version: \"21.0\""}
@@ -392,7 +392,7 @@ scenarios:
       send: {ping: 1, $db: admin}
     expect:
       grpcStatus: INVALID_ARGUMENT
-      grpcMessage: "Unrecognized reserved metadata key: \"mongodb-foo\""       # MongoDbGrpcProtocolInterceptor.java:95-99
+      grpcMessage: 'Unrecognized reserved metadata key: "mongodb-foo"'       # MongoDbGrpcProtocolInterceptor.java:95-99
       headers: {mongodb-maxwireversion: "26"}
       # Binary keys use the same prefix test on the full key name.
   - client:
@@ -462,7 +462,7 @@ scenarios:
       send: {ping: 1, $db: admin}
     expect:
       grpcStatus: INVALID_ARGUMENT
-      grpcMessage: "The provided client ID (\"not-a-uuid\") is not a valid UUID"       # MongoDbGrpcProtocolInterceptor.java:102-111
+      grpcMessage: 'The provided client ID ("not-a-uuid") is not a valid UUID'       # MongoDbGrpcProtocolInterceptor.java:102-111
       headers: {mongodb-maxwireversion: "26"}
   - client:
       stream: s5
@@ -1732,3 +1732,24 @@ scenarios:
               u: {_id: {$$type: objectId}, serverName: {$$type: string}, lastHeartbeatTs: {$$type: date}, ready: true, shutdown: false}
               upsert: true
         count: {$$gte: 1}
+
+- id: transport.bson.raw-document-too-short
+  title: a BSON-service message shorter than a minimal document fails the gRPC call
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/RawBsonMarshaller.java
+  - src/main/java/com/xgen/mongot/server/grpc/CommandStreamMethods.java
+  tags: [protocol, error, needs-hook]
+    # Missing hook: `sendRaw`. The search and vectorSearch methods use RawBsonMarshaller
+    # (CommandStreamMethods.java:33-39). new RawBsonDocument(bytes) rejects fewer than 5 bytes, and
+    # parse rethrows that as Status.INTERNAL "cannot decode RawBsonDocument"
+    # (RawBsonMarshaller.java:27-35). As for OP_MSG decode failures, grpc-java either keeps that
+    # status or closes with UNKNOWN "Application error processing RPC", so the match allows both.
+  steps:
+  - client: {stream: b1, method: search, sendRaw: {hex: "0500"}}
+    expect:
+      grpcStatus: {$$regex: "^(INTERNAL|UNKNOWN)$"}
+      grpcMessage: {$$regex: "^(cannot decode RawBsonDocument|Application error processing RPC)$"}
+  - client: {stream: b2, method: vectorSearch, sendRaw: {hex: ""}}
+    expect:
+      grpcStatus: {$$regex: "^(INTERNAL|UNKNOWN)$"}
+      grpcMessage: {$$regex: "^(cannot decode RawBsonDocument|Application error processing RPC)$"}

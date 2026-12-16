@@ -19,7 +19,7 @@ scenarios:
     With numCandidates 1 and no filter the single candidate is _id 1. A post-filter would then
     return nothing; a pre-filter returns the best comedy document.
   setup: &eucSetup
-    mongod:
+    mongod: &eucMongod
       collections:
       - ns: test.euc
         uuid: &uEuc "09000000-0000-4000-8000-000000000001"
@@ -1017,7 +1017,7 @@ scenarios:
       method: vectorSearch
       send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 1, exact: true}
     expect:
-      reply: {ok: 0, errmsg: "\"numCandidates\" must be omitted when \"exact\" is set to true"}
+      reply: {ok: 0, errmsg: '"numCandidates" must be omitted when "exact" is set to true'}
 
 - id: vector.query.error.no-vector-input
   title: One of query and queryVector is required
@@ -1335,7 +1335,10 @@ scenarios:
     The stored-source path goes through a real cursor (getBatch) and may add vars; the whole
     cursor and vars are goldens, while ok and the presence of storedSource per result are hand
     checked.
-  setup: *eucSetup
+  setup:
+    <<: *eucSetup
+        # VectorSearchCommand.java:190-225: returnStoredSource needs mongod 8.2 or later.
+    mongod: {<<: *eucMongod, minVersion: "8.2"}
   steps:
   - client:
       stream: q
@@ -1630,7 +1633,8 @@ scenarios:
     expect:
       reply:
         ok: 0
-        errmsg: "\"nestedOptions\" requires a vector path within the index's nested root, but 'top' is outside it. Specify a path under the index's \"nestedRoot\" field, or remove \"nestedOptions\" to query 'top' as a standard vector field."
+        errmsg: |-
+          "nestedOptions" requires a vector path within the index's nested root, but 'top' is outside it. Specify a path under the index's "nestedRoot" field, or remove "nestedOptions" to query 'top' as a standard vector field.
   - client:
       stream: q
       method: vectorSearch
@@ -1731,4 +1735,173 @@ scenarios:
     expect:
       reply:
         explain: {$$golden: true}         # search-index plan shape
+        ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # Feature gates and explain details
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.stored-source.mongod-too-old
+  title: returnStoredSource against a mongod older than 8.2 is rejected
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchCommand.java:220 # checkSupportForVectorStoredSource
+  - src/main/java/com/xgen/mongot/util/mongodb/MongoDbDatabase.java # buildInfo versionArray
+  tags: [error, fault, restart, replication]
+  note: >
+    mongot reads the mongod version from buildInfo at startup. The proxy serves an 8.1.0 reply, so
+    the cached version is below VECTOR_STORED_SOURCE_MIN_VERSION_MONGODB (8.2.0,
+    VectorSearchCommand.java:190). Feature.ENABLE_VALIDATION_OF_RETURN_STORED_SOURCE is on by
+    default (featureflag/Feature.java:68), so the request fails instead of being ignored.
+  setup: *eucSetup
+  steps:
+  - mongot: stop
+  - mongod:
+      fault:
+        match: {command: buildInfo}
+        times: always
+        reply: {version: "8.1.0", versionArray: [8, 1, 0, 0], ok: 1.0}
+  - mongot: start
+  - wait: {index: {ns: test.euc, name: v, status: READY}, timeoutMs: 60000}
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 2, exact: true, returnStoredSource: true}
+    expect:
+      reply: {ok: 0, errmsg: "The returnStoredSource setting requires MongoDB server version 8.2.0 or higher for vector indexes but got version 8.1.0 instead."}
+
+- id: vector.nested.feature-disabled
+  title: With the nestedVector feature off, a query on a nested vector path is rejected
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java:113
+  - src/main/java/com/xgen/mongot/featureflag/Feature.java:82 # NESTED_VECTOR
+  # Uses the test-only featureFlags override (scenario-format.md, "More mongot steps and setup").
+  # Community enables Feature.NESTED_VECTOR by default.
+  tags: [error, replication, needs-hook]
+  setup:
+    <<: *nestedSetup
+    mongot: {featureFlags: {nestedVector: false}}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: nested, $db: test, collectionUUID: {$uuid: *uNested}, index: v, path: sections.v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 2}
+    expect:
+      reply: {ok: 0, errmsg: "Nested vector search is not supported on this cluster"}
+
+- id: vector.explain.auto-num-candidates
+  title: An approximate query without numCandidates reports the resolved value in explain
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/explain/information/VectorSearchNumCandidatesSpec.java
+  - src/main/java/com/xgen/mongot/index/lucene/explain/knn/VectorSearchExplainer.java:63 # emitted even at queryPlanner
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java # setAutoNumCandidatesExplain
+  tags: [protocol, replication]
+  note: >
+    Without numCandidates the value is chosen automatically: clamp(8 * limit, 100, 10000), so 100
+    for limit 2. mode is the camel-case enum name AUTO. The entry is only set in auto mode.
+  setup: *eucSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: euc, $db: test, collectionUUID: {$uuid: *uEuc}, index: v, path: v, queryVector: [1.0, 0.0], limit: 2, explain: {verbosity: queryPlanner}}
+    expect:
+      reply:
+        explain: {$$partial: {numCandidates: {mode: auto, queryLevelValue: 100}}}
+        ok: 1
+
+- id: vector.explain.tracing
+  title: traceDocumentIds reports, per traced document, whether it was visited, its score and why it was dropped
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/explain/information/VectorSearchTracingSpec.java
+  - src/main/java/com/xgen/mongot/index/lucene/explain/information/VectorSearchSegmentStatsSpec.java
+  - src/main/java/com/xgen/mongot/index/lucene/explain/knn/KnnInstrumentationHelper.java
+  - src/main/java/com/xgen/mongot/index/lucene/explain/knn/VectorSearchExplainer.java
+  tags: [protocol, replication, golden]
+  note: >
+    Doc 1 and doc 2 are collected by the instrumented kNN collector, which sets visited and the
+    float score (KnnInstrumentationHelper.java:297). With limit 1, doc 2 survives the per-segment
+    search and the merge at rank 1, so it gets LimitCap (KnnInstrumentationHelper.java:177).
+    Doc 3 has no vector, so it is never examined (VectorSearchExplainer.java:50) and hasNoVector is
+    emitted; unreachable and hasNoVector are omitted when false (VectorSearchTracingSpec.java:66-67).
+    luceneSegment is the Lucene segment name, which depends on flush timing. The segment
+    statistics' execution type and counts depend on the segment layout, and the stage timing on
+    the clock, so they are recorded or type-checked.
+  setup: &traceSetup
+    mongod:
+      collections:
+      - ns: test.trace
+        uuid: &uTrace "09000000-0000-4000-8000-000000000020"
+        docs:
+        - {_id: 1, v: [1.0, 0.0], g: a}
+        - {_id: 2, v: [0.0, 1.0], g: b}
+        - {_id: 3, g: a}
+    indexes:
+    - ns: test.trace
+      name: v
+      type: vectorSearch
+      definition:
+        fields:
+        - {type: vector, path: v, numDimensions: 2, similarity: euclidean}
+        - {type: filter, path: g}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: trace, $db: test, collectionUUID: {$uuid: *uTrace}, index: v, path: v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 1, explain: {verbosity: executionStats}, explainOptions: {traceDocumentIds: [1, 2, 3]}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 1, $vectorSearchScore: 1.0}]
+          ns: test.trace
+        explain:
+          $$partial:
+            vectorTracing:
+              $$unordered:
+              - {documentId: 1, visited: true, vectorSearchScore: 1.0, luceneSegment: {$$type: string}}
+              - {documentId: 2, visited: true, vectorSearchScore: 0.3333333432674408, luceneSegment: {$$type: string}, dropReason: LimitCap}
+              - {documentId: 3, hasNoVector: true, visited: false}
+            luceneVectorSegmentStats:
+            - id: {$$type: string}
+              executionType: {$$golden: true}
+              docCount: {$$golden: true}
+              visitedDocCount: {$$golden: true}
+              approximateStage: {$$type: object}
+        ok: 1
+
+- id: vector.explain.tracing-filtered
+  title: A traced document excluded by the filter is reported with dropReason Filter
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/explain/knn/KnnInstrumentationHelper.java:145 # checkFilteredOutDocuments
+  - src/main/java/com/xgen/mongot/index/lucene/explain/information/VectorSearchSegmentStatsSpec.java
+  tags: [protocol, replication, golden]
+  note: >
+    The filter g = a matches docs 1 and 3. Doc 2 is not in the accepted documents, so it is never
+    collected (visited false, no score) and gets dropReason Filter on either the approximate or the
+    exact path. The segment records the number of documents matching the filter, 2
+    (KnnInstrumentationHelper.java:318-324). With only two matching documents Lucene may answer
+    the segment by exact search, so the execution type and the stage keys are recorded.
+  setup: *traceSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: trace, $db: test, collectionUUID: {$uuid: *uTrace}, index: v, path: v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 1, filter: {g: a}, explain: {verbosity: executionStats}, explainOptions: {traceDocumentIds: [2]}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 1, $vectorSearchScore: 1.0}]
+          ns: test.trace
+        explain:
+          $$partial:
+            vectorTracing:
+            - {documentId: 2, visited: false, luceneSegment: {$$type: string}, dropReason: Filter}
+            luceneVectorSegmentStats:
+            - $$partial:
+                id: {$$type: string}
+                executionType: {$$golden: true}
+                docCount: {$$golden: true}
+                exactStage: {$$golden: true}
+                filterMatchedDocsCount: 2
         ok: 1

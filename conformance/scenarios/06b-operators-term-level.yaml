@@ -1254,3 +1254,34 @@ scenarios:
       - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"span": {"term": {"path": {"wildcard": "t*"}, "query": "x"}}}}}
         expect:
           reply: {"ok": 0, "errmsg": "\"span.term\" cannot have wildcards in path definition for this operator"}
+  - id: operators.regex.too-complex-to-determinize
+    title: "a regex whose automaton needs more than 10000 determinization effort is a query error"
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributor.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TermQueryFactory.java
+    tags: [error]
+    setup: *movies
+    steps:
+      # LuceneSearchQueryFactoryDistributor.java:771 prefixes the message of Lucene's
+      # TooComplexToDeterminizeException. RegexpQuery determinizes with
+      # Operations.DEFAULT_DETERMINIZE_WORK_LIMIT (10000); the state and transition counts come from
+      # Lucene's automaton construction, so they are matched as numbers only.
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "query": {"regex": {"path": {"value": "title", "multi": "keyword"}, "query": "[ac]*a[ac]{50,200}"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": {"$$regex": "^Determinizing the automaton would require too much work: Determinizing automaton with [0-9]+ states and [0-9]+ transitions would require more than 10000 effort\\.$"}}
+  - id: operators.span.first-explain-default-query
+    title: "explain names a Lucene query class it has no specification for in queryType"
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/DefaultQuerySpec.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/creator/DefaultQuerySpecCreator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/SpanQueryFactory.java
+    tags: [protocol]
+    setup: *movies
+    steps:
+      # SpanQueryFactory.java:63 builds a SpanFirstQuery. LuceneQuerySpecification.Type has no entry
+      # for it, so LuceneQuerySpecificationCreator falls back to DefaultQuerySpec, whose only field
+      # is the simple class name (DefaultQuerySpecCreator.java:8). queryPlanner verbosity has no
+      # timings (QueryExplainInformationCreator.timingsFor).
+      - client: {stream: s1, method: search, send: {"search": "movies", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000001"}, "explain": {"verbosity": "queryPlanner"}, "query": {"span": {"first": {"operator": {"term": {"path": "title", "query": "godfather"}}, "endPositionLte": 1}}}}}
+        expect:
+          reply: {"explain": {"$$partial": {"query": {"type": "DefaultQuery", "args": {"queryType": "SpanFirstQuery"}}}}, "ok": 1}
