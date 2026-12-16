@@ -1021,10 +1021,13 @@ scenarios:
             ok: 1
       timeoutMs: 30000
   - embedding: {expectReceived: {count: {$$ref: before}}}
+  # The materialized view write sets every filter field of the document without re-embedding it.
+  # Lease and status updates also go out as `update`, so the match names the view collection,
+  # <indexId>-<hash>-1-0 in __mdb_internal_search.
   - mongod:
       expectReceived:
-        match: {command: update}
-        last: {$$partial: {updates: [$$partial: {q: {_id: 1}, u: {$set: {category: tricycle}}}]}}
+        match: {command: update, ns: {$$regex: "^__mdb_internal_search\\.[0-9a-f]{24}-[0-9a-f]+-1-0$"}}
+        last: {$$partial: {updates: [{q: {_id: 1}, u: {$set: {category: tricycle, price: 100}}}]}}
 
 - id: vector.autoembed.replication.text-update
   title: Changing the embedded text calls the provider again and replaces the MV document
@@ -1460,7 +1463,9 @@ scenarios:
   - client: *createAe
     expect:
       reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
-  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 60000}
+  # The view reaches STEADY_STATE within seconds, but the composite status still reports its
+  # INITIAL_SYNC for later status refresh cycles; READY came about 90 s after the create.
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
   - embedding: {expectReceived: {count: {$$gte: 3}}}
   - client:
       stream: q
@@ -1480,7 +1485,9 @@ scenarios:
   - client: *createAe
     expect:
       reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
-  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 60000}
+  # The view reaches STEADY_STATE within seconds, but the composite status still reports its
+  # INITIAL_SYNC for later status refresh cycles; READY came about 90 s after the create.
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
   - embedding: {expectReceived: {count: {$$gte: 3}}}
 
 - id: vector.autoembed.indexing.provider-400-blocks-then-recovers
@@ -1508,7 +1515,7 @@ scenarios:
       fault:
         times: 1
         status: 400
-        body: "{\"detail\":\"Please lower the number of tokens in the batch.\"}"       # needs-hook: embedding.fault.body
+        body: {detail: "Please lower the number of tokens in the batch."}       # needs-hook: embedding.fault.body
   - client: *createAe
     expect:
       reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
