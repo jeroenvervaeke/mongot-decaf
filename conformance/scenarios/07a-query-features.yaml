@@ -2519,7 +2519,8 @@ scenarios:
       - client:
           stream: s1
           method: search
-          send: { <<: *items_env, query: { exists: { path: n }, sort: { s: { $meta: searchScore, embeddedDocument: { path: items } } } } }
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { s: { $meta: searchScore, embeddedDocument: { path: items, operator: { exists: { path: items.x } } } } } } }
+        # embeddedDocument is parsed, so it needs its operator, before the group check (SortOptions.java:92-97)
         expect:
           reply: { ok: 0, errmsg: "\"sort\" at most one of [$meta, embeddedDocument] may be present" }   # index/query/sort/SortOptions.java:97
 
@@ -2645,6 +2646,6 @@ scenarios:
       - client:
           stream: s1
           method: search
-          send: { <<: *items_env, query: { exists: { path: n }, sort: { price: { order: 1, embeddedDocument: { path: items } } } } }
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { price: { order: 1, embeddedDocument: { path: items, operator: { exists: { path: items.x } } } } } } }
         expect:
           reply: { ok: 0, errmsg: '"sort.price" must be a child of embeddedDocument.path "items"' }   # index/query/sort/MongotSortField.java:24
