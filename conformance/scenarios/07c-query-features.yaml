@@ -1056,7 +1056,7 @@ scenarios:
           method: search
           send: { <<: *orders_env, query: { embeddedDocument: { path: items, operator: { moreLikeThis: { like: { sku: "a" } } } } } }
         expect:
-          reply: { ok: 0, errmsg: { $$regex: "^(\"embeddedDocument\" .*|Operator: moreLikeThis not allowed in embeddedDocument operator)$" } }   # index/query/operators/OperatorEmbeddedRootValidator.java:70; the subfield check in EmbeddedDocumentOperator may fire first depending on how moreLikeThis reports its paths
+          reply: { ok: 0, errmsg: "Operator: moreLikeThis not allowed in embeddedDocs" }   # index/query/operators/Operators.java:161-165, the path check of embeddedDocument, runs before OperatorEmbeddedRootValidator.java:70
 
   - id: query.embedded.error.bad-aggregate
     title: embedded.aggregate accepts only maximum, mean, minimum and sum
