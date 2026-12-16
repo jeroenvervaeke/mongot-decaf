@@ -606,7 +606,7 @@ scenarios:
       sendRaw: {hex: "240000002a00000000000000dd07000000000000000f0000001070696e67000100000000"}         # {ping: 1}
     expect:
       opMsg:
-        messageLength: 36                # 20 + 1 + 15, MessageMessage.java:44-51
+        messageLength: 34                # 16 header + 4 flagBits + 1 kind + 13 for {ok: int32 1}, MessageMessage.java:44-51
         requestId: 17                    # hard-coded, MessageMessage.java:16
         responseTo: 42                   # the request's requestID, MessageMessage.java:26-27
         opCode: 2013
@@ -1128,10 +1128,11 @@ scenarios:
   - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java
   tags: [protocol, error, restart, needs-hook]
   setup: *movies
-    # Missing hook: a way to make the config journal entry of the live index unparseable while
-    # mongot is stopped. Proposed `files: { patchJson: ... }` on <dataDir>/configJournal.json, for
-    # example setting the index's analyzer to an unknown name. The quarantine is node-local
-    # (IncompatibleIndexes.java:120-137).
+    # The live index's journal entry is made unparseable while mongot is stopped, so it starts
+    # quarantined (ConfigJournalV1 "quarantining unparseable config journal entry",
+    # IncompatibleIndexes.java:120-137). The catalog entry in mongod is broken the same way:
+    # with a readable desired definition the config updater drops the quarantined index and
+    # builds it again (DesiredConfigStateUpdater "it is no longer desired in an unreadable form").
     #
     # SearchCommand.java:293 rethrows the quarantine whenever handleSearchEnvoyMetadata was called,
     # which the gRPC path always does (ServerCallHandler.java:205), so the decision is made only in
@@ -1139,7 +1140,8 @@ scenarios:
     # header is present and attempt < max.
   steps:
   - mongot: stop
-  - files: {patchJson: {path: "<dataDir>/configJournal.json", set: {"liveIndexes.0.definition.analyzer": "lucene.doesNotExist"}}}
+  - files: {patchJson: {path: "<dataDir>/configJournal.json", set: {"indexes.0.index.mappings": "not a document"}}}
+  - mongod: {update: {ns: __mdb_internal_search.indexCatalog, filter: {_id.indexName: default}, update: {$set: {definition.mappings: "not a document"}}}}
   - mongot: start
   - client:
       stream: r1
@@ -1244,8 +1246,18 @@ scenarios:
   - src/main/java/com/xgen/mongot/config/provider/community/SearchQueryAdmissionControlConfig.java
   tags: [protocol, error, fault, needs-hook]
   setup: &loadshedSetup
+      # An autoEmbed field needs modality and the provider key files
+      # (VectorAutoEmbedFieldSpecification, as in 09-vector-autoembed.yaml).
+    files: &loadshedFiles
+    - {path: "<secretsDir>/query.key", content: "test-query-key", mode: "0600"}
+    - {path: "<secretsDir>/indexing.key", content: "test-indexing-key", mode: "0600"}
     mongot:
       config:
+        embedding: &loadshedEmbeddingConfig
+          providerEndpoint: "<embeddingUrl>"
+          queryKeyFile: "<secretsDir>/query.key"
+          indexingKeyFile: "<secretsDir>/indexing.key"
+          isAutoEmbeddingViewWriter: true
         advancedConfigs:
           searchQueryAdmissionControl:
             threadPoolSizeMultiplier: 0.0001
@@ -1260,12 +1272,13 @@ scenarios:
     - ns: test.docs
       name: vec
       type: vectorSearch
-      definition: {fields: [{type: autoEmbed, path: text, model: voyage-3-lite}]}
-    embedding: {model: voyage-3-lite, dimensions: 8, vector: hash}
+      definition: {fields: [{type: autoEmbed, path: text, model: voyage-4, modality: text, numDimensions: 256, similarity: euclidean}]}
+    embedding: {model: voyage-4, dimensions: 256, vector: hash}
   steps:
   - embedding: {fault: {times: 2, delayMs: 5000}}
       # Two queries occupy the thread and the queue slot; the runner sends them without waiting.
   - client:
+      async: true
       stream: q1
       method: vectorSearch
       send: &vq
@@ -1277,9 +1290,17 @@ scenarios:
         query: {text: "bicycle"}
         limit: 1
         numCandidates: 10
-    note: do not wait for the reply
-  - client: {stream: q2, method: vectorSearch, send: *vq}
-    note: do not wait for the reply
+  - &loadshedBusy
+      # q1 holds the only worker thread (BulkheadCommandExecutor.java:108-124: pool 1, queue 1).
+    wait:
+      until: {http: {get: /metrics, port: metrics}, expect: {status: 200, text: {$$regex: "(?m)^mongot_blocking_server_worker_executor_active_threads\\{[^}]*\\} 1\\.0$"}}}
+      timeoutMs: 15000
+  - client: {async: true, stream: q2, method: vectorSearch, send: *vq}
+  - &loadshedQueued
+      # q2 holds the only queue slot, so the next query is shed.
+    wait:
+      until: {http: {get: /metrics, port: metrics}, expect: {status: 200, text: {$$regex: "(?m)^mongot_blocking_server_worker_executor_queued_tasks\\{[^}]*\\} 1\\.0$"}}}
+      timeoutMs: 15000
   - client: {stream: q3, method: vectorSearch, send: *vq}
     expect:
       grpcStatus: OK
@@ -1307,10 +1328,10 @@ scenarios:
     # (ServerCallHandler.java:291-293, 302-304), and a missing attempt header counts as 1.
   steps:
   - embedding: {fault: {times: 2, delayMs: 5000}}
-  - client: {stream: q1, method: vectorSearch, send: *vq}
-    note: do not wait for the reply
-  - client: {stream: q2, method: vectorSearch, send: *vq}
-    note: do not wait for the reply
+  - client: {async: true, stream: q1, method: vectorSearch, send: *vq}
+  - *loadshedBusy
+  - client: {async: true, stream: q2, method: vectorSearch, send: *vq}
+  - *loadshedQueued
   - client:
       stream: q3
       method: vectorSearch
@@ -1331,10 +1352,10 @@ scenarios:
   setup: *loadshedSetup
   steps:
   - embedding: {fault: {times: 2, delayMs: 5000}}
-  - client: {stream: q1, method: vectorSearch, send: *vq}
-    note: do not wait for the reply
-  - client: {stream: q2, method: vectorSearch, send: *vq}
-    note: do not wait for the reply
+  - client: {async: true, stream: q1, method: vectorSearch, send: *vq}
+  - *loadshedBusy
+  - client: {async: true, stream: q2, method: vectorSearch, send: *vq}
+  - *loadshedQueued
       # attempt 3 of 3: no budget left (ServerCallHandler.java:291-293).
   - client: {stream: q3, method: vectorSearch, headers: {x-envoy-attempt-count: "3", x-envoy-max-attempt-count: "3"}, send: *vq}
     expect: &shed489
@@ -1361,8 +1382,10 @@ scenarios:
   - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
   tags: [protocol, error, fault, needs-hook]
   setup:
+    files: *loadshedFiles
     mongot:
       config:
+        embedding: *loadshedEmbeddingConfig
         advancedConfigs:
           searchQueryAdmissionControl:
             threadPoolSizeMultiplier: 0.0001
@@ -1370,13 +1393,13 @@ scenarios:
             shouldRetryViaLoadBalancer: false       # OnPremMongotBootstrapper.java:1114-1116
     mongod: *loadshedMongod
     indexes: *loadshedIndexes
-    embedding: {model: voyage-3-lite, dimensions: 8, vector: hash}
+    embedding: {model: voyage-4, dimensions: 256, vector: hash}
   steps:
   - embedding: {fault: {times: 2, delayMs: 5000}}
-  - client: {stream: q1, method: vectorSearch, send: *vq}
-    note: do not wait for the reply
-  - client: {stream: q2, method: vectorSearch, send: *vq}
-    note: do not wait for the reply
+  - client: {async: true, stream: q1, method: vectorSearch, send: *vq}
+  - *loadshedBusy
+  - client: {async: true, stream: q2, method: vectorSearch, send: *vq}
+  - *loadshedQueued
   - client: {stream: q3, method: vectorSearch, headers: {x-envoy-attempt-count: "1", x-envoy-max-attempt-count: "3"}, send: *vq}
     expect: *shed489
 
@@ -1393,10 +1416,10 @@ scenarios:
     # KillCursorsCommand.java:65-68).
   steps:
   - embedding: {fault: {times: 2, delayMs: 5000}}
-  - client: {stream: q1, method: vectorSearch, send: *vq}
-    note: do not wait for the reply
-  - client: {stream: q2, method: vectorSearch, send: *vq}
-    note: do not wait for the reply
+  - client: {async: true, stream: q1, method: vectorSearch, send: *vq}
+  - *loadshedBusy
+  - client: {async: true, stream: q2, method: vectorSearch, send: *vq}
+  - *loadshedQueued
   - client: {stream: s1, method: command, send: {ping: 1, $db: admin}}
     expect: {reply: {ok: 1}}
   - client: {stream: s1, method: command, send: {hello: 1, $db: admin}}
@@ -1420,17 +1443,19 @@ scenarios:
     # mongot_loadShedding_skippedDueToCancelledStream_total with the tag executor=blocking-server-worker.
   steps:
   - embedding: {fault: {times: 1, delayMs: 5000}}
-  - client: {stream: q1, method: vectorSearch, send: *vq}
-    note: do not wait for the reply
-  - client: {stream: q2, method: vectorSearch, send: *vq}
+  - client: {async: true, stream: q1, method: vectorSearch, send: *vq}
+  - *loadshedBusy
+  - client: {async: true, stream: q2, method: vectorSearch, send: *vq}
     note: do not wait for the reply; this one is queued
+  - *loadshedQueued
   - client: {stream: q2, cancel: true}
   - wait:
       until:
         http: {get: /metrics, port: metrics}
         expect: {status: 200, text: {$$regex: "(?m)^mongot_loadShedding_skippedDueToCancelledStream_total\\{[^}]*executor=\"blocking-server-worker\"[^}]*\\} 1\\.0$"}}
       timeoutMs: 15000
-  - embedding: {expectReceived: {count: 1}}
+    # One call embedded the indexed document and one q1's query; the skipped q2 never embedded.
+  - embedding: {expectReceived: {count: 2, last: {$$partial: {input_type: query}}}}
 
   # ---------------------------------------------------------------------------------------------
   # Health and unhealthy refusal.
@@ -1488,12 +1513,23 @@ scenarios:
   - src/main/java/com/xgen/mongot/config/manager/DefaultConfigManager.java
   - src/main/java/com/xgen/mongot/server/http/HealthCheckRequestHandler.java
   tags: [protocol, error, restart, needs-hook]
-    # Missing hook: a dependable way to hold HealthManager unhealthy. It turns healthy once no live
-    # index has status UNKNOWN (DefaultConfigManager.java:601-613); with no indexes that is at once.
-    # Candidate: restart mongot with an existing index while every command to mongod is delayed, but
-    # whether the status stays UNKNOWN for the whole window depends on replication code outside this
-    # area, so this needs a test-only switch or a proven recipe.
+  setup:
+    mongod:
+      topology: replicaSet
+      collections:
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, title: "a"}]}
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
   steps:
+      # HealthManager turns healthy once no live index has status UNKNOWN
+      # (DefaultConfigManager.java:601-613). A restart with an existing index while every member
+      # is down keeps that index UNKNOWN until InitialSyncHostProvider gives up on topology
+      # discovery after 10 s (InitialSyncHostProvider.java:306-319) and replication starts with a
+      # partial view. The checks below take about 3 s, the 2 s /ready topology probe last.
+  - mongod: {stopMember: all}
+  - mongot: restart
+  - client: {method: health, send: {service: ""}}
+    expect: {grpcStatus: OK, reply: {status: NOT_SERVING}}                   # HealthManager.java:29
   - client: {stream: s1, method: command, send: {ping: 1, $db: admin}}
     expect:
       grpcStatus: UNAVAILABLE               # StatusRuntimeException(Status.UNAVAILABLE), GrpcStreamingServer.java:232-234
@@ -1506,8 +1542,10 @@ scenarios:
     expect: {status: 503, json: {status: NOT_SERVING}}                       # HttpRequestHelper.java:24-25
   - http: {get: /ready, port: healthCheck}
     expect: {status: 503, json: {status: NOT_SERVING}}                       # CommunityReadinessChecker.java:93-96
-  - client: {method: health, send: {service: ""}}
-    expect: {grpcStatus: OK, reply: {status: NOT_SERVING}}                   # HealthManager.java:29
+  - mongod: {startMember: all}
+  - wait:
+      until: {http: {get: /health, port: healthCheck}, expect: {status: 200, json: {status: SERVING}}}
+      timeoutMs: 90000
 
 - id: transport.health.shutdown-refusal
   title: during graceful shutdown new streams are refused with UNAVAILABLE

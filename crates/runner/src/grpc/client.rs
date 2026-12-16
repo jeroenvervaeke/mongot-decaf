@@ -231,6 +231,16 @@ impl GrpcClient {
     }
 }
 
+/// Dropping a stream cancels it: the server sees RST_STREAM even before its reply headers came.
+impl Drop for CallStream {
+    fn drop(&mut self) {
+        match &self.state {
+            StreamState::Opening(call) => call.abort(),
+            StreamState::Open { .. } | StreamState::Closed(_) => {}
+        }
+    }
+}
+
 impl CallStream {
     /// Whether the call has ended with a status; a closed call takes no more messages.
     pub fn is_closed(&self) -> bool {
