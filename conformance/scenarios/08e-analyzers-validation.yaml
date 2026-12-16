@@ -2252,7 +2252,7 @@ scenarios:
         expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
 
   - id: analyzers.validation.index.synonyms.duplicate
-    title: "Two synonym mappings with the same name"
+    title: "Two synonym mappings with the same name are accepted, and the index is then FAILED"
     source:
       - src/main/java/com/xgen/mongot/server/command/management/definition/common/UserSearchIndexDefinition.java
       - src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java
@@ -2265,11 +2265,14 @@ scenarios:
             uuid: "c0ffee08-0000-4000-8000-000000000001"
             docs: []
     steps:
-      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {dynamic: true}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}, {name: "m", analyzer: "lucene.standard", source: {collection: "syn2"}}]}}]}}}   # src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:35: parse errors become {ok: 0, errmsg} with no code
-        expect: {reply: {ok: 0, errmsg: "\"userCommand.indexes[0].synonyms\" cannot contain elements with the same name"}}
-      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}   # Nothing was created
-        expect: {reply: {ok: 1, cursor: {id: 0, ns: "test.t", firstBatch: []}}}
-
+      - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {createSearchIndexes: "t", indexes: [{name: "default", definition: {mappings: {dynamic: true}, synonyms: [{name: "m", analyzer: "lucene.standard", source: {collection: "syn"}}, {name: "m", analyzer: "lucene.standard", source: {collection: "syn2"}}]}}]}}}   # The create parser has no uniqueness rule for synonyms (UserSearchIndexDefinition.java:67-72);
+        # the full definition has one (SearchIndexDefinition.java:89-95), so the index goes FAILED.
+        expect: {reply: {ok: 1, indexesCreated: [{name: "default", id: {$$type: string}}]}}
+      - wait:
+          until:
+            client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {name: "default"}}}}
+            expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {status: "FAILED", queryable: false, statusDetail: [{$$partial: {mainIndex: {$$partial: {message: "Invalid definition: \"synonyms\" cannot contain elements with the same name"}}}}]}}]}}}}}
+          timeoutMs: 60000
   - id: analyzers.validation.references.field-undefined
     title: "A field referencing undefined analyzers fails with the sorted list of names"
     source:
