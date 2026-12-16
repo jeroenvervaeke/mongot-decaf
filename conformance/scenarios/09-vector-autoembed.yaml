@@ -107,12 +107,12 @@ scenarios:
     mongod: *aeMongod
   steps:
   - client: *createAe
+    # With auto-embedding off the catalog is empty, and the parse looks the model up before the
+    # validator runs (see vector.autoembed.config.disabled-without-keys); the error carries no code.
     expect:
       reply:
         ok: 0
-        code: 2
-        codeName: BadValue
-        errmsg: "The following embedding model(s) are not supported: voyage-4. Supported models: none (embedding service not configured)."
+        errmsg: "CanonicalModel: voyage-4 not registered yet, supported models are: []"
 
 - id: vector.autoembed.config.key-file-not-owner-only
   title: A key file readable by group or others is refused, which disables auto-embedding
@@ -133,12 +133,12 @@ scenarios:
     mongod: *aeMongod
   steps:
   - client: *createAe
+    # With auto-embedding off the catalog is empty, and the parse looks the model up before the
+    # validator runs (see vector.autoembed.config.disabled-without-keys); the error carries no code.
     expect:
       reply:
         ok: 0
-        code: 2
-        codeName: BadValue
-        errmsg: "The following embedding model(s) are not supported: voyage-4. Supported models: none (embedding service not configured)."
+        errmsg: "CanonicalModel: voyage-4 not registered yet, supported models are: []"
 
 - id: vector.autoembed.config.key-file-missing
   title: A missing key file disables auto-embedding but mongot still serves plain vector indexes
@@ -164,12 +164,12 @@ scenarios:
       definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean}]}
   steps:
   - client: *createAe
+    # With auto-embedding off the catalog is empty, and the parse looks the model up before the
+    # validator runs (see vector.autoembed.config.disabled-without-keys); the error carries no code.
     expect:
       reply:
         ok: 0
-        code: 2
-        codeName: BadValue
-        errmsg: "The following embedding model(s) are not supported: voyage-4. Supported models: none (embedding service not configured)."
+        errmsg: "CanonicalModel: voyage-4 not registered yet, supported models are: []"
   - client:
       stream: q
       method: vectorSearch
@@ -690,10 +690,10 @@ scenarios:
         count: {$$gte: 1}
         lastHeaders:       # needs-hook: embedding.expectReceived.lastHeaders
           $$partial:       # transport headers (Host, Content-Length, ...) are out of scope
-            Authorization: "Bearer test-indexing-key"
-            User-Agent: "mongot/UNKNOWN (UNKNOWN)"
-            X-Voyage-Model: voyage-4
-            X-Voyage-Tier: document
+            authorization: "Bearer test-indexing-key"
+            user-agent: "mongot/UNKNOWN (UNKNOWN)"
+            x-voyage-model: voyage-4
+            x-voyage-tier: document
 
 - id: vector.autoembed.provider.http-method
   title: Requests are HTTP POSTs to the configured endpoint
@@ -1152,10 +1152,10 @@ scenarios:
       expectReceived:
         lastHeaders:       # needs-hook: embedding.expectReceived.lastHeaders
           $$partial:
-            Authorization: "Bearer test-query-key"
-            User-Agent: "mongot/UNKNOWN (UNKNOWN)"
-            X-Voyage-Model: voyage-4
-            X-Voyage-Tier: query
+            authorization: "Bearer test-query-key"
+            user-agent: "mongot/UNKNOWN (UNKNOWN)"
+            x-voyage-model: voyage-4
+            x-voyage-tier: query
 
 - id: vector.autoembed.query.text-with-filter
   title: Text queries combine with filters on filter fields

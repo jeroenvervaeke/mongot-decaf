@@ -464,6 +464,8 @@ component, so use `times: always` followed by `clearFaults`.
 - files: { expectMatch: { path: "...", regex: "..." } }
 ```
 
+`lastHeaders` names are lowercase, as the fake provider stores them.
+
 `logs` reads mongot's stdout, where it writes JSON log lines, unless `source` names a log file.
 
 ### `http`
