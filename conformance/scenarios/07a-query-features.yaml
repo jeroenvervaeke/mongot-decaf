@@ -1071,11 +1071,15 @@ scenarios:
             cursor:
               id: { $numberLong: "0" }
               ns: test.items
+              # "green apple" (2) and "apple cider" (5) tie, and Lucene breaks a tie by its
+              # internal doc id, which follows indexing order: they came back in either order.
+              # The golden score per _id still fixes the ranking of the other documents.
               nextBatch:
-                - { _id: { $$golden: true }, $searchScore: { $$golden: true } }
-                - { _id: { $$golden: true }, $searchScore: { $$golden: true } }
-                - { _id: { $$golden: true }, $searchScore: { $$golden: true } }
-                - { _id: { $$golden: true }, $searchScore: { $$golden: true } }
+                $$unordered:
+                  - { _id: 8, $searchScore: { $$golden: true } }
+                  - { _id: 2, $searchScore: { $$golden: true } }
+                  - { _id: 5, $searchScore: { $$golden: true } }
+                  - { _id: 1, $searchScore: { $$golden: true } }
             vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
             ok: 1
 
