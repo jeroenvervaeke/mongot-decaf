@@ -35,7 +35,6 @@ pub(super) async fn accept_loop(listener: TcpListener, member: usize, state: Arc
 
 /// A request waiting for its reply.
 struct Pending {
-    seq: u64,
     transform: Option<Transform>,
 }
 
@@ -104,7 +103,7 @@ where
                     .and_then(|a| a.get_str("name").ok())
                     .map(str::to_owned);
             }
-            let seq = record(
+            record(
                 &state,
                 connection,
                 member,
@@ -118,13 +117,7 @@ where
             };
             let action = take_fault(&state, &command, framing);
             let Some(action) = action else {
-                lock(&pending).insert(
-                    frame.request_id,
-                    Pending {
-                        seq,
-                        transform: None,
-                    },
-                );
+                lock(&pending).insert(frame.request_id, Pending { transform: None });
                 upstream_write.write_all(&frame.to_bytes()?).await?;
                 continue;
             };
@@ -139,7 +132,6 @@ where
             }
             match action.reply {
                 Some(reply) => {
-                    set_reply(&state, seq, &reply);
                     let request_id = SYNTHETIC_REQUEST_ID.wrapping_add(frame.request_id);
                     let frame = Frame::reply(request_id, frame.request_id, &reply)
                         .ok_or_else(|| std::io::Error::other("cannot encode a fault reply"))?;
@@ -149,7 +141,6 @@ where
                     lock(&pending).insert(
                         frame.request_id,
                         Pending {
-                            seq,
                             transform: action.transform,
                         },
                     );
@@ -194,9 +185,6 @@ async fn forward_replies<R: AsyncRead>(
                 transform.apply(&mut doc);
                 changed = true;
             }
-            if let Some(waiting) = &waiting {
-                set_reply(&state, waiting.seq, &doc);
-            }
             if changed {
                 frame = frame
                     .with_document(&doc)
@@ -226,7 +214,7 @@ fn record(
     member: usize,
     app_name: Option<String>,
     command: Document,
-) -> u64 {
+) {
     let seq = state.next_seq.fetch_add(1, Ordering::SeqCst);
     lock(&state.recording).push(Recorded {
         seq,
@@ -234,19 +222,7 @@ fn record(
         member,
         app_name,
         command,
-        reply: None,
     });
-    seq
-}
-
-fn set_reply(state: &State, seq: u64, reply: &Document) {
-    if let Some(entry) = lock(&state.recording)
-        .iter_mut()
-        .rev()
-        .find(|r| r.seq == seq)
-    {
-        entry.reply = Some(reply.clone());
-    }
 }
 
 fn take_fault(state: &State, command: &Document, framing: Framing) -> Option<FaultAction> {

@@ -121,7 +121,6 @@ pub struct Recorded {
     pub app_name: Option<String>,
     /// The command as sent, driver envelope included.
     pub command: Document,
-    pub reply: Option<Document>,
 }
 
 fn set_path(doc: &mut Document, path: &str, value: Bson) {
