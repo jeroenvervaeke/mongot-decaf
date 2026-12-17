@@ -388,7 +388,8 @@ and ports on the test network (chapter 17, "Container manager"): `<dataDir>` is 
 (`/conformance/fixtures`), `<mongotUserPassword>` (the content of `<passwordFile>`),
 `<embeddingUrl>`, `<grpcPort>`, `<healthPort>`, `<metricsPort>` and `<proxySeedList>`. In a YAML
 list position `<proxySeedList>` becomes a list of `host:port` strings; inside a string it becomes
-the same entries joined with commas. The embedding endpoint is set with `providerEndpoint` in the embedding service config or with
+the same entries joined with commas. In a mongot argument (`flags`, `extraArgs`) it repeats the argument once per entry,
+because picocli takes a list option once per value. The embedding endpoint is set with `providerEndpoint` in the embedding service config or with
 `--embeddingProviderEndpoint`. The fake provider serves plain HTTP, so `<embeddingUrl>` is an
 `http://` URL; scenarios that embed set it, the base config does not.
 

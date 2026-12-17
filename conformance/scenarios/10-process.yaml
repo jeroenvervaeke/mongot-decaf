@@ -841,7 +841,7 @@ scenarios:
     expect: {connectionRefused: true}         # needs-hook: http connection failure expectation
 
 - id: process.cli.no-config-and-no-flags
-  title: Without --config and without flags the empty config fails on the first required field
+  title: Without arguments the launcher passes one empty argument, which picocli rejects
   source:
   - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfig.java
   - src/main/java/com/xgen/mongot/community/MongotCommunity.java
@@ -849,11 +849,12 @@ scenarios:
   steps:
   - mongot:
       run: {args: []}
+    # The image's launcher (/mongot-on-prem/mongot) ends with "${PASS_THROUGH_ARGS[@]:-}", which
+    # is one empty argument when there are none. picocli reports it, and main() ignores the
+    # return code of execute(), so the JVM exits with 0.
     expect:
-      exitCode: 1
-          # CommunityConfig.readFromFile uses an empty document when --config is absent. syncSource
-          # is the first field parsed.
-      stdout: {$$contains: "failed to parse config file"}
+      exitCode: 0
+      stderr: {$$contains: "Unmatched argument at index 0: ''"}
 
 - id: process.cli.config-file-missing
   title: --config pointing at a missing file crashes with the parse failure
@@ -874,6 +875,7 @@ scenarios:
   - src/main/java/com/xgen/mongot/config/provider/community/ConfigSpliceUtil.java
   - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfig.java
   tags: [needs-hook]     # mongot.startArgs with noConfig, wait.untilHttp
+  # 0.0.0.0, as in base-config.yaml, so the runner reaches the ports from outside the container.
   setup:
     mongot: {noStart: true}
   steps:
@@ -886,11 +888,11 @@ scenarios:
         - "--replicaSetScramAuthPasswordFile=<passwordFile>"
         - "--replicationReaderReadPreference=primary"
         - "--storageDataPath=<dataDir>"
-        - "--serverGrpcAddress=127.0.0.1:<grpcPort>"
+        - "--serverGrpcAddress=0.0.0.0:<grpcPort>"
         - "--serverGrpcTlsMode=disabled"
         - "--enableMetrics=true"
-        - "--metricsAddress=127.0.0.1:<metricsPort>"
-        - "--healthCheckAddress=127.0.0.1:<healthPort>"
+        - "--metricsAddress=0.0.0.0:<metricsPort>"
+        - "--healthCheckAddress=0.0.0.0:<healthPort>"
   - wait:
       until:
         http: {get: /health, port: healthCheck}
@@ -966,7 +968,8 @@ scenarios:
       start:
         extraArgs:
         - "--replicationReaderReadPreference=secondaryPreferred"
-        - '--replicationReaderTagSets=[{"name":"nodeType","value":"search"}]'
+        # A list of tag sets, each a list of tags (ReadPreferenceConfig.java:30-35).
+        - '--replicationReaderTagSets=[[{"name":"nodeType","value":"search"}]]'
   - wait:
       until:
         http: {get: /health, port: healthCheck}
@@ -1065,7 +1068,9 @@ scenarios:
     mongot:
       noStart: true
       config:
-        healthCheck: {address: "127.0.0.1:<grpcPort>"}       # same port as gRPC, which binds first
+        # The metrics server binds first (OnPremMongotBootstrapper.java:282); the health server binds
+        # when it is created (line 428), before gRPC starts, so the gRPC port would not be taken yet.
+        healthCheck: {address: "127.0.0.1:<metricsPort>"}
   steps:
   - mongot:
       startExpectFailure:
@@ -1088,7 +1093,7 @@ scenarios:
   - mongot:
       startExpectFailure:
         exitCode: 1
-        log: {$$partial: {s: ERROR, attr: {$$partial: {crashLog: {$$contains: "could not resolve address: no-such-host.invalid:9946"}}}}}                 # OnPremMongotBootstrapper.java:756-765
+        log: {$$partial: {s: ERROR, msg: "failed to bootstrap", attr: {$$partial: {crashLog: {$$contains: "could not resolve address: no-such-host.invalid/<unresolved>:9946"}}}}}                 # OnPremMongotBootstrapper.java:756-765
 
 - id: process.bootstrap.router-on-replica-set
   title: syncSource.router against a plain replica set fails the bootstrap topology check

@@ -77,10 +77,11 @@ impl Run<'_, '_> {
         } else {
             Readiness::GrpcHandshake
         };
+        let placeholders = self.placeholders();
         let extra: Vec<String> = options
             .extra_args
             .iter()
-            .map(|a| self.placeholders().fill(a))
+            .flat_map(|a| placeholders.fill_arg(a))
             .collect();
         let args = if options.no_config {
             extra
@@ -118,7 +119,12 @@ impl Run<'_, '_> {
             format!("{CONFORMANCE_DIR}/config.yml"),
         ];
         args.extend(self.flags.iter().cloned());
-        args.extend(expect.extra_args.iter().map(|a| placeholders.fill(a)));
+        args.extend(
+            expect
+                .extra_args
+                .iter()
+                .flat_map(|a| placeholders.fill_arg(a)),
+        );
         let timeout = self.scaled(expect.timeout_ms.unwrap_or(EXIT_TIMEOUT_MS));
         let mongot = self.mongot_mut()?;
         mongot.set_args(args);

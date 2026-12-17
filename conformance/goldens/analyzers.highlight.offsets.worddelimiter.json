@@ -1,0 +1,62 @@
+{
+  "steps": {
+    "0": {
+      "reply.cursor.nextBatch.0.$searchHighlights": [
+        {
+          "score": {
+            "$numberDouble": "1.3704925775527954"
+          },
+          "path": "f",
+          "texts": [
+            {
+              "value": "PowerShot-500",
+              "type": "hit"
+            },
+            {
+              "value": " camera",
+              "type": "text"
+            }
+          ]
+        }
+      ]
+    },
+    "1": {
+      "reply.cursor.nextBatch[_id=1].$searchHighlights": [
+        {
+          "score": {
+            "$numberDouble": "1.3704925775527954"
+          },
+          "path": "f",
+          "texts": [
+            {
+              "value": "PowerShot-500",
+              "type": "hit"
+            },
+            {
+              "value": " camera",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "reply.cursor.nextBatch[_id=2].$searchHighlights": [
+        {
+          "score": {
+            "$numberDouble": "1.3987467288970947"
+          },
+          "path": "f",
+          "texts": [
+            {
+              "value": "power",
+              "type": "hit"
+            },
+            {
+              "value": " tools",
+              "type": "text"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

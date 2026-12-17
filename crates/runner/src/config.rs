@@ -28,6 +28,18 @@ impl Placeholders {
         out
     }
 
+    /// Fills a command-line argument. One that names `<proxySeedList>` becomes one argument per
+    /// entry, because picocli takes a list option once per value and does not split on commas.
+    pub fn fill_arg(&self, arg: &str) -> Vec<String> {
+        if !arg.contains(SEED_LIST) {
+            return vec![self.fill(arg)];
+        }
+        self.seed_list
+            .iter()
+            .map(|entry| self.fill(&arg.replace(SEED_LIST, entry)))
+            .collect()
+    }
+
     /// Replaces placeholders everywhere in a YAML value. A string that is exactly
     /// `<proxySeedList>` becomes a list.
     pub fn fill_value(&self, value: Value) -> Value {
@@ -128,6 +140,21 @@ mod tests {
         assert_eq!(
             filled,
             yaml("{a: [proxy:1, proxy:2], b: 'x=proxy:1,proxy:2'}")
+        );
+    }
+
+    #[test]
+    fn a_seed_list_argument_repeats_per_entry() {
+        assert_eq!(
+            placeholders().fill_arg("--replicaSetHostPorts=<proxySeedList>"),
+            [
+                "--replicaSetHostPorts=proxy:1",
+                "--replicaSetHostPorts=proxy:2"
+            ]
+        );
+        assert_eq!(
+            placeholders().fill_arg("--x=<dataDir>"),
+            ["--x=/data/mongot"]
         );
     }
 

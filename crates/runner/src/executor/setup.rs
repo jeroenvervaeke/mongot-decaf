@@ -63,7 +63,7 @@ impl Run<'_, '_> {
             .mongot
             .flags
             .iter()
-            .map(|f| placeholders.fill(f))
+            .flat_map(|f| placeholders.fill_arg(f))
             .chain(self.overrides_flags())
             .collect();
         self.create_mongot().await?;
