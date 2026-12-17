@@ -785,7 +785,8 @@ scenarios:
 - id: vector.definition.error.mixed-engines
   title: Mixing a custom-engine vector field with a Lucene vector field is rejected
   source:
-  - src/main/java/com/xgen/mongot/index/definition/VectorIndexDefinition.java:162 # Check.checkArg on validateVectorEngines
+  - src/main/java/com/xgen/mongot/server/command/management/definition/common/UserVectorIndexDefinition.java:87
+  - src/main/java/com/xgen/mongot/index/definition/VectorIndexDefinition.java:490-493
   tags: [error]
   setup: *defSetup
   steps:
@@ -806,12 +807,13 @@ scenarios:
               - {type: vector, path: v, numDimensions: 2, similarity: euclidean, engine: custom}
               - {type: vector, path: w, numDimensions: 2, similarity: euclidean}
     expect:
-      reply: {ok: 0, errmsg: "vector fields must all use the same engine, and a vectorlite index has exactly one vector field"}
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0]\" vector fields must all use the same engine; cannot mix custom engine and Lucene vector fields in one index"}
 
 - id: vector.definition.error.two-custom-engine-fields
   title: A custom-engine index supports exactly one vector field
   source:
-  - src/main/java/com/xgen/mongot/index/definition/VectorIndexDefinition.java:162
+  - src/main/java/com/xgen/mongot/server/command/management/definition/common/UserVectorIndexDefinition.java:87
+  - src/main/java/com/xgen/mongot/index/definition/VectorIndexDefinition.java:495-496
   tags: [error]
   setup: *defSetup
   steps:
@@ -832,7 +834,7 @@ scenarios:
               - {type: vector, path: v, numDimensions: 2, similarity: euclidean, engine: custom}
               - {type: vector, path: w, numDimensions: 2, similarity: euclidean, engine: custom}
     expect:
-      reply: {ok: 0, errmsg: "vector fields must all use the same engine, and a vectorlite index has exactly one vector field"}
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0]\" a custom engine vector index supports exactly one vector field"}
 
 - id: vector.definition.error.nested-root-unmatched
   title: A nestedRoot with no vector field under it fails as CommandFailed
