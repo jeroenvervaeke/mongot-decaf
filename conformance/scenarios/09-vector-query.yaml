@@ -1423,7 +1423,7 @@ scenarios:
   title: Explain at executionStats verbosity returns the results and an explain document
   source:
   - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java:707 # populates the cursor for recent mongod versions
-  tags: [protocol, replication, golden]
+  tags: [protocol, replication]
   setup: *eucSetup
   steps:
   - client:
@@ -1438,7 +1438,19 @@ scenarios:
           - {_id: 1, $vectorSearchScore: 1.0}
           - {_id: 4, $vectorSearchScore: 0.5}
           ns: test.euc
-        explain: {$$golden: true}         # plan shape and timings
+        # The plan is written out; timings and invocation counts change from run to run, so only
+        # their types are checked.
+        explain:
+          $$partial:
+            query:
+              type: WrappedKnnQuery
+              args:
+                query:
+                - type: ExactVectorSearchQuery
+                  args: {field: "$type:knnVector/v", similarityFunction: euclidean}
+                  stats: {$$type: object}
+              stats: {context: {$$partial: {millisElapsed: {$$type: double}}}, match: {$$type: object}, score: {$$type: object}}
+            metadata: {$$partial: {mongotVersion: "1.80.0", indexName: v}}
         ok: 1
 
 - id: vector.explain.verbosity-unknown

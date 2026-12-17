@@ -1394,11 +1394,11 @@ scenarios:
 - id: analyzers.stock.stop-direct
   title: "lucene.stop is only a base for overridden analyzers; using it directly on a field passes validation but is never built"
     # allStockAnalyzers() filters out isBaseOnlyStockAnalyzer names (LuceneAnalyzerProviders.java:195), but field references are validated with
-    # isStockAnalyzer, which includes lucene.stop. What happens next is not determined by validation code, so the list status and the query reply are recorded.
+    # isStockAnalyzer, which includes lucene.stop. Building the index then fails because no analyzer of that name is registered.
   source:
   - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
   - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
-  tags: ["analysis", "golden"]
+  tags: ["analysis"]
   setup:
     mongod:
       collections:
@@ -1412,9 +1412,27 @@ scenarios:
   - wait: {until: {client: {stream: "w", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}, expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [$$partial: {status: {$$regex: "^(READY|FAILED)$"}}]}}}}}}, timeoutMs: 30000}
         # Wait until the index leaves PENDING and BUILDING, whichever way it ends
   - client: {stream: "m", method: "manage", send: {manageSearchIndex: "t", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, $db: "test", userCommand: {$listSearchIndexes: {}}}}
-    expect: {reply: {$$golden: true}}
+    # Partial: the entry also carries dates and host names that change from run to run.
+    expect:
+      reply:
+        ok: 1
+        cursor:
+          id: 0
+          ns: test.t
+          firstBatch:
+          - $$partial:
+              id: {$$type: string}
+              name: default
+              type: search
+              status: FAILED
+              queryable: false
+              statusDetail:
+              - $$partial:
+                  status: FAILED
+                  queryable: false
+                  mainIndex: {$$partial: {status: FAILED, queryable: false, message: "Initialization failed: analyzer lucene.stop does not exist"}}
   - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "quick", path: "f"}}}}
-    expect: {reply: {$$golden: true}}
+    expect: {reply: {ok: 0, errmsg: {$$regex: "^cannot query search index [0-9a-f]{24} \\(index default collection t \\(c0ffee08-0000-4000-8000-000000000001\\) in database test\\) while in state FAILED$"}}}
 
 - id: analyzers.highlight.offsets.standard
   title: "Highlights expose token offsets: the matched set is hand-written, the fragments are golden"

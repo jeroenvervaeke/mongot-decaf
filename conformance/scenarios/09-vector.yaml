@@ -220,15 +220,14 @@ scenarios:
       reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: v}]}
 
 - id: vector.definition.empty-fields
-  title: An empty fields array (behaviour recorded from the Java mongot)
+  title: An empty fields array is accepted at create and fails the full definition parse
   source:
   - src/main/java/com/xgen/mongot/server/command/management/definition/common/UserVectorIndexDefinition.java # FIELDS has no mustNotBeEmpty
-  tags: [protocol, golden]
-  note: >
-    Ambiguous in code: the user-facing parser has no mustNotBeEmpty on fields, while the test
-    fixture src/test/unit/resources/index/definition/vector-index-deserialization.json lists "no
-    fields" as invalid for the internal definition. The reply is a golden until the intended
-    behaviour is decided.
+  - src/main/java/com/xgen/mongot/index/definition/VectorIndexDefinition.java:33-37
+  tags: [protocol]
+  # The user-facing parser has no mustNotBeEmpty on fields, so create succeeds; the full
+  # definition (VectorIndexDefinition.java:33-37) requires at least one field, and the index
+  # goes FAILED.
   setup: *defSetup
   steps:
   - client:
@@ -242,7 +241,12 @@ scenarios:
           createSearchIndexes: defs
           indexes: [{name: v, type: vectorSearch, definition: {fields: []}}]
     expect:
-      reply: {$$golden: true}         # exact golden; the outcome is not derivable from code alone
+      reply: {ok: 1, indexesCreated: [{name: v, id: {$$type: string}}]}
+  - wait:
+      until:
+        client: {stream: m, method: manage, send: {manageSearchIndex: defs, collectionUUID: {$uuid: *uDefs}, $db: test, userCommand: {$listSearchIndexes: {name: v}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {status: FAILED, queryable: false, statusDetail: [{$$partial: {mainIndex: {$$partial: {message: "Invalid definition: \"fields\" cannot be empty"}}}}]}}]}}}}}
+      timeoutMs: 60000
 
   # ---------------------------------------------------------------------------------------------
   # Index definitions: validation errors

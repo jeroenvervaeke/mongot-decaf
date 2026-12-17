@@ -1867,8 +1867,25 @@ scenarios:
                 collectors:
                   sort:
                     fieldInfos: { $$golden: true }
+                    # The range on items.qty becomes one clause per numeric representation. Their
+                    # order differs between runs of the Java mongot, so the list is unordered.
                     embeddedDocuments:
-                      items.qty: { path: items, query: { $$golden: true } }
+                      items.qty:
+                        path: items
+                        query:
+                          type: ConstantScoreQuery
+                          args:
+                            query:
+                              type: BooleanQuery
+                              args:
+                                must: []
+                                mustNot: []
+                                should:
+                                  $$unordered:
+                                    - { type: ConstantScoreQuery, args: { query: { type: BooleanQuery, args: { must: [], mustNot: [], should: [ { type: IndexOrDocValuesQuery, args: { query: [ { type: PointRangeQuery, args: { path: items.qty, representation: int64, gte: { $numberLong: "2" } } }, { type: SortedNumericDocValuesRangeQuery, args: {} } ] } }, { type: PointRangeQuery, args: { path: items.qty, representation: int64, gte: { $numberLong: "2" } } } ], filter: [], minimumShouldMatch: 0 } } } }
+                                    - { type: ConstantScoreQuery, args: { query: { type: BooleanQuery, args: { must: [], mustNot: [], should: [ { type: IndexOrDocValuesQuery, args: { query: [ { type: PointRangeQuery, args: { path: items.qty, representation: double, gte: 2.0 } }, { type: SortedNumericDocValuesRangeQuery, args: {} } ] } }, { type: PointRangeQuery, args: { path: items.qty, representation: double, gte: 2.0 } } ], filter: [], minimumShouldMatch: 0 } } } }
+                                filter: []
+                                minimumShouldMatch: 0
             ok: 1
 
   - id: query.explain.function-score-args
