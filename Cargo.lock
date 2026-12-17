@@ -2241,6 +2241,7 @@ dependencies = [
  "clap",
  "fancy-regex",
  "futures",
+ "h2",
  "hex",
  "http-body-util",
  "hyper",

@@ -367,11 +367,23 @@ fn metadata_document(metadata: &MetadataMap) -> Document {
 /// The code a gRPC core client, such as mongod's, reports. A status that mongot sent carries
 /// no source. One with a source was made by the client from a failed connection, such as a
 /// TLS handshake mongot refused, which tonic reports as `UNKNOWN` and gRPC core as
-/// `UNAVAILABLE`.
+/// `UNAVAILABLE`. A stream that mongot's GOAWAY closed, as during a graceful shutdown, is
+/// `INTERNAL` in tonic and `UNAVAILABLE` in gRPC core.
 fn client_code(status: &Status) -> tonic::Code {
+    let code = status.code();
     let from_transport = std::error::Error::source(status).is_some();
-    if status.code() == tonic::Code::Unknown && from_transport {
-        return tonic::Code::Unavailable;
+    let refused = (code == tonic::Code::Unknown && from_transport)
+        || (code == tonic::Code::Internal && closed_by_go_away(status));
+    if refused {
+        tonic::Code::Unavailable
+    } else {
+        code
     }
-    status.code()
+}
+
+/// Whether the status comes from a GOAWAY frame that mongot sent.
+fn closed_by_go_away(status: &Status) -> bool {
+    std::iter::successors(std::error::Error::source(status), |e| e.source())
+        .filter_map(|e| e.downcast_ref::<h2::Error>())
+        .any(|e| e.is_go_away() && e.is_remote())
 }
