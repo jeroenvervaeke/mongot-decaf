@@ -238,15 +238,15 @@ impl<'e, 's> Run<'e, 's> {
         if let Action::Wait(wait) = &step.action {
             return self.wait(index, wait).await;
         }
-        let result = self.act(step).await?;
+        let result = self.act(index, step).await?;
         self.check(index, step, &result)
     }
 
-    /// Runs the action of a step and returns its result document.
-    async fn act(&mut self, step: &Step) -> Result<Document, StepFailure> {
+    /// Runs the action of step `index` and returns its result document.
+    async fn act(&mut self, index: usize, step: &Step) -> Result<Document, StepFailure> {
         match &step.action {
             Action::Client(c) => self.client(c).await,
-            Action::Mongod(m) => self.mongod(m).await,
+            Action::Mongod(m) => self.mongod(index, m).await,
             Action::Mongot(m) => self.mongot_step(m).await,
             Action::Http(h) => self.http(h).await,
             Action::Wait(_) => Err(StepFailure::unsupported("a wait inside a wait")),

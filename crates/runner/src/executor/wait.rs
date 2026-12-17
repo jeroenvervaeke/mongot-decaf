@@ -32,7 +32,7 @@ impl Run<'_, '_> {
                     let attempt = if let Action::Wait(_) = &step.action {
                         Err(StepFailure::scenario("wait.until holds a wait"))
                     } else {
-                        match self.act(step).await {
+                        match self.act(index, step).await {
                             Ok(result) => self.check(index, step, &result),
                             Err(e) => Err(e),
                         }

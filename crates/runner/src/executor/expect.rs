@@ -101,9 +101,7 @@ impl Run<'_, '_> {
     ) -> Result<(), StepFailure> {
         if let Some(expect) = &step.expect {
             let seen = self.matches(index, expect, result)?;
-            if !seen.is_empty() {
-                self.recorded.insert(index, seen);
-            }
+            self.keep_goldens(index, seen);
         }
         self.capture(step, result)
     }
@@ -116,11 +114,7 @@ impl Run<'_, '_> {
         result: &Document,
     ) -> Result<GoldenValues, StepFailure> {
         let empty = GoldenValues::new();
-        let mode = match self.goldens {
-            Goldens::Record => GoldenMode::Record,
-            Goldens::Check(all) => GoldenMode::Check(all.get(&index).unwrap_or(&empty)),
-        };
-        let matcher = Matcher::new(&self.captures, mode);
+        let matcher = Matcher::new(&self.captures, self.golden_mode(index, &empty));
         let Template::Document(entries) = expect else {
             return Err(StepFailure::scenario("`expect` must be a mapping"));
         };
@@ -148,6 +142,26 @@ impl Run<'_, '_> {
             }
         }
         Ok(seen)
+    }
+
+    /// Records goldens, or checks them against those recorded for step `index`; `empty` stands in
+    /// when the step has none.
+    pub(super) fn golden_mode<'a>(
+        &'a self,
+        index: usize,
+        empty: &'a GoldenValues,
+    ) -> GoldenMode<'a> {
+        match self.goldens {
+            Goldens::Record => GoldenMode::Record,
+            Goldens::Check(all) => GoldenMode::Check(all.get(&index).unwrap_or(empty)),
+        }
+    }
+
+    /// Keeps the golden values a step saw, to be written when recording.
+    pub(super) fn keep_goldens(&mut self, index: usize, seen: GoldenValues) {
+        if !seen.is_empty() {
+            self.recorded.entry(index).or_default().extend(seen);
+        }
     }
 
     fn capture(&mut self, step: &Step, result: &Document) -> Result<(), StepFailure> {

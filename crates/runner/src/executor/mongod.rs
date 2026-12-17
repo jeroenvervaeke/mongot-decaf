@@ -3,7 +3,7 @@ use std::time::Duration;
 use bson::{Bson, Document, doc};
 
 use super::{Run, StepFailure};
-use crate::matcher::{GoldenMode, Matcher, Path};
+use crate::matcher::{GoldenValues, Matcher, Path};
 use crate::namespace::Namespace;
 use crate::proxy::wire;
 use crate::proxy::{CommandMatcher, FaultAction, FaultRule, Recorded, Remaining, Transform};
@@ -13,7 +13,11 @@ use crate::scenario::{ExpectReceived, Fault, FindStep, Member, MongodStep, Times
 use crate::template::{Operator, Template};
 
 impl Run<'_, '_> {
-    pub(super) async fn mongod(&mut self, step: &MongodStep) -> Result<Document, StepFailure> {
+    pub(super) async fn mongod(
+        &mut self,
+        index: usize,
+        step: &MongodStep,
+    ) -> Result<Document, StepFailure> {
         match step {
             MongodStep::Insert { .. }
             | MongodStep::InsertGenerated { .. }
@@ -98,7 +102,11 @@ impl Run<'_, '_> {
             MongodStep::ClearFaults(_) => self.env.proxy.clear_faults(),
             MongodStep::Mark(name) => self.env.proxy.mark(name),
             MongodStep::Fault(fault) => self.arm(fault)?,
-            MongodStep::ExpectReceived(expect) => return self.expect_received(expect).await,
+            MongodStep::ExpectReceived(expect) => {
+                let (result, seen) = self.expect_received(index, expect).await?;
+                self.keep_goldens(index, seen);
+                return Ok(result);
+            }
         }
         Ok(Document::new())
     }
@@ -277,8 +285,12 @@ impl Run<'_, '_> {
     }
 
     /// The commands recorded since a mark that match, checked for count, first and last.
-    /// Returns `{count, first, last}` for captures.
-    async fn expect_received(&self, expect: &ExpectReceived) -> Result<Document, StepFailure> {
+    /// Returns `{count, first, last}` for captures, and the golden values seen in step `index`.
+    async fn expect_received(
+        &self,
+        index: usize,
+        expect: &ExpectReceived,
+    ) -> Result<(Document, GoldenValues), StepFailure> {
         let since = match &expect.since {
             Some(mark) => self
                 .env
@@ -303,7 +315,9 @@ impl Run<'_, '_> {
                     && member_filter.is_none_or(|(role, primary)| role.includes(r.member, primary))
             })
             .collect();
-        let check = Matcher::new(&self.captures, GoldenMode::Record);
+        let empty = GoldenValues::new();
+        let check = Matcher::new(&self.captures, self.golden_mode(index, &empty));
+        let mut seen = GoldenValues::new();
         let count = i64::try_from(matching.len()).map_err(scenario)?;
         if let Some(expected) = &expect.count {
             check
@@ -319,19 +333,20 @@ impl Run<'_, '_> {
             let command =
                 recorded.map(|r| Bson::Document(wire::strip_envelope_except(&r.command, &named)));
             if let Some(expected) = template {
-                check
+                let checked = check
                     .check(
                         &super::expect::as_partial(expected),
                         command.as_ref(),
                         &Path::root(key),
                     )
                     .map_err(|m| self.received_mismatch(m, &matching))?;
+                seen.extend(checked);
             }
             if let Some(command) = command {
                 result.insert(key, command);
             }
         }
-        Ok(result)
+        Ok((result, seen))
     }
 
     /// The index of the member that is primary now.
