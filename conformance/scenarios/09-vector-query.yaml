@@ -1367,6 +1367,7 @@ scenarios:
   tags: [error, replication]
   setup:
     mongod:
+      minVersion: "8.2"   # older servers fail first on the version check (server/command/search/VectorSearchCommand.java:190-196)
       collections:
       - ns: test.nss
         uuid: &uNss "09000000-0000-4000-8000-000000000012"
@@ -1424,7 +1425,9 @@ scenarios:
   source:
   - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java:707 # populates the cursor for recent mongod versions
   tags: [protocol, replication]
-  setup: *eucSetup
+  setup:
+    <<: *eucSetup
+    mongod: { <<: *eucMongod, minVersion: "8.1" }   # explain carries a cursor from 8.1 (index/lucene/explain/tracing/Explain.java:43-44)
   steps:
   - client:
       stream: q
@@ -1845,6 +1848,7 @@ scenarios:
     the clock, so they are recorded or type-checked.
   setup: &traceSetup
     mongod:
+      minVersion: "8.1"   # explain carries a cursor from 8.1 (index/lucene/explain/tracing/Explain.java:43-44)
       collections:
       - ns: test.trace
         uuid: &uTrace "09000000-0000-4000-8000-000000000020"

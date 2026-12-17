@@ -1424,7 +1424,9 @@ scenarios:
     source:
       - src/main/java/com/xgen/mongot/index/lucene/explain/information/SearchExplainInformation.java
     tags: [protocol]
-    setup: *items_setup
+    setup:
+      <<: *items_setup
+      mongod: { <<: *items_mongod, minVersion: "8.1" }   # explain carries a cursor from 8.1 (index/lucene/explain/tracing/Explain.java:43-44)
     steps:
       - client:
           stream: s1
@@ -1442,7 +1444,9 @@ scenarios:
     source:
       - src/main/java/com/xgen/mongot/index/lucene/explain/information/SearchExplainInformation.java
     tags: [protocol]
-    setup: *items_setup
+    setup:
+      <<: *items_setup
+      mongod: { <<: *items_mongod, minVersion: "8.1" }   # explain carries a cursor from 8.1 (index/lucene/explain/tracing/Explain.java:43-44)
     steps:
       - client:
           stream: s1
