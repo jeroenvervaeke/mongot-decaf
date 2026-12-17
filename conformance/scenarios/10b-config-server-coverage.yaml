@@ -1,0 +1,773 @@
+area: process
+description: >-
+  Coverage scenarios for config, server, cursor and metadata-updater branches of the Java mongot
+  community build that the existing suite does not reach: index-management edge cases, empty
+  intermediate cursors, vectorSearch cursor options, bulkhead modes, the test health hook, OP_MSG
+  opcodes, readiness with a missing collection, the metadata updater's warnings, tracing, embedding
+  bootstrap, server id regeneration, config invariants and auto-embedding validation.
+
+# Conventions used in this file
+#
+# Same conventions as 10-process.yaml (log lines are JSON objects with s, msg and attr; crash
+# lines are not used here). Every scenario is self-contained: YAML anchors do not cross files, so
+# the collection setups are repeated from 02-cursors.yaml and 03-index-management.yaml.
+#
+# Source paths are relative to the mongot repository root (Java community v1.80.0, f3e432cb).
+#
+# Prometheus names. Micrometer meters registered through MetricsFactory become
+# mongot_<namespace>_<name>_total{tags} for counters; meters registered on the raw registry get the
+# same mongot_ prefix (see 01-transport.yaml, mongot_cursorManager_trackedCursors). Micrometer
+# writes tags sorted by key, but the regexes below use look-aheads so the order does not matter.
+#
+# Hooks used here, all already defined in scenario-format.md or used by 10-process.yaml and
+# 01-transport.yaml (each scenario that uses one is tagged needs-hook):
+#   logs.expectLine, files.write, files.expectMatch, setup.files, setup.mongot.featureFlags,
+#   hook: { health }, client.sendRaw, client.method: health, mongod.find.
+
+scenarios:
+
+  # ---------------------------------------------------------------------------------------------
+  # Index management edge cases
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.index-management.create-vector-then-search-same-name
+  title: A search create with the name of an existing vector index is IndexAlreadyExists; the same vector create is idempotent
+  source:
+  - src/main/java/com/xgen/mongot/server/command/management/util/IndexMapper.java       # areEquivalent lines 184-210, type mismatch at line 200
+  - src/main/java/com/xgen/mongot/server/command/management/aic/AicCreateSearchIndexesCommand.java       # lines 290-314
+  tags: [protocol, error]
+  setup:
+    mongod:
+      collections: [{ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: []}]
+  steps:
+  - client:
+      method: manage
+      send: &createVec {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {createSearchIndexes: movies, indexes: [{name: dup, type: vectorSearch, definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean}]}}]}}
+    expect: {reply: {ok: 1, indexesCreated: [{name: dup, id: {$$regex: "^[0-9a-f]{24}$"}}]}}
+    capture: {idx: reply.indexesCreated.0.id}
+  - note: The existing index is a vector index and the new one a search index, so areEquivalent returns false at IndexMapper.java:200.
+    client:
+      method: manage
+      send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {createSearchIndexes: movies, indexes: [{name: dup, type: search, definition: {mappings: {dynamic: true}}}]}}
+    expect:
+      reply: {ok: 0, code: 68, codeName: IndexAlreadyExists, errmsg: "Index dup already exists with a different definition. Drop it first if needed."}       # AicCreateSearchIndexesCommand.java:308-314
+  - note: Both vector, same fields, so the vector branch of areEquivalent returns true and the existing id comes back.
+    client: {method: manage, send: *createVec}
+    expect: {reply: {ok: 1, indexesCreated: [{name: dup, id: {$$ref: idx}}]}}
+  - mongod:
+      expectReceived: {match: {command: insert, ns: __mdb_internal_search.indexCatalog}, count: 1}
+
+- id: process.index-management.comment-first-metric
+  title: An unknown first key in userCommand is skipped when naming the command, so the failure metric is tagged createSearchIndexes
+  source:
+  - src/main/java/com/xgen/mongot/server/command/management/aic/AicManageSearchIndexCommandFactory.java       # commandName lines 75-87
+  - src/main/java/com/xgen/mongot/server/command/management/aic/InstrumentedAicCommand.java       # EXCEPTION_CODE_NAME
+  - src/main/java/com/xgen/mongot/server/command/management/aic/AicCommandMetrics.java       # indexManagement.commandFailures, tags command and codeName
+  tags: [protocol, error]
+  setup:
+    mongod:
+      collections: [{ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: []}]
+  steps:
+  - client:
+      method: manage
+      send:
+        manageSearchIndex: movies
+        $db: test
+        collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}
+            # "comment" comes first, so the loop in commandName (line 81) skips it and lands on
+            # createSearchIndexes.
+        userCommand: {comment: "hi", createSearchIndexes: movies, indexes: [{definition: {mappings: {dynamic: true}}}]}
+    expect:
+      reply: {ok: 0, errmsg: '"userCommand" unrecognized field "comment". Expected fields are: $listSearchIndexes, createSearchIndexes, dropSearchIndex, indexes, listSearchIndexes, updateSearchIndex'}       # util/bson/parser/BsonParseContext.java:80-90
+  - wait:
+      until:
+        http: {get: /metrics, port: metrics}
+        expect: {status: 200, text: {$$regex: "(?m)^mongot_indexManagement_commandFailures_total\\{(?=[^}]*codeName=\"Exception\")(?=[^}]*command=\"createSearchIndexes\")[^}]*\\} 1\\.0$"}}
+      timeoutMs: 10000
+
+- id: process.index-management.drop-by-name-and-id
+  title: dropSearchIndex by name and by id skips the other indexes of the collection
+  source:
+  - src/main/java/com/xgen/mongot/server/command/management/aic/AicDropSearchIndexCommand.java       # filter lines 96-102
+  tags: [protocol]
+  setup:
+    mongod:
+      collections: [{ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: []}]
+  steps:
+  - client:
+      method: manage
+      send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {createSearchIndexes: movies, indexes: [{name: a, definition: {mappings: {dynamic: true}}}, {name: b, definition: {mappings: {dynamic: true}}}, {name: c, definition: {mappings: {dynamic: true}}}]}}
+    expect: {reply: {ok: 1, indexesCreated: [{name: a, id: {$$type: string}}, {name: b, id: {$$type: string}}, {name: c, id: {$$type: string}}]}}
+    capture: {idB: reply.indexesCreated.1.id}
+  - note: By name. a matches; b and c fail the name filter (line 100).
+    client:
+      method: manage
+      send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {dropSearchIndex: movies, name: a}}
+    expect: {reply: {ok: 1}}
+  - note: By id. b matches; c fails the id filter (line 101).
+    client:
+      method: manage
+      send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {dropSearchIndex: movies, id: {$$ref: idB}}}
+    expect: {reply: {ok: 1}}
+  - mongod:
+      expectReceived: {match: {command: delete, ns: __mdb_internal_search.indexCatalog}, count: 2}
+  - client:
+      method: manage
+      send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {$listSearchIndexes: {}}}
+    expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {firstBatch: [{$$partial: {name: c}}]}}}}}
+
+- id: process.index-management.list-stats-testing-flag
+  title: With --internalListAllIndexesForTesting only the indexCatalog collection lists every index; indexStats lists nothing
+  source:
+  - src/main/java/com/xgen/mongot/server/command/management/aic/AicListSearchIndexesCommand.java       # lines 84-87
+  tags: [protocol]
+  setup:
+    mongot:
+      flags: ["--internalListAllIndexesForTesting"]
+    mongod:
+      collections: [{ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: []}]
+  steps:
+  - client:
+      method: manage
+      send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {createSearchIndexes: movies, indexes: [{definition: {mappings: {dynamic: true}}}]}}
+    expect: {reply: {ok: 1, indexesCreated: [{name: default, id: {$$type: string}}]}}
+  - note: >-
+      db is __mdb_internal_search but the collection is indexStats, so commandShouldReturnAllIndexes
+      is false (line 87) and the lookup by this collection UUID finds nothing.
+    client:
+      method: manage
+      send: {manageSearchIndex: indexStats, $db: __mdb_internal_search, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-0000000000ff"}, userCommand: {$listSearchIndexes: {}}}
+    expect:
+      reply: {ok: 1, cursor: {id: 0, ns: __mdb_internal_search.indexStats, firstBatch: []}}
+
+- id: process.index-management.update-vector-search-by-id
+  title: updateSearchIndex on a vector index by name and by id, and on a search index next to it
+  source:
+  - src/main/java/com/xgen/mongot/server/command/management/aic/AicUpdateSearchIndexCommand.java       # id filter 116-122, type switch 197-207, vector branch 240-245
+  tags: [protocol]
+  setup:
+    mongod:
+      collections: [{ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: []}]
+  steps:
+  - client:
+      method: manage
+      send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {createSearchIndexes: movies, indexes: [{name: vec, type: vectorSearch, definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean}]}}, {name: default, definition: {mappings: {dynamic: true}}}]}}
+    expect: {reply: {ok: 1, indexesCreated: [{name: vec, id: {$$type: string}}, {name: default, id: {$$type: string}}]}}
+    capture: {idVec: reply.indexesCreated.0.id}
+  - note: By name on the vector index. The definition is parsed with the stored type (vectorSearch).
+    client:
+      method: manage
+      send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {updateSearchIndex: movies, name: vec, definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: cosine}]}}}
+    expect: {reply: {ok: 1}}       # CommonDefinitions.java OK_RESPONSE
+  - client:
+      method: manage
+      send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {updateSearchIndex: movies, name: default, definition: {mappings: {dynamic: false}}}}
+    expect: {reply: {ok: 1}}
+  - note: By id on the vector index; the search index next to it fails the id filter.
+    client:
+      method: manage
+      send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {updateSearchIndex: movies, id: {$$ref: idVec}, definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: dotProduct}]}}}
+    expect: {reply: {ok: 1}}
+  - mongod:
+      expectReceived:
+        match: {command: update, ns: __mdb_internal_search.indexCatalog}
+        count: 3
+        last: {$$partial: {updates: [{$$partial: {u: {$$partial: {customerDefinition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: dotProduct}]}}}}}]}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Cursors
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.intermediate.dropped-collection-empty
+  title: An intermediate query on an index whose collection was dropped returns empty meta and results cursors
+  source:
+  - src/main/java/com/xgen/mongot/cursor/CursorFactory.java       # doesNotExist branch lines 150-153, getEmptyIntermediateCursors
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchIndex.java       # DOES_NOT_EXIST is queryable
+  tags: [protocol, replication]
+  setup:
+    mongod:
+      topology: replicaSet
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs:
+        - {_id: 1, title: "The Godfather", year: 1972, g: 1, genre: crime}
+        - {_id: 2, title: "Heat", year: 1995, g: 2, genre: crime}
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true, fields: {genre: {type: token}}}}}
+  steps:
+  - mongod: {dropCollection: {ns: test.movies}}
+  - note: Wait until the index reaches DOES_NOT_EXIST, seen as the empty non-intermediate answer (02-cursors.yaml cursors.replication.dropped-collection-answers-empty).
+    wait:
+      until:
+        client: {stream: w, method: search, send: {search: movies, $db: test, collectionUUID: {$binary: {base64: "wP/uAAAAQACAAAAAAAAAAQ==", subType: "04"}}, query: {index: default, equals: {path: g, value: 1}}}}
+        expect:
+          reply:
+            cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.movies}
+            vars: {SEARCH_META: {count: {total: {$numberLong: "0"}}}}
+            ok: 1
+      timeoutMs: 60000
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: {$binary: {base64: "wP/uAAAAQACAAAAAAAAAAQ==", subType: "04"}}, query: {index: default, equals: {path: g, value: 1}}, intermediate: 1}
+    expect:
+      reply:
+        cursors:
+        - cursor: {id: {$numberLong: "0"}, nextBatch: [{type: count, count: {$numberLong: "0"}}], ns: test.movies, type: meta}
+          ok: 1
+        - cursor: {id: {$numberLong: "0"}, nextBatch: [], ns: test.movies, type: results}
+          ok: 1
+        ok: 1
+
+- id: process.vector-cursor.options-need-stored-source
+  title: vectorSearch with non-empty cursorOptions and no returnStoredSource is rejected; empty cursorOptions are ignored
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchCommand.java       # lines 358-362
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/BatchCursorOptions.java
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/QueryCursorOptions.java
+  tags: [protocol, error]
+  setup:
+    mongod:
+      topology: replicaSet
+      collections:
+      - ns: test.vecs
+        uuid: "c0ffee00-0000-4000-8000-000000000003"
+        docs:
+        - {_id: 1, v: [1.0, 0.0]}
+        - {_id: 2, v: [2.0, 0.0]}
+        - {_id: 3, v: [3.0, 0.0]}
+    indexes:
+    - ns: test.vecs
+      name: vidx
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean}]}
+  steps:
+  - client:
+      stream: s1
+      method: vectorSearch
+      send: {vectorSearch: vecs, $db: test, collectionUUID: {$binary: {base64: "wP/uAAAAQACAAAAAAAAAAw==", subType: "04"}}, index: vidx, path: v, queryVector: [0.0, 0.0], exact: true, limit: 10, cursorOptions: {docsRequested: 5}}
+    expect:
+      reply: {ok: 0, errmsg: "cursor options are only supported for vector search when returnStoredSource is true"}
+  - note: An empty cursorOptions document equals the default, so the check at line 358 passes.
+    client:
+      stream: s2
+      method: vectorSearch
+      send: {vectorSearch: vecs, $db: test, collectionUUID: {$binary: {base64: "wP/uAAAAQACAAAAAAAAAAw==", subType: "04"}}, index: vidx, path: v, queryVector: [0.0, 0.0], exact: true, limit: 10, cursorOptions: {}}
+    expect:
+      reply: {cursor: {id: {$numberLong: "0"}, nextBatch: {$$len: 3}, ns: test.vecs}, ok: 1}
+
+  # ---------------------------------------------------------------------------------------------
+  # Query executor (bulkhead) and query memory attribution
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.bulkhead.unbounded-caching
+  title: threadPoolSizeMultiplier 0 selects the unbounded caching executor, and queries still run
+  source:
+  - src/main/java/com/xgen/mongot/server/executors/BulkheadCommandExecutor.java       # line 148
+  - src/main/java/com/xgen/mongot/server/executors/RegularBlockingRequestSettings.java
+  - src/main/java/com/xgen/mongot/config/provider/community/SearchQueryAdmissionControlConfig.java       # mustBeNonNegative
+  tags: [needs-hook]     # logs.expectLine
+  setup:
+    mongot:
+      config:
+        advancedConfigs:
+          searchQueryAdmissionControl: {threadPoolSizeMultiplier: 0.0}
+    mongod:
+      topology: replicaSet
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, g: 1}, {_id: 2, g: 2}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - logs:
+      expectLine: {$$partial: {s: INFO, msg: "Bulkhead executor configured: mode=UNBOUNDED_CACHING"}}
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: {$binary: {base64: "wP/uAAAAQACAAAAAAAAAAQ==", subType: "04"}}, query: {index: default, equals: {path: g, value: 1}}}
+    expect:
+      reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 1}}}}}
+
+- id: process.bulkhead.fixed-pool-no-virtual-queue
+  title: A queue multiplier of 0 gives a fixed pool with an unbounded queue and no virtual queue capacity
+  source:
+  - src/main/java/com/xgen/mongot/server/executors/BulkheadCommandExecutor.java       # lines 131-138, "not configured" branch
+  - src/main/java/com/xgen/mongot/server/executors/RegularBlockingRequestSettings.java
+  tags: [needs-hook]     # logs.expectLine
+  setup:
+    mongot:
+      config:
+        advancedConfigs:
+          searchQueryAdmissionControl: {threadPoolSizeMultiplier: 1.0, queueCapacityMultiplier: 0.0}
+  steps:
+  - logs:
+          # poolSize is the multiplier times the container's CPU count, so it is matched as a number.
+      expectLine: {$$partial: {s: INFO, msg: {$$regex: "^Regular blocking bulkhead executor configured: mode=FIXED_POOL_UNBOUNDED_QUEUE, poolSize=[1-9][0-9]*, virtualQueueCapacity=not configured$"}}}
+
+- id: process.config.query-memory-attribution-off
+  title: With queryMemoryAttributionMetrics off, no meter carries subsystem="query"
+  source:
+  - src/main/java/com/xgen/mongot/featureflag/Feature.java       # QUERY_MEMORY_ATTRIBUTION_METRICS line 83
+  - src/main/java/com/xgen/mongot/server/executors/BulkheadCommandExecutor.java       # line 165
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneIndexFactory.java       # line 149
+  tags: [needs-hook]     # setup.mongot.featureFlags
+  setup:
+    mongot:
+      featureFlags: {queryMemoryAttributionMetrics: false}
+    mongod:
+      topology: replicaSet
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, g: 1}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: {$binary: {base64: "wP/uAAAAQACAAAAAAAAAAQ==", subType: "04"}}, query: {index: default, equals: {path: g, value: 1}}}
+    expect:
+      reply: {$$partial: {ok: 1}}
+  - http: {get: /metrics, port: metrics}
+    expect: {status: 200, text: {$$regex: "^(?![\\s\\S]*subsystem=\"query\")[\\s\\S]*$"}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Test health hook
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.health.test-hook-round-trip
+  title: The test health hook turns /health and grpc health to NOT_SERVING and back; GET on the hook path is BAD_REQUEST
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/HealthManager.java       # setHealthyForTesting, updater stops when forced
+  - src/main/java/com/xgen/mongot/server/http/TestHealthRequestHandler.java       # added by conformance/patches/test-overrides.patch
+  - src/main/java/com/xgen/mongot/server/http/HttpRequestHelper.java       # 200 SERVING, 503 NOT_SERVING, 400 BAD_REQUEST
+  tags: [protocol, needs-hook]     # hook, client.method: health
+  steps:
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 30000
+  - hook: {health: unhealthy}
+  - http: {get: /health, port: healthCheck}
+    expect: {status: 503, json: {status: NOT_SERVING}}
+  - client: {method: health, headers: {mongodb-wireversion: null}, send: {service: ""}}
+    expect: {grpcStatus: OK, reply: {status: NOT_SERVING}}
+  - hook: {health: healthy}
+  - http: {get: /health, port: healthCheck}
+    expect: {status: 200, json: {status: SERVING}}
+  - client: {method: health, headers: {mongodb-wireversion: null}, send: {service: ""}}
+    expect: {grpcStatus: OK, reply: {status: SERVING}}
+  - note: The hook accepts only POST (test-overrides.patch, TestHealthRequestHandler).
+    http: {get: /internal/test/health, port: healthCheck}
+    expect: {status: 400, json: {error: BAD_REQUEST}}
+
+  # ---------------------------------------------------------------------------------------------
+  # OP_MSG framing
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.opmsg.every-known-opcode
+  title: Every known opcode other than OP_MSG decodes in OpCode.fromCode and then fails the call
+  source:
+  - src/main/java/com/xgen/mongot/server/message/OpCode.java       # fromCode switch
+  - src/main/java/com/xgen/mongot/server/grpc/MessageMarshaller.java       # lines 51-52, 61-66
+  tags: [protocol, error, needs-hook]     # client.sendRaw
+    # The frame is {ping: 1} from 01-transport.yaml with bytes 12-15 (opCode, little-endian) changed.
+    # 2004 (OP_QUERY) and an unknown code are already in transport.opmsg.bad-opcode. See that
+    # scenario for why the status is either INTERNAL or UNKNOWN.
+  steps:
+  - client: {stream: o1, method: command, sendRaw: {hex: "240000002a0000000000000001000000000000000f0000001070696e67000100000000"}}           # 1 OP_REPLY
+    expect: &decodeFailure
+      grpcStatus: {$$regex: "^(INTERNAL|UNKNOWN)$"}
+      grpcMessage: {$$regex: "^(cannot decode OP_MSG|Application error processing RPC)$"}
+  - client: {stream: o2, method: command, sendRaw: {hex: "240000002a00000000000000e8030000000000000f0000001070696e67000100000000"}}           # 1000 OP_MSG legacy
+    expect: *decodeFailure
+  - client: {stream: o3, method: command, sendRaw: {hex: "240000002a00000000000000d1070000000000000f0000001070696e67000100000000"}}           # 2001 OP_UPDATE
+    expect: *decodeFailure
+  - client: {stream: o4, method: command, sendRaw: {hex: "240000002a00000000000000d2070000000000000f0000001070696e67000100000000"}}           # 2002 OP_INSERT
+    expect: *decodeFailure
+  - client: {stream: o5, method: command, sendRaw: {hex: "240000002a00000000000000d3070000000000000f0000001070696e67000100000000"}}           # 2003 RESERVED
+    expect: *decodeFailure
+  - client: {stream: o6, method: command, sendRaw: {hex: "240000002a00000000000000d5070000000000000f0000001070696e67000100000000"}}           # 2005 OP_GET_MORE
+    expect: *decodeFailure
+  - client: {stream: o7, method: command, sendRaw: {hex: "240000002a00000000000000d6070000000000000f0000001070696e67000100000000"}}           # 2006 OP_DELETE
+    expect: *decodeFailure
+  - client: {stream: o8, method: command, sendRaw: {hex: "240000002a00000000000000d7070000000000000f0000001070696e67000100000000"}}           # 2007 OP_KILL_CURSORS
+    expect: *decodeFailure
+  - client: {stream: o9, method: command, sendRaw: {hex: "240000002a00000000000000da070000000000000f0000001070696e67000100000000"}}           # 2010 OP_COMMAND
+    expect: *decodeFailure
+  - client: {stream: o10, method: command, sendRaw: {hex: "240000002a00000000000000db070000000000000f0000001070696e67000100000000"}}           # 2011 OP_COMMANDREPLY
+    expect: *decodeFailure
+
+- id: process.opmsg.negative-bson-length
+  title: A body section whose BSON length is negative fails the call
+  source:
+  - src/main/java/com/xgen/mongot/server/message/MessageUtils.java       # line 46, size < 0
+  tags: [protocol, error, needs-hook]     # client.sendRaw
+  steps:
+      # flagBits 0, kind 0, then a BSON length of 0xffffffff (-1).
+  - client: {stream: s1, method: command, sendRaw: {hex: "240000002a00000000000000dd0700000000000000ffffffff1070696e67000100000000"}}
+    expect:
+      grpcStatus: {$$regex: "^(INTERNAL|UNKNOWN)$"}
+      grpcMessage: {$$regex: "^(cannot decode OP_MSG|Application error processing RPC)$"}
+
+  # ---------------------------------------------------------------------------------------------
+  # Readiness and the community metadata updater
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.readiness.missing-collection
+  title: An index whose collection does not exist (DOES_NOT_EXIST) does not block /ready
+  source:
+  - src/main/java/com/xgen/mongot/server/http/CommunityReadinessChecker.java       # DOES_NOT_EXIST counts as valid, lines 196-334
+  - src/main/java/com/xgen/mongot/server/http/ReadinessCheckRequestHandler.java
+  tags: [replication]
+  setup:
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, g: 1}]
+      - ns: __mdb_internal_search.indexCatalog
+        docs:
+            # The collection UUID c0ffee00-...-0000000000ee names no collection.
+        - _id: {collectionUuid: {$binary: {base64: "wP/uAAAAQACAAAAAAAAA7g==", subType: "04"}}, indexName: gone}
+          indexId: {$oid: "65a0000000000000000000e1"}
+          schemaVersion: 1
+          definition: {indexID: {$oid: "65a0000000000000000000e1"}, name: gone, database: test, lastObservedCollectionName: gone, collectionUUID: {$binary: {base64: "wP/uAAAAQACAAAAAAAAA7g==", subType: "04"}}, mappings: {dynamic: true}}
+          customerDefinition: {mappings: {dynamic: true}}
+  steps:
+  - wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+
+- id: process.metadata.server-state-row-deleted
+  title: If this server's serverState row disappears, each heartbeat warns that the update matched nothing
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityMetadataUpdater.java       # updateServerState lines 282-290, updateOne is not an upsert
+  - src/main/java/com/xgen/mongot/catalogservice/DefaultServerState.java       # matchedCount == 1
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityServerInfo.java       # toString lines 72-78
+  tags: [replication, needs-hook]     # logs.expectLine
+  setup:
+    mongot:
+          # Shortens the metadata updater period to 2 s.
+      flags: ["--internalListAllIndexesForTesting"]
+  steps:
+  - note: /ready needs the serverState row (CommunityReadinessChecker), so once it is SERVING the row exists.
+    wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - mongod: {delete: {ns: __mdb_internal_search.serverState, filter: {}}}
+  - logs:
+          # The base config sets no server.name, so name is "<not-set>".
+      expectLine: {$$partial: {s: WARN, msg: {$$regex: "^Failed to update server state entry for server: CommunityServerInfo\\{id=[0-9a-f]{24}, name=<not-set>\\}$"}}}
+      timeoutMs: 30000
+
+- id: process.metadata.dropped-collection-cleanup-no-active-servers
+  title: Dropped-collection cleanup is skipped while the active server list is empty, then runs once it is not
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/DroppedCollectionIndexCleaner.java       # lines 74-101, 189-196
+  - src/main/java/com/xgen/mongot/catalogservice/ServerStateEntry.java       # activeServersFilter
+  tags: [replication, fault, needs-hook]     # logs.expectLine
+  setup:
+    mongot:
+      flags: ["--internalListAllIndexesForTesting"]
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, g: 1}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - note: Every serverState list answers empty. The heartbeat is an update, not a find, so it is not affected.
+    mongod:
+      fault:
+        match: {command: find, ns: __mdb_internal_search.serverState}
+        times: always
+        reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: __mdb_internal_search.serverState, firstBatch: []}}
+  - mongod: {dropCollection: {ns: test.movies}}
+  - logs:
+      expectLine: {$$partial: {s: WARN, msg: "No active servers found while checking for dropped collection indexes; skipping cleanup to avoid decisions based on stale server state"}}
+      timeoutMs: 60000
+  - mongod:
+      expectReceived: {match: {command: delete, ns: __mdb_internal_search.indexCatalog}, count: 0}
+  - mongod: {clearFaults: true}
+  - note: With the real serverState back, this server is the only active one and reports the index as DOES_NOT_EXIST, so the catalog row goes.
+    logs:
+      expectLine: {$$partial: {s: INFO, msg: "Deleted AIC entry for dropped collection"}}
+      timeoutMs: 60000
+
+  # ---------------------------------------------------------------------------------------------
+  # Bootstrap: tracing, embedding and the server id
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.tracing.enabled
+  title: tracing.enabled true logs the OTLP-JSON-through-logs line and sets the tracing.enabled gauge to 1
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java       # configureTracing lines 587-625
+  - src/main/java/com/xgen/mongot/config/provider/community/TracingConfig.java
+  tags: [needs-hook]     # logs.expectLine
+  setup:
+    mongot:
+      config:
+        tracing: {enabled: true}
+  steps:
+  - logs:
+      expectLine: {$$partial: {s: INFO, msg: "OTEL tracing enabled; traces export as OTLP-JSON through mongot logs."}}
+  - wait:
+      until:
+        http: {get: /metrics, port: metrics}
+        expect: {status: 200, text: {$$regex: "(?m)^mongot_tracing_enabled(\\{[^}]*\\})? 1\\.0$"}}
+      timeoutMs: 10000
+
+- id: process.embedding.no-provider-endpoint
+  title: Both key files and no providerEndpoint initialize auto-embedding with the four built-in models
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java       # lines 840-856, no endpoint override
+  - src/main/resources/config/community/embedding-service-configs.yml       # voyage-4-large, voyage-4, voyage-4-lite, voyage-code-3
+  tags: [needs-hook]     # setup.files, logs.expectLine
+  setup:
+    files:
+    - {path: "<secretsDir>/query.key", content: "test-query-key", mode: "0600"}
+    - {path: "<secretsDir>/indexing.key", content: "test-indexing-key", mode: "0600"}
+    mongot:
+      config:
+        embedding:
+          queryKeyFile: "<secretsDir>/query.key"
+          indexingKeyFile: "<secretsDir>/indexing.key"
+  steps:
+  - logs:
+      expectLine: {$$partial: {s: INFO, msg: "Initialized auto-embedding with 4 model(s)"}}
+
+- id: process.embedding.indexing-key-only
+  title: An indexing key file without a query key file disables auto-embedding with a warning
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java       # loadVoyageCredentials lines 880-887
+  tags: [needs-hook]     # setup.files, logs.expectLine
+  setup:
+    files:
+    - {path: "<secretsDir>/indexing.key", content: "test-indexing-key", mode: "0600"}
+    mongot:
+      config:
+        embedding:
+          indexingKeyFile: "<secretsDir>/indexing.key"
+  steps:
+  - logs:
+      expectLine: {$$partial: {s: WARN, msg: "Voyage API credential files not configured. Auto-embedding functionality will be disabled. To enable auto-embedding indexes, specify both queryKeyFile and indexingKeyFile in the embedding configuration."}}
+
+- id: process.server-id.blank-regenerated
+  title: A blank serverId.txt is treated as missing; a new id is generated and written
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityServerIdProvider.java       # isNotBlank check, lines 47-57; write at line 62
+  tags: [restart, needs-hook]     # files.write, files.expectMatch, logs.expectLine
+  steps:
+  - mongot: stop
+  - files: {write: {path: "<dataDir>/serverId.txt", content: "   \n"}}
+  - mongot: start
+  - logs:
+      expectLine: {$$partial: {s: INFO, msg: "Generated new server id", attr: {$$partial: {serverId: {$$regex: "^[0-9a-f]{24}$"}}}}}
+  - files: {expectMatch: {path: "<dataDir>/serverId.txt", regex: "^[0-9a-f]{24}$"}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Config invariants and definition validation
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.config.catalog-database-change-invariant
+  title: Changing definition.database of a live index in the catalog is refused as an invariant violation
+  source:
+  - src/main/java/com/xgen/mongot/config/util/Invariants.java       # validateImmutableNamespace lines 587-602, getMutatedIndexes 646-653
+  - src/main/java/com/xgen/mongot/config/manager/DesiredConfigStateUpdater.java       # lines 88-96
+  tags: [replication, needs-hook]     # logs.expectLine
+  setup:
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, g: 1}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - mongod: {find: {ns: __mdb_internal_search.indexCatalog, filter: {_id.indexName: default}}}
+    capture: {idx: docs.0.indexId}
+  - mongod: {update: {ns: __mdb_internal_search.indexCatalog, filter: {_id.indexName: default}, update: {$set: {definition.database: other}}}}
+  - logs:
+      expectLine:
+        $$partial:
+          s: ERROR
+          msg: "Supplied configuration violated invariant, not updating"
+          attr: {$$partial: {exceptionMessage: "The following indexes had modified namespaces in their index definitions: {{idx}}.  Index {{idx}} originally had database test but now has other"}}
+      timeoutMs: 30000
+  - note: The update cycle returned before touching the catalog, so the index keeps answering.
+    client:
+      stream: s1
+      method: search
+      send: {search: movies, $db: test, collectionUUID: {$binary: {base64: "wP/uAAAAQACAAAAAAAAAAQ==", subType: "04"}}, query: {index: default, equals: {path: g, value: 1}}}
+    expect:
+      reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 1}}}}}
+
+- id: process.view.let-and-nested-arrays
+  title: View pipelines with $let shapes other than a CURRENT override and with nested arrays pass the view validator
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/ViewValidator.java       # checkAggregationVariablesOverride lines 108-125, validateArray lines 171-185
+  - src/main/java/com/xgen/mongot/server/command/management/aic/AicCreateSearchIndexesCommand.java       # ViewDefinition.existing, lines 115-128
+  tags: [protocol]
+  setup:
+    mongod:
+      collections: [{ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: []}]
+  steps:
+  - client:
+      method: manage
+      send:
+        manageSearchIndex: movies
+        $db: test
+        collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}
+            # a: vars is a document without CURRENT. b: no vars. c: vars is not a document.
+            # d: $let whose value is not a document. e: an array inside an array.
+        view: {name: letview, effectivePipeline: [{$set: {a: {$let: {vars: {x: 1}, in: "$$x"}}, b: {$let: {in: 1}}, c: {$let: {vars: 5, in: 1}}, d: {$let: "x"}, e: {$literal: [[1, 2]]}}}]}
+        userCommand: {createSearchIndexes: letview, indexes: [{name: letidx, definition: {mappings: {dynamic: true}}}]}
+    expect: {reply: {ok: 1, indexesCreated: [{name: letidx, id: {$$regex: "^[0-9a-f]{24}$"}}]}}
+
+- id: process.vector-validation.nested-root-equals-filter-path
+  title: A vector nestedRoot equal to a filter field path passes the nestedRoot invariant
+  source:
+  - src/main/java/com/xgen/mongot/config/util/Invariants.java       # validateVectorNestedRootReferences, childPathExists
+  tags: [protocol]
+  setup:
+    mongod:
+      collections: [{ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: []}]
+  steps:
+  - client:
+      method: manage
+      send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {createSearchIndexes: movies, indexes: [{type: vectorSearch, definition: {nestedRoot: sections, fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean}, {type: filter, path: sections}]}}]}}
+    expect: {reply: {ok: 1, indexesCreated: [{name: default, id: {$$regex: "^[0-9a-f]{24}$"}}]}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Auto-embedding definition validation (both key files configured)
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.autoembed-validation.shapes
+  title: Auto-embedding shape rules reject reserved paths, mixed vector types, dynamic mappings and storedSource
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/embedding/AutoEmbeddingIndexValidator.java       # validateDefinitionShape lines 65-82 and the checks it calls
+  - src/main/java/com/xgen/mongot/server/command/management/aic/AicCreateSearchIndexesCommand.java       # BAD_VALUE, lines 133-146
+  tags: [error, needs-hook]     # setup.files
+  setup:
+    files:
+    - {path: "<secretsDir>/query.key", content: "test-query-key", mode: "0600"}
+    - {path: "<secretsDir>/indexing.key", content: "test-indexing-key", mode: "0600"}
+    mongot:
+      config:
+        embedding:
+          providerEndpoint: "<embeddingUrl>"
+          queryKeyFile: "<secretsDir>/query.key"
+          indexingKeyFile: "<secretsDir>/indexing.key"
+          isAutoEmbeddingViewWriter: true
+    mongod:
+      collections:
+      - ns: test.products
+        uuid: "09000000-0000-4000-8000-0000000000a1"
+        docs: [{_id: 1, description: "a red bicycle", category: bike}]
+  steps:
+  - note: Search index, user mapping under the reserved root _autoEmbed (lines 90-104).
+    client:
+      method: manage
+      send: {manageSearchIndex: products, $db: test, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}, userCommand: {createSearchIndexes: products, indexes: [{name: s1, type: search, definition: {mappings: {dynamic: false, fields: {description: {type: autoEmbed, model: voyage-4, modality: text, numDimensions: 256, similarity: euclidean, quantization: float}, _autoEmbed: {type: token}}}}}]}}
+    expect:
+      reply: {ok: 0, code: 2, codeName: BadValue, errmsg: "Search auto-embedding mapping path(s) [_autoEmbed] are invalid because \"_autoEmbed\" is reserved for internal auto-embedding materialized-view fields"}
+  - note: Vector index, filter on the reserved root (lines 110-126).
+    client:
+      method: manage
+      send: {manageSearchIndex: products, $db: test, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}, userCommand: {createSearchIndexes: products, indexes: [{name: v1, type: vectorSearch, definition: {fields: [{type: autoEmbed, path: description, model: voyage-4, modality: text, numDimensions: 256, similarity: euclidean, quantization: float}, {type: filter, path: _autoEmbed}]}}]}}
+    expect:
+      reply: {ok: 0, code: 2, codeName: BadValue, errmsg: "Vector auto-embedding filter path(s) [_autoEmbed] are invalid because \"_autoEmbed\" is reserved for internal auto-embedding materialized-view fields"}
+  - note: Vector index with a regular vector field and an autoEmbed field (lines 228-246, 330-337).
+    client:
+      method: manage
+      send: {manageSearchIndex: products, $db: test, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}, userCommand: {createSearchIndexes: products, indexes: [{name: v2, type: vectorSearch, definition: {fields: [{type: vector, path: emb, numDimensions: 2, similarity: euclidean}, {type: autoEmbed, path: description, model: voyage-4, modality: text, numDimensions: 256, similarity: euclidean, quantization: float}]}}]}}
+    expect:
+      reply: {ok: 0, code: 2, codeName: BadValue, errmsg: "Index cannot mix regular vector fields with auto-embedding fields. Please use either pre-computed embeddings or auto-embedding, but not both in the same index."}
+  - note: Search index with dynamic mappings and an autoEmbed field (lines 277-287). The index name is the default.
+    client:
+      method: manage
+      send: {manageSearchIndex: products, $db: test, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}, userCommand: {createSearchIndexes: products, indexes: [{type: search, definition: {mappings: {dynamic: true, fields: {description: {type: autoEmbed, model: voyage-4, modality: text, numDimensions: 256, similarity: euclidean, quantization: float}}}}}]}}
+    expect:
+      reply: {ok: 0, code: 2, codeName: BadValue, errmsg: "Search index: default cannot use dynamic mappings at any level when it contains an autoEmbed field. Set dynamic to false or omit it."}
+  - note: Search index with storedSource and an autoEmbed field (lines 318-327).
+    client:
+      method: manage
+      send: {manageSearchIndex: products, $db: test, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}, userCommand: {createSearchIndexes: products, indexes: [{type: search, definition: {storedSource: true, mappings: {dynamic: false, fields: {description: {type: autoEmbed, model: voyage-4, modality: text, numDimensions: 256, similarity: euclidean, quantization: float}}}}}]}}
+    expect:
+      reply: {ok: 0, code: 2, codeName: BadValue, errmsg: "Search index: default cannot use storedSource when it contains an autoEmbed field. Stored source is not yet compatible with automated embedding; remove storedSource or the autoEmbed field."}
+  - mongod:
+      expectReceived: {match: {command: insert, ns: __mdb_internal_search.indexCatalog}, count: 0}
+
+- id: process.autoembed-validation.model-unregistered
+  title: Without embedding config, a fully specified autoEmbed field reaches the validator, which lists no supported models
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/embedding/AutoEmbeddingIndexValidator.java       # validateEmbeddingModelsAreRegistered lines 180-206
+  tags: [error]
+  setup:
+    mongod:
+      collections:
+      - ns: test.products
+        uuid: "09000000-0000-4000-8000-0000000000a1"
+        docs: [{_id: 1, description: "a red bicycle"}]
+  steps:
+  - client:
+      method: manage
+      send:
+        manageSearchIndex: products
+        $db: test
+        collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}
+        userCommand:
+          createSearchIndexes: products
+          indexes:
+          - name: ae
+            type: vectorSearch
+                # numDimensions, quantization and similarity are all given, so parsing does not
+                # look the model up (see vector.autoembed.error.unknown-model in
+                # 09-vector-autoembed.yaml) and the validator reports the empty catalog.
+            definition: {fields: [{type: autoEmbed, path: description, model: voyage-4, modality: text, numDimensions: 256, quantization: float, similarity: euclidean}]}
+    expect:
+      reply: {ok: 0, code: 2, codeName: BadValue, errmsg: "The following embedding model(s) are not supported: voyage-4. Supported models: none (embedding service not configured)."}
+
+- id: process.autoembed-validation.update-plain-vector-dimensions
+  title: Updating a text vector field with numDimensions the model does not support is BadValue
+  source:
+  - src/main/java/com/xgen/mongot/server/command/management/aic/AicUpdateSearchIndexCommand.java
+  - src/main/java/com/xgen/mongot/config/provider/community/embedding/AutoEmbeddingIndexValidator.java       # validateSupportedDimensions lines 150-166
+  tags: [error, needs-hook]     # setup.files
+  setup:
+    files:
+    - {path: "<secretsDir>/query.key", content: "test-query-key", mode: "0600"}
+    - {path: "<secretsDir>/indexing.key", content: "test-indexing-key", mode: "0600"}
+    mongot:
+      config:
+        embedding:
+          providerEndpoint: "<embeddingUrl>"
+          queryKeyFile: "<secretsDir>/query.key"
+          indexingKeyFile: "<secretsDir>/indexing.key"
+          isAutoEmbeddingViewWriter: true
+    mongod:
+      collections:
+      - ns: test.products
+        uuid: "09000000-0000-4000-8000-0000000000a1"
+        docs: [{_id: 1, description: "a red bicycle", v: [1.0, 0.0]}]
+  steps:
+  - client:
+      method: manage
+      send: {manageSearchIndex: products, $db: test, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}, userCommand: {createSearchIndexes: products, indexes: [{name: plain, type: vectorSearch, definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean}]}}]}}
+    expect: {reply: {ok: 1, indexesCreated: [{name: plain, id: {$$type: string}}]}}
+  - client:
+      method: manage
+      send: {manageSearchIndex: products, $db: test, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}, userCommand: {updateSearchIndex: products, name: plain, definition: {fields: [{type: autoEmbed, path: description, model: voyage-4, modality: text, numDimensions: 300, similarity: euclidean, quantization: float}]}}}
+    expect:
+      reply: {ok: 0, code: 2, codeName: BadValue, errmsg: "numDimensions 300 for autoEmbed path \"description\" is not supported by model voyage-4. Supported values: [256, 512, 1024, 2048]."}
