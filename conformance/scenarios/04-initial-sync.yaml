@@ -3037,9 +3037,11 @@ scenarios:
   - *create-dynamic
   - *wait-scan-getmore
   - *wait-commit
-  - mongot: kill
-      # The next scan aggregate is the resume with $_startAt.
+  # The scan aggregate went out before the getMore, so the next one is the resume with $_startAt.
+  # The fault is armed before the kill: the restarted mongot can send the resume before a step
+  # after the kill runs.
   - mongod: {fault: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, times: 1, reply: {ok: 0, code: 8132701, codeName: Location8132701, errmsg: "injected"}}}
+  - mongot: kill
   - *wait-ready-after-backoff
   - mongod:
       expectReceived:
