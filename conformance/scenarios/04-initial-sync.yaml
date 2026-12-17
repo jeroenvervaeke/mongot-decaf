@@ -3757,7 +3757,10 @@ scenarios:
   - wait:
       until: {mongod: {expectReceived: {match: {command: aggregate, ns: test.films, hint: {$natural: 1}}, count: 1}}}
       timeoutMs: 90000
-  - mongod: {expectReceived: {match: {command: aggregate, ns: test.films, pipeline0: $changeStream}, count: {$$gte: 1}}}
+      # The change stream on the new name opens after the resync's scan, not with it.
+  - wait:
+      until: {mongod: {expectReceived: {match: {command: aggregate, ns: test.films, pipeline0: $changeStream}, count: {$$gte: 1}}}}
+      timeoutMs: 30000
 
 - id: initial-sync.real.rename-over-indexed-collection
   title: Renaming another collection over the indexed one with dropTarget stops replication for the index
