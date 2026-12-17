@@ -2709,6 +2709,14 @@ scenarios:
     mongot:
       flags: ["--internalListAllIndexesForTesting"]       # 2 s period instead of 30 s
   steps:
+      # The first metadata updater run can land after setup ends.
+  - wait:
+      until:
+        mongod:
+          expectReceived:
+            match: {command: update, ns: __mdb_internal_search.serverState, updates: [$$partial: {upsert: true}]}
+            count: {$$gte: 1}
+      timeoutMs: 30000
   - mongod:
       expectReceived:
         match: {command: update, ns: __mdb_internal_search.serverState, updates: [$$partial: {upsert: true}]}
