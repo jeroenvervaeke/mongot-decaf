@@ -191,5 +191,5 @@ bench run --local --workloads smoke.yaml --mongod-version 9.0.9 --a <official di
 
 The A/A verdict is FAIL because two pairs on a shared laptop give 95% intervals far wider than
 the limits; the estimates themselves are within 1 to 12% of 1.0. The real A/A test and the Java
-baseline need the dedicated benchmark hosts: their names and instance type are still FILL in
-`benchmarks/session.yaml`.
+baseline are not planned for now: they need dedicated benchmark hosts, and the host names and
+instance type in `benchmarks/session.yaml` stay FILL until there are hosts.
