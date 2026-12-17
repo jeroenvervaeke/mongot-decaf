@@ -1949,7 +1949,8 @@ scenarios:
   - logs: {expectLine: {$$partial: {msg: "Starting server with server info", serverId: {$$type: string}}}}
     capture: {sid: line.serverId}
   - mongot: restart
-  - logs: {expectLine: {$$partial: {msg: "Starting server with server info", serverId: {$$ref: sid}}}, occurrence: 2}
+      # Each start runs in a new container, so the log now holds only the restarted process.
+  - logs: {expectLine: {$$partial: {msg: "Starting server with server info", serverId: {$$ref: sid}}}}
 
 - id: process.restart.index-survives-without-resync
   title: After a graceful restart the index is queryable without a new initial sync
@@ -3645,18 +3646,22 @@ scenarios:
       reply: {ok: 0, errmsg: {$$contains: "float embedding byte length is not a multiple of 4"}}
 
 - id: process.journal.dynamic-feature-flags
-  title: dynamicFeatureFlagsJournal.json in the data directory is read at startup; a bad entry is logged, not fatal
+  title: Community overwrites dynamicFeatureFlagsJournal.json with its default flags at startup; an unparseable journal is logged, not fatal
   source:
   - src/main/java/com/xgen/mongot/config/manager/DefaultConfigManager.java
   - src/main/java/com/xgen/mongot/config/backup/DynamicFeatureFlagJournal.java
   - src/main/java/com/xgen/mongot/featureflag/dynamic/DynamicFeatureFlagConfig.java
   - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  - src/main/java/com/xgen/mongot/community/MongotCommunity.java
+  - src/main/java/com/xgen/mongot/featureflag/dynamic/DynamicFeatureFlagRegistry.java
   tags: [restart, needs-hook]     # files.write, logs.expectLine, logs.expectNoLine
   steps:
       # The journal lives at <dataDir>/dynamicFeatureFlagsJournal.json
-      # (OnPremMongotBootstrapper.java:1091). Community has no initial conf call, so the registry
-      # is always initialized from the journal when it exists (DefaultConfigManager.java:288-305).
-      # Unknown flag names are stored without effect (DynamicFeatureFlagRegistry.java:416-429).
+      # (OnPremMongotBootstrapper.java:1091). Community builds its registry with
+      # communityDefault() (MongotCommunity.java:80), which passes its flags as if from an initial
+      # conf call, so isInitializedByInitialConfCall is true (DynamicFeatureFlagRegistry.java:118,
+      # :156-167). Startup then writes the registry snapshot over the journal instead of reading
+      # its flags (DefaultConfigManager.java:294-304); the journal is still parsed first (:292-293).
   - mongot: stop
   - files:
       write:
@@ -3664,7 +3669,7 @@ scenarios:
         content: '{"dynamicFeatureFlags": [{"featureFlagName": "conformanceProbe", "phase": "CONTROLLED", "allowedList": [{"$oid": "65a0000000000000000000a1"}], "blockedList": [{"$oid": "65a0000000000000000000a2"}], "rolloutPercentage": 10, "scope": "MONGOT_QUERY"}]}'
   - mongot: start
   - logs:
-      expectLine: {$$partial: {s: INFO, msg: "Initializing configState featureflags from dynamicFeatureflagJournal"}}
+      expectLine: {$$partial: {s: INFO, msg: "Writing dynamicFeatureFlags from initialConfCall to dynamicFeatureflagJournal"}}
   - wait:
       until:
         http: {get: /health, port: healthCheck}
@@ -3672,6 +3677,16 @@ scenarios:
       timeoutMs: 60000
   - logs:
       expectNoLine: {$$partial: {msg: "failed to initialize feature flags from config journal"}}
+  - files:
+      expectJson:
+        path: "<dataDir>/dynamicFeatureFlagsJournal.json"
+        json:
+          dynamicFeatureFlags:
+            $$unordered:
+            - {featureFlagName: "mongot.featureFlag.autoEmbeddingMaterializeVectorSearch", phase: ENABLED, allowedList: [], blockedList: [], rolloutPercentage: 100, scope: MONGOT_CLUSTER}
+            - {featureFlagName: "mongot.featureFlag.enableBloomFilterNaturalOrderInitialSync", phase: ENABLED, allowedList: [], blockedList: [], rolloutPercentage: 100, scope: MONGOT_CLUSTER}
+            - {featureFlagName: "mongot.featureFlag.enableMvGc", phase: ENABLED, allowedList: [], blockedList: [], rolloutPercentage: 100, scope: MONGOT_CLUSTER}
+            - {featureFlagName: "mongot.featureFlag.enableMvGcDeletion", phase: ENABLED, allowedList: [], blockedList: [], rolloutPercentage: 100, scope: MONGOT_CLUSTER}
       # rolloutPercentage is an int field (DynamicFeatureFlagConfig.java:76-77), so a string fails
       # the parse. The error is caught and logged, and startup continues
       # (DefaultConfigManager.java:241-247).

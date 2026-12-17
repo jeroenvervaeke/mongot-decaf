@@ -473,6 +473,8 @@ component, so use `times: always` followed by `clearFaults`.
 `lastHeaders` names are lowercase, as the fake provider stores them.
 
 `logs` reads mongot's stdout, where it writes JSON log lines, unless `source` names a log file.
+Every `start` and `restart` runs mongot in a new container, so `logs` covers only the current
+process; lines from before a restart are gone.
 
 ### `http`
 
