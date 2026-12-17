@@ -168,8 +168,10 @@ Assertions on what mongot sent to mongod, taken from the proxy's recording:
 ```
 
 Command matchers: `command` is the first key, `ns` is `$db` plus the command's collection,
-`pipeline0` is the first stage name of an aggregate. Anything else is matched against the command
-body with the matching rules below.
+`pipeline0` is the first stage name of an aggregate, and in `expectReceived` `member: primary` or
+`member: secondary` keeps the commands that reached the member that is primary when the step runs,
+or any other member. Anything else is matched against the command body with the matching rules
+below.
 
 ### `mongot`: control the process
 

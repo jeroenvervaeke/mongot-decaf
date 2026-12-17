@@ -98,7 +98,7 @@ impl Run<'_, '_> {
             MongodStep::ClearFaults(_) => self.env.proxy.clear_faults(),
             MongodStep::Mark(name) => self.env.proxy.mark(name),
             MongodStep::Fault(fault) => self.arm(fault)?,
-            MongodStep::ExpectReceived(expect) => return self.expect_received(expect),
+            MongodStep::ExpectReceived(expect) => return self.expect_received(expect).await,
         }
         Ok(Document::new())
     }
@@ -278,7 +278,7 @@ impl Run<'_, '_> {
 
     /// The commands recorded since a mark that match, checked for count, first and last.
     /// Returns `{count, first, last}` for captures.
-    fn expect_received(&self, expect: &ExpectReceived) -> Result<Document, StepFailure> {
+    async fn expect_received(&self, expect: &ExpectReceived) -> Result<Document, StepFailure> {
         let since = match &expect.since {
             Some(mark) => self
                 .env
@@ -287,13 +287,21 @@ impl Run<'_, '_> {
                 .ok_or_else(|| StepFailure::scenario(format!("no mark named `{mark}`")))?,
             None => 0,
         };
-        let matcher = CommandMatcher::new(expect.matcher.clone(), self.captures.clone());
+        let (role, template) = split_member(&expect.matcher)?;
+        let member_filter = match role {
+            Some(role) => Some((role, self.primary_index().await?)),
+            None => None,
+        };
+        let matcher = CommandMatcher::new(template, self.captures.clone());
         let matching: Vec<Recorded> = self
             .env
             .proxy
             .recorded_since(since)
             .into_iter()
-            .filter(|r| matcher.matches(&r.command))
+            .filter(|r| {
+                matcher.matches(&r.command)
+                    && member_filter.is_none_or(|(role, primary)| role.includes(r.member, primary))
+            })
             .collect();
         let check = Matcher::new(&self.captures, GoldenMode::Record);
         let count = i64::try_from(matching.len()).map_err(scenario)?;
@@ -324,6 +332,17 @@ impl Run<'_, '_> {
             }
         }
         Ok(result)
+    }
+
+    /// The index of the member that is primary now.
+    async fn primary_index(&self) -> Result<usize, StepFailure> {
+        let primary = self.env.replset.primary().await.map_err(infra)?;
+        self.env
+            .replset
+            .members()
+            .iter()
+            .position(|m| m.container == primary.container)
+            .ok_or_else(|| infra("the primary is not one of the members"))
     }
 
     fn received_mismatch(
@@ -381,4 +400,83 @@ fn top_level_keys(template: &Template) -> Vec<&str> {
         Template::Scalar(_) | Template::Array(_) => return Vec::new(),
     };
     entries.iter().map(|(k, _)| k.as_str()).collect()
+}
+
+/// The member role an `expectReceived` match names with `member`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberRole {
+    Primary,
+    Secondary,
+}
+
+impl MemberRole {
+    /// Whether a command that reached `member` fits the role, given the current primary.
+    fn includes(self, member: usize, primary: usize) -> bool {
+        match self {
+            Self::Primary => member == primary,
+            Self::Secondary => member != primary,
+        }
+    }
+}
+
+/// Takes the `member` key out of a command matcher: it names the member the command reached,
+/// which the command body does not carry.
+fn split_member(template: &Template) -> Result<(Option<MemberRole>, Template), StepFailure> {
+    let Template::Document(entries) = template else {
+        return Ok((None, template.clone()));
+    };
+    let mut role = None;
+    let mut rest = Vec::with_capacity(entries.len());
+    for (key, value) in entries {
+        if key != "member" {
+            rest.push((key.clone(), value.clone()));
+            continue;
+        }
+        role = Some(match value {
+            Template::Scalar(Bson::String(s)) if s == "primary" => MemberRole::Primary,
+            Template::Scalar(Bson::String(s)) if s == "secondary" => MemberRole::Secondary,
+            other => {
+                return Err(StepFailure::scenario(format!(
+                    "match.member must be primary or secondary, not {other:?}"
+                )));
+            }
+        });
+    }
+    Ok((role, Template::Document(rest)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn template(src: &str) -> Template {
+        Template::from_yaml(&serde_norway::from_str(src).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn split_member_takes_the_role_out_of_the_matcher() {
+        let (role, rest) =
+            split_member(&template("{command: aggregate, member: secondary}")).unwrap();
+        assert_eq!(role, Some(MemberRole::Secondary));
+        let Template::Document(entries) = rest else {
+            panic!("not a document");
+        };
+        assert_eq!(
+            entries.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            ["command"]
+        );
+    }
+
+    #[test]
+    fn split_member_rejects_an_unknown_role() {
+        assert!(split_member(&template("{member: arbiter}")).is_err());
+    }
+
+    #[test]
+    fn roles_compare_with_the_current_primary() {
+        assert!(MemberRole::Primary.includes(1, 1));
+        assert!(!MemberRole::Primary.includes(0, 1));
+        assert!(MemberRole::Secondary.includes(0, 1));
+        assert!(!MemberRole::Secondary.includes(1, 1));
+    }
 }
