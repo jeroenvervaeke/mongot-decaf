@@ -85,10 +85,20 @@ pub struct FaultRule {
     pub action: FaultAction,
 }
 
+/// How a command frame is encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Framing {
+    OpMsg,
+    /// OP_QUERY, which drivers still use for the `isMaster` handshake.
+    Legacy,
+}
+
 impl FaultRule {
-    /// Takes one firing if the rule matches and has firings left.
-    pub fn take(&mut self, command: &Document) -> Option<FaultAction> {
-        if !self.matcher.matches(command) {
+    /// Takes one firing if the rule matches and has firings left. A legacy frame only takes
+    /// rules that need no OP_MSG reply: a delay or a closed connection.
+    pub fn take(&mut self, command: &Document, framing: Framing) -> Option<FaultAction> {
+        let needs_op_msg = self.action.reply.is_some() || self.action.transform.is_some();
+        if (framing == Framing::Legacy && needs_op_msg) || !self.matcher.matches(command) {
             return None;
         }
         match &mut self.remaining {
@@ -183,15 +193,43 @@ mod tests {
             remaining: Remaining::Count(1),
             action: action.clone(),
         };
-        assert!(once.take(&cmd).is_some());
-        assert!(once.take(&cmd).is_none());
+        assert!(once.take(&cmd, Framing::OpMsg).is_some());
+        assert!(once.take(&cmd, Framing::OpMsg).is_none());
         let mut always = FaultRule {
             matcher: matcher("{command: find}"),
             remaining: Remaining::Always,
             action,
         };
-        assert!(always.take(&cmd).is_some());
-        assert!(always.take(&cmd).is_some());
+        assert!(always.take(&cmd, Framing::OpMsg).is_some());
+        assert!(always.take(&cmd, Framing::OpMsg).is_some());
+    }
+
+    #[test]
+    fn legacy_frames_take_only_faults_without_a_reply() {
+        let cmd = doc! {"isMaster": 1, "helloOk": true};
+        let mut close = FaultRule {
+            matcher: matcher("{command: isMaster}"),
+            remaining: Remaining::Always,
+            action: FaultAction {
+                delay: None,
+                reply: None,
+                close_connection: true,
+                transform: None,
+            },
+        };
+        assert!(close.take(&cmd, Framing::Legacy).is_some());
+        let mut reply = FaultRule {
+            matcher: matcher("{command: isMaster}"),
+            remaining: Remaining::Count(1),
+            action: FaultAction {
+                delay: None,
+                reply: Some(doc! {"ok": 0}),
+                close_connection: false,
+                transform: None,
+            },
+        };
+        assert!(reply.take(&cmd, Framing::Legacy).is_none());
+        assert!(reply.take(&cmd, Framing::OpMsg).is_some());
     }
 
     #[test]

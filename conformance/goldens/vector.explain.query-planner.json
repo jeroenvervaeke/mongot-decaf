@@ -1,0 +1,55 @@
+{
+  "steps": {
+    "0": {
+      "reply.explain": {
+        "query": {
+          "type": "WrappedKnnQuery",
+          "args": {
+            "query": [
+              {
+                "type": "InstrumentableKnnFloatVectorQuery",
+                "args": {
+                  "field": "$type:knnVector/v",
+                  "k": {
+                    "$numberInt": "10"
+                  }
+                }
+              },
+              {
+                "type": "WrappedKnnQuery",
+                "args": {
+                  "query": [
+                    {
+                      "type": "DocAndScoreQuery",
+                      "args": {}
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        "metadata": {
+          "mongotVersion": "1.80.0",
+          "mongotHostName": "mongot-community",
+          "indexName": "v",
+          "lucene": {
+            "totalSegments": {
+              "$numberInt": "4"
+            },
+            "totalDocs": {
+              "$numberInt": "4"
+            }
+          }
+        },
+        "featureFlags": [
+          {
+            "featureFlag": "mongot.featureFlag.enableVectorSearchQueryTimeout",
+            "evaluationResult": false,
+            "decisiveField": "Fallback"
+          }
+        ]
+      }
+    }
+  }
+}

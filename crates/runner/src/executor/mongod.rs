@@ -199,19 +199,22 @@ impl Run<'_, '_> {
     }
 
     async fn start_members(&mut self, target: Target) -> Result<(), StepFailure> {
-        let started = self
-            .env
+        self.env
             .replset
             .start_members(target)
             .await
             .map_err(infra)?;
-        for index in started {
-            if let Some(member) = self.env.replset.members().get(index) {
-                let address = std::net::SocketAddr::from(([127, 0, 0, 1], member.host_port));
-                self.env.proxy.set_upstream(index, address);
-            }
-        }
+        self.sync_proxy_upstreams();
         Ok(())
+    }
+
+    /// Points the proxy at every member's current host port; `docker start` publishes a member on
+    /// a new one.
+    pub(super) fn sync_proxy_upstreams(&self) {
+        for (index, member) in self.env.replset.members().iter().enumerate() {
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], member.host_port));
+            self.env.proxy.set_upstream(index, address);
+        }
     }
 
     async fn find(&self, find: &FindStep) -> Result<Document, StepFailure> {

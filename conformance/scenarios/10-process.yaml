@@ -1612,7 +1612,9 @@ scenarios:
       # Discovery waits up to 10 s for a full topology view before it gives up.
   - logs: {expectLine: {$$partial: {msg: "Timed out waiting for full topology discovery; proceeding with partial view"}}}
   - logs: {expectLine: {$$partial: {msg: "Bootstrap topology check skipped. mongod might not be available yet.Continuing bootstrap."}}}
-  - logs: {expectLine: {$$partial: {msg: "Waiting for database to startup to initialize indexes..."}}}             # CommunityMetadataUpdater.java:145
+  # The topology check fails while every member is down, so the tick returns before it would log
+  # "Waiting for database to startup to initialize indexes..." (CommunityMetadataUpdater.java:138-145).
+  - logs: {expectLine: {$$partial: {msg: "Skipping metadata updater tick; unable to determine cluster topology."}}}             # CommunityMetadataUpdater.java:139
   - mongod: {startMember: all}
   - logs: {expectLine: {$$partial: {msg: "Indexes built and cache initialized, starting update thread"}}, timeoutMs: 120000}
   - wait:

@@ -6,7 +6,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
-use super::rules::{FaultAction, Recorded, Transform};
+use super::rules::{FaultAction, Framing, Recorded, Transform};
 use super::wire::{self, Frame};
 use super::{State, lock};
 
@@ -111,11 +111,12 @@ where
                 app_name.clone(),
                 command.clone(),
             );
-            let action = if frame.op_code == wire::OP_MSG {
-                take_fault(&state, &command)
+            let framing = if frame.op_code == wire::OP_MSG {
+                Framing::OpMsg
             } else {
-                None
+                Framing::Legacy
             };
+            let action = take_fault(&state, &command, framing);
             let Some(action) = action else {
                 lock(&pending).insert(
                     frame.request_id,
@@ -248,10 +249,10 @@ fn set_reply(state: &State, seq: u64, reply: &Document) {
     }
 }
 
-fn take_fault(state: &State, command: &Document) -> Option<FaultAction> {
+fn take_fault(state: &State, command: &Document, framing: Framing) -> Option<FaultAction> {
     lock(&state.faults)
         .iter_mut()
-        .find_map(|rule| rule.take(command))
+        .find_map(|rule| rule.take(command, framing))
 }
 
 /// Rewrites member addresses in a `hello` or `isMaster` reply to the proxy's addresses, and

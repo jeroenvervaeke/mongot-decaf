@@ -263,7 +263,10 @@ impl<'e, 's> Run<'e, 's> {
             .replset
             .reset()
             .await
-            .map_err(|e| StepFailure::infrastructure(format!("replica set reset: {e}")))
+            .map_err(|e| StepFailure::infrastructure(format!("replica set reset: {e}")))?;
+        // The reset restarts members that a failed scenario left stopped.
+        self.sync_proxy_upstreams();
+        Ok(())
     }
 
     fn scaled(&self, timeout_ms: u64) -> Duration {

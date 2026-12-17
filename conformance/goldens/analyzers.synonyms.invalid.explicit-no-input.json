@@ -1,0 +1,13 @@
+{
+  "steps": {
+    "1": {
+      "reply.cursor.firstBatch.0.synonymMappingStatusDetail": [
+        {
+          "status": "FAILED",
+          "queryable": false,
+          "message": "failed to analyze string in synonym document: \"input\" is required"
+        }
+      ]
+    }
+  }
+}
