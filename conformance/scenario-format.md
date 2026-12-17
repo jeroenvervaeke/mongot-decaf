@@ -220,6 +220,9 @@ mongot accepts. On `mongodb.BsonCommandService` it sends no `mongodb-*` headers.
 - files: { expectExists: "<dataDir>/configJournal.json" }
 ```
 
+An `http` result names its response headers in lowercase, as HTTP/2 does and the client
+reports them for HTTP/1.1 too.
+
 ## Matching rules
 
 A plain value matches only an equal value of the same BSON type. Documents match key by key, in

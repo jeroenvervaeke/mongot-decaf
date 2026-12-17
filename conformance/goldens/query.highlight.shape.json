@@ -1,0 +1,9 @@
+{
+  "steps": {
+    "0": {
+      "reply.cursor.nextBatch.0.$searchHighlights.0.score": {
+        "$numberDouble": "1.3987467288970947"
+      }
+    }
+  }
+}

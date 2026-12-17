@@ -1,0 +1,44 @@
+{
+  "steps": {
+    "0": {
+      "reply.cursor.nextBatch.0.$searchHighlights": [],
+      "reply.cursor.nextBatch.1.$searchHighlights": [],
+      "reply.cursor.nextBatch.2.$searchHighlights": [
+        {
+          "score": {
+            "$numberDouble": "1.4151861667633057"
+          },
+          "path": "title",
+          "texts": [
+            {
+              "value": "apple",
+              "type": "hit"
+            },
+            {
+              "value": " ",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "reply.cursor.nextBatch.3.$searchHighlights": [
+        {
+          "score": {
+            "$numberDouble": "0.7321774363517761"
+          },
+          "path": "title",
+          "texts": [
+            {
+              "value": "apple",
+              "type": "hit"
+            },
+            {
+              "value": " ",
+              "type": "text"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "steps": {
+    "0": {
+      "reply.explain.query": {
+        "type": "FunctionScoreQuery",
+        "args": {
+          "scoreFunction": "(n * constant(2.0))",
+          "query": {
+            "type": "ConstantScoreQuery",
+            "args": {
+              "query": {
+                "type": "IndexOrDocValuesQuery",
+                "args": {
+                  "query": [
+                    {
+                      "type": "PointRangeQuery",
+                      "args": {
+                        "path": "n",
+                        "representation": "double",
+                        "lte": {
+                          "$numberDouble": "3.0"
+                        }
+                      }
+                    },
+                    {
+                      "type": "SortedNumericDocValuesRangeQuery",
+                      "args": {}
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

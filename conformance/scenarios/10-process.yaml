@@ -457,12 +457,16 @@ scenarios:
 - id: process.config.host-or-srv-required
   title: Either hostAndPort or srvHost is required
   source:
-  - src/main/java/com/xgen/mongot/config/provider/community/MongoConnectionConfig.java
-  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart, files.write
+  - src/main/java/com/xgen/mongot/config/provider/community/MongoConnectionConfig.java:155-158
+  tags: [error, needs-hook]     # startExpectFailure.log, setup.mongot.noStart
+  # hostAndPort itself is a required field (MongoConnectionConfig.java:46-49), so leaving it out
+  # fails with "is required"; an empty list passes the field and reaches the check at line 158.
   setup:
-    mongot: {noStart: true}
+    mongot:
+      noStart: true
+      config:
+        syncSource: {replicaSet: {hostAndPort: []}}
   steps:
-  - files: {write: {path: "<configFile>", fromBaseConfig: true, remove: [syncSource.replicaSet.hostAndPort]}}
   - mongot:
       startExpectFailure:
         exitCode: 1
@@ -563,7 +567,7 @@ scenarios:
       noStart: true
       config:
           # 254 characters.
-        server: {name: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+        server: {name: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
   steps:
   - mongot:
       startExpectFailure:
@@ -822,6 +826,9 @@ scenarios:
   source:
   - src/main/java/com/xgen/mongot/community/MongotCommunity.java
   tags: [error, needs-hook]     # mongot.run
+  # No regular mongot, so the health check shows that the failed run did not leave one serving.
+  setup:
+    mongot: {noStart: true}
   steps:
   - mongot:
       run: {args: ["--config", "<configFile>", "--no-such-flag"]}
@@ -1157,7 +1164,7 @@ scenarios:
   - http: {get: /health, port: healthCheck}
     expect:
       status: 200
-      headers: {Content-Type: "application/json"}         # HttpRequestHelper.java:54
+      headers: {content-type: "application/json"}         # HttpRequestHelper.java:54
       json: {status: SERVING}
 
 - id: process.health.query-param-rejected

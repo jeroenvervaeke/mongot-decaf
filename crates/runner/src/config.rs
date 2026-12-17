@@ -91,9 +91,11 @@ pub fn remove_path(value: &mut Value, path: &str) {
     }
 }
 
-/// Renders a config as YAML text.
-pub fn to_yaml(value: &Value) -> Result<String, serde_norway::Error> {
-    serde_norway::to_string(value)
+/// Renders a config as YAML text, in JSON form. mongot reads it with SnakeYAML, a YAML 1.1
+/// parser, which reads plain `yes`, `no`, `on` and `off` as booleans; a YAML 1.2 writer leaves
+/// those strings unquoted, while JSON quotes every string.
+pub fn to_yaml(value: &Value) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(value)
 }
 
 /// An empty mapping, for scenarios without a config.
@@ -143,6 +145,15 @@ mod tests {
             yaml("{a: {c: 3, d: 4}, l: [9], gone: null}"),
         );
         assert_eq!(merged, yaml("{a: {b: 1, c: 3, d: 4}, l: [9]}"));
+    }
+
+    #[test]
+    fn yaml_1_1_boolean_words_stay_strings() {
+        let text = to_yaml(&yaml("metrics: {enabled: \"yes\", other: \"off\"}")).unwrap();
+        assert_eq!(
+            text,
+            "{\n  \"metrics\": {\n    \"enabled\": \"yes\",\n    \"other\": \"off\"\n  }\n}"
+        );
     }
 
     #[test]

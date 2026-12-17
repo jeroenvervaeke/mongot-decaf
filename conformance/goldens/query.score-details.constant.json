@@ -1,0 +1,8 @@
+{
+  "steps": {
+    "0": {
+      "reply.cursor.nextBatch.0.$searchScoreDetails.description": "ConstantScore(IndexOrDocValuesQuery(indexQuery=$type:double/n:[4611686018427387904 TO 4611686018427387904], dvQuery=$type:double/n:[4611686018427387904 TO 4611686018427387904]))^3.0",
+      "reply.cursor.nextBatch.0.$searchScoreDetails.details": []
+    }
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "steps": {
+    "0": {
+      "reply.cursor.nextBatch.0.$searchSortValues": {
+        "_0": "apple"
+      },
+      "reply.cursor.nextBatch.1.$searchSortValues": {
+        "_0": "banana"
+      },
+      "reply.cursor.nextBatch.2.$searchSortValues": {
+        "_0": "cherry"
+      },
+      "reply.cursor.nextBatch.3.$searchSortValues": {
+        "_0": "date"
+      }
+    }
+  }
+}

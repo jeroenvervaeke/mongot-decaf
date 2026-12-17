@@ -1,0 +1,9 @@
+{
+  "steps": {
+    "0": {
+      "reply.explain.highlight.offsetSources": {
+        "$type:string/title": "postings"
+      }
+    }
+  }
+}

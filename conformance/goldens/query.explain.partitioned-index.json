@@ -1,0 +1,20 @@
+{
+  "steps": {
+    "0": {
+      "reply.explain.indexPartitionExplain.0.query": {
+        "type": "TermQuery",
+        "args": {
+          "path": "title",
+          "value": "apple"
+        }
+      },
+      "reply.explain.indexPartitionExplain.1.query": {
+        "type": "TermQuery",
+        "args": {
+          "path": "title",
+          "value": "apple"
+        }
+      }
+    }
+  }
+}

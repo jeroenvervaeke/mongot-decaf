@@ -1,0 +1,132 @@
+{
+  "steps": {
+    "0": {
+      "reply.cursor.nextBatch.0.$searchHighlights": [
+        {
+          "score": {
+            "$numberDouble": "1.3923239707946777"
+          },
+          "path": "title",
+          "texts": [
+            {
+              "value": "red ",
+              "type": "text"
+            },
+            {
+              "value": "apple",
+              "type": "hit"
+            },
+            {
+              "value": " pie",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "reply.cursor.nextBatch.1.$searchHighlights": [
+        {
+          "score": {
+            "$numberDouble": "1.4185422658920288"
+          },
+          "path": "genre",
+          "texts": [
+            {
+              "value": "fruit",
+              "type": "hit"
+            }
+          ]
+        },
+        {
+          "score": {
+            "$numberDouble": "1.3987467288970947"
+          },
+          "path": "title",
+          "texts": [
+            {
+              "value": "green ",
+              "type": "text"
+            },
+            {
+              "value": "apple",
+              "type": "hit"
+            }
+          ]
+        }
+      ],
+      "reply.cursor.nextBatch.2.$searchHighlights": [
+        {
+          "score": {
+            "$numberDouble": "1.4185422658920288"
+          },
+          "path": "genre",
+          "texts": [
+            {
+              "value": "fruit",
+              "type": "hit"
+            }
+          ]
+        }
+      ],
+      "reply.cursor.nextBatch.3.$searchHighlights": [
+        {
+          "score": {
+            "$numberDouble": "1.3987467288970947"
+          },
+          "path": "title",
+          "texts": [
+            {
+              "value": "apple",
+              "type": "hit"
+            },
+            {
+              "value": " cider",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "reply.cursor.nextBatch.4.$searchHighlights": [
+        {
+          "score": {
+            "$numberDouble": "1.4185422658920288"
+          },
+          "path": "genre",
+          "texts": [
+            {
+              "value": "fruit",
+              "type": "hit"
+            }
+          ]
+        },
+        {
+          "score": {
+            "$numberDouble": "0.9180012345314026"
+          },
+          "path": "title",
+          "texts": [
+            {
+              "value": "apple",
+              "type": "hit"
+            },
+            {
+              "value": " ",
+              "type": "text"
+            },
+            {
+              "value": "apple",
+              "type": "hit"
+            },
+            {
+              "value": " ",
+              "type": "text"
+            },
+            {
+              "value": "apple",
+              "type": "hit"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
