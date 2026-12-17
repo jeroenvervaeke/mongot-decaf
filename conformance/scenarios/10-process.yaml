@@ -2661,14 +2661,18 @@ scenarios:
   - src/main/java/com/xgen/mongot/config/provider/community/CommunityMetadataUpdater.java
   tags: [protocol]
   steps:
-  - mongod:
-      expectReceived:
-            # Two createIndexes commands, one per key, sent in this order (DefaultIndexStats.java:96-103).
-        match: {command: createIndexes, ns: __mdb_internal_search.indexStats}
-        count: {$$gte: 2}
-        last:
-          $$partial:
-            indexes: [{key: {_id.indexId: 1}, name: "_id.indexId_1", background: true}]
+      # The metadata updater runs after startup, so the commands can still be on their way.
+  - wait:
+      until:
+        mongod:
+          expectReceived:
+                # Two createIndexes commands, one per key, sent in this order (DefaultIndexStats.java:96-103).
+            match: {command: createIndexes, ns: __mdb_internal_search.indexStats}
+            count: {$$gte: 2}
+            last:
+              $$partial:
+                indexes: [{key: {_id.indexId: 1}, name: "_id.indexId_1", background: true}]
+      timeoutMs: 30000
 
 - id: process.surface.server-state-upsert-and-heartbeat
   title: The first run upserts serverState, later runs update lastHeartbeatTs every period
