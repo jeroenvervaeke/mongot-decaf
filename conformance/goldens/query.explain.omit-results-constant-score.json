@@ -1,0 +1,13 @@
+{
+  "steps": {
+    "0": {
+      "reply.explain.query.args.query": {
+        "type": "TermQuery",
+        "args": {
+          "path": "title",
+          "value": "apple"
+        }
+      }
+    }
+  }
+}

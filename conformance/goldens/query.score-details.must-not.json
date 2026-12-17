@@ -1,0 +1,98 @@
+{
+  "steps": {
+    "0": {
+      "reply.cursor.nextBatch.0.$searchScore": {
+        "$numberDouble": "0.22689829766750336"
+      },
+      "reply.cursor.nextBatch.0.$searchScoreDetails": {
+        "value": {
+          "$numberDouble": "0.22689829766750336"
+        },
+        "description": "sum of:",
+        "details": [
+          {
+            "value": {
+              "$numberDouble": "0.22689829766750336"
+            },
+            "description": "$type:string/title:apple [BM25Similarity], result of:",
+            "details": [
+              {
+                "value": {
+                  "$numberDouble": "0.22689829766750336"
+                },
+                "description": "score(freq=1.0), computed as boost * idf * tf from:",
+                "details": [
+                  {
+                    "value": {
+                      "$numberDouble": "0.4700036346912384"
+                    },
+                    "description": "idf, computed as log(1 + (N - n + 0.5) / (n + 0.5)) from:",
+                    "details": [
+                      {
+                        "value": {
+                          "$numberDouble": "2.0"
+                        },
+                        "description": "n, number of documents containing term",
+                        "details": []
+                      },
+                      {
+                        "value": {
+                          "$numberDouble": "3.0"
+                        },
+                        "description": "N, total number of documents with field",
+                        "details": []
+                      }
+                    ]
+                  },
+                  {
+                    "value": {
+                      "$numberDouble": "0.4827585816383362"
+                    },
+                    "description": "tf, computed as freq / (freq + k1 * (1 - b + b * dl / avgdl)) from:",
+                    "details": [
+                      {
+                        "value": {
+                          "$numberDouble": "1.0"
+                        },
+                        "description": "freq, occurrences of term within document",
+                        "details": []
+                      },
+                      {
+                        "value": {
+                          "$numberDouble": "1.2000000476837158"
+                        },
+                        "description": "k1, term saturation parameter",
+                        "details": []
+                      },
+                      {
+                        "value": {
+                          "$numberDouble": "0.75"
+                        },
+                        "description": "b, length normalization parameter",
+                        "details": []
+                      },
+                      {
+                        "value": {
+                          "$numberDouble": "2.0"
+                        },
+                        "description": "dl, length of field",
+                        "details": []
+                      },
+                      {
+                        "value": {
+                          "$numberDouble": "2.3333332538604736"
+                        },
+                        "description": "avgdl, average length of field",
+                        "details": []
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

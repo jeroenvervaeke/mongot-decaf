@@ -1,0 +1,33 @@
+{
+  "steps": {
+    "0": {
+      "reply.explain.query": {
+        "type": "WrappedKnnQuery",
+        "args": {
+          "query": [
+            {
+              "type": "InstrumentableKnnFloatVectorQuery",
+              "args": {
+                "field": "$type:knnVector/vv",
+                "k": {
+                  "$numberInt": "10"
+                }
+              }
+            },
+            {
+              "type": "WrappedKnnQuery",
+              "args": {
+                "query": [
+                  {
+                    "type": "DocAndScoreQuery",
+                    "args": {}
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}
