@@ -28,6 +28,9 @@ const AGENT: &str = "/jacoco/jacocoagent.jar";
 const CLI: &str = "/jacoco/jacococli.jar";
 const JAVA: &str = "/mongot-on-prem/bin/jdk/bin/java";
 const IMAGE_JAR: &str = "/mongot-on-prem/bin/mongot_community_deploy.jar";
+const JAR: &str = "/mongot-on-prem/bin/jdk/bin/jar";
+/// The package root of mongot's own classes in the deploy jar.
+const CLASSES: &str = "com/xgen";
 const EXEC_FILE: &str = "jacoco.exec";
 /// The packages chapter 17 measures, as JaCoCo names them.
 const PACKAGES: [&str; 6] = [
@@ -181,30 +184,19 @@ async fn report(reference: &Reference, args: &ReportArgs) -> anyhow::Result<()> 
         format!("{}:/out", out.display()),
         format!("{}:/src:ro", source.display()),
     ];
-    let mut docker = vec!["run", "--rm", "--user", &user, "--entrypoint", JAVA];
+    // Only mongot's own classes: the deploy jar also holds its dependencies, among them
+    // multi-release copies of the same class, which JaCoCo refuses to analyze twice.
+    let script = format!(
+        "mkdir -p /tmp/classes && cd /tmp/classes && {JAR} xf {IMAGE_JAR} {CLASSES} && \
+         {JAVA} -jar {CLI} report {exec} --classfiles /tmp/classes/{CLASSES} --sourcefiles /src \
+         --csv /out/coverage.csv --xml /out/coverage.xml --html /out/html"
+    );
+    let mut docker = vec!["run", "--rm", "--user", &user, "--entrypoint", "sh"];
     for mount in &mounts {
         docker.extend(["--volume", mount]);
     }
     let image = coverage_image(reference);
-    docker.extend([
-        "--env",
-        "JAVA_TOOL_OPTIONS=",
-        &image,
-        "-jar",
-        CLI,
-        "report",
-        &exec,
-        "--classfiles",
-        IMAGE_JAR,
-        "--sourcefiles",
-        "/src",
-        "--csv",
-        "/out/coverage.csv",
-        "--xml",
-        "/out/coverage.xml",
-        "--html",
-        "/out/html",
-    ]);
+    docker.extend(["--env", "JAVA_TOOL_OPTIONS=", &image, "-c", &script]);
     runner::docker::run_bytes(&docker, std::time::Duration::from_secs(1800)).await?;
     let csv = std::fs::read_to_string(out.join("coverage.csv"))?;
     let summary = summary(&csv)?;
