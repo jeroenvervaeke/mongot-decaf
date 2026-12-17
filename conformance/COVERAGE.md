@@ -262,6 +262,10 @@ Branch coverage from `runner coverage report` is in the section of the same name
 
 - `unreachable`: not reachable from a scenario. A traced document is marked unreachable only when the HNSW graph of its segment has no path from the entry point to it (index/lucene/explain/knn/ReachabilityChecker.java:74). Segments below Lucene's tiny-segment threshold have no graph levels and are treated as fully reachable (ReachabilityChecker.java:61-67), and the larger graphs Lucene builds keep every node connected, so no document set a scenario can index produces a disconnected node.
 
+### index/lucene/explain/information/VectorSearchSegmentStatsSpec.java
+
+- `approximateStage`, `exactStage`, `visitedDocCount`: present per segment depending on how the initial sync split the documents into Lucene segments. Lucene picks approximate or exact search per segment from its size, and the entry then carries one of the two stages (index/lucene/explain/information/VectorSearchSegmentStatsSpec.java:20-21); `visitedDocCount` is written only when it is not 0 (:46). The flush timing of the initial sync decides the layout, so `vector.explain.tracing` and `vector.explain.tracing-filtered` check `id`, `executionType`, `docCount` and `filterMatchedDocsCount` of the first segment only.
+
 ### index/lucene/query/AutocompleteQueryFactory.java
 
 - `error expanding query to order-agnostic form`: defensive. index/lucene/query/AutocompleteQueryFactory.java:165 wraps an IOException from analyzing an in-memory string, which the analyzers used here do not throw.

@@ -1879,8 +1879,16 @@ scenarios:
               - {documentId: 2, visited: true, vectorSearchScore: 0.3333333432674408, luceneSegment: {$$type: string}, dropReason: LimitCap}
               - {documentId: 3, hasNoVector: true, visited: false}
             # One entry per Lucene segment. The initial sync flushes the three documents into one to
-            # three segments depending on timing, so the entries are only type-checked.
-            luceneVectorSegmentStats: {$$type: array}
+            # three segments depending on timing, so only the first entry is checked, and only for
+            # what every layout has. Lucene picks the execution type per segment from its size, and
+            # the entry then has approximateStage or exactStage; visitedDocCount is left out when
+            # nothing was visited (VectorSearchSegmentStatsSpec.java).
+            luceneVectorSegmentStats:
+            - $$partial:
+                id: {$$type: string}
+                executionType: {$$regex: "^(Approximate|Exact)$"}
+                docCount: {$$type: int}
+            - $$rest: true
         ok: 1
 
 - id: vector.explain.tracing-filtered
@@ -1912,6 +1920,15 @@ scenarios:
             vectorTracing:
             - {documentId: 2, visited: false, luceneSegment: {$$type: string}, dropReason: Filter}
             # One entry per Lucene segment. The initial sync flushes the three documents into one to
-            # three segments depending on timing, so the entries are only type-checked.
-            luceneVectorSegmentStats: {$$type: array}
+            # three segments depending on timing, so only the first entry is checked, and only for
+            # what every layout has. Lucene picks the execution type per segment from its size, and
+            # the entry then has approximateStage or exactStage; visitedDocCount is left out when
+            # nothing was visited (VectorSearchSegmentStatsSpec.java).
+            luceneVectorSegmentStats:
+            - $$partial:
+                id: {$$type: string}
+                executionType: {$$regex: "^(Approximate|Exact)$"}
+                docCount: {$$type: int}
+                filterMatchedDocsCount: {$$type: int}
+            - $$rest: true
         ok: 1
