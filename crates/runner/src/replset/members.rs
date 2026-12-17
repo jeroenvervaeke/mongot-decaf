@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use bson::{Bson, Document, doc};
+use mongodb::options::{Acknowledgment, CollectionOptions, WriteConcern};
 
 use super::lifecycle::direct_client;
 use super::{CommandError, MONGOD_PORT, ReplicaSet};
@@ -15,12 +16,14 @@ const FILLER_BYTES: usize = 4 * 1024 * 1024;
 /// CappedPositionLost.
 const CAPPED_POSITION_LOST: i32 = 136;
 /// A batched insert is one oplog entry of at most 32 MB (BSONObjectTooLarge, 10334 above it).
+/// The batch goes out with `insert_many`, as an OP_MSG document sequence: mongod 8.0 rejects an
+/// `insert` command document over 16 MB.
 const FILLER_BATCH: i64 = 5;
 /// Where filler documents go; dropped afterwards and by every reset.
 const FILLER_DB: &str = "conformance_filler";
 const ELECTION_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long one filler batch waits for every running member to write it.
-const FILLER_WTIMEOUT_MS: i32 = 60_000;
+const FILLER_WTIMEOUT: Duration = Duration::from_secs(60);
 /// How long rolling the oplog over may take before the scenario fails.
 const OPLOG_ROLL_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -42,6 +45,8 @@ pub enum MemberError {
     OplogRollTimeout(Duration),
     #[error("{0} running members do not fit a write concern")]
     TooManyMembers(usize),
+    #[error("cannot write oplog filler: {0}")]
+    Filler(mongodb::error::Error),
 }
 
 /// Which members a member step addresses.
@@ -125,7 +130,20 @@ impl ReplicaSet {
         let newest = self.newest_oplog_ts().await?;
         let filler = "x".repeat(FILLER_BYTES);
         let running = self.members.iter().filter(|m| m.running).count();
-        let w = i32::try_from(running).map_err(|_overflow| MemberError::TooManyMembers(running))?;
+        let w = u32::try_from(running).map_err(|_overflow| MemberError::TooManyMembers(running))?;
+        let options = CollectionOptions::builder()
+            .write_concern(
+                WriteConcern::builder()
+                    .w(Acknowledgment::Nodes(w))
+                    .w_timeout(FILLER_WTIMEOUT)
+                    .build(),
+            )
+            .build();
+        let collection = self
+            .primary_client()
+            .await?
+            .database(FILLER_DB)
+            .collection_with_options::<Document>("filler", options);
         let deadline = tokio::time::Instant::now() + OPLOG_ROLL_TIMEOUT;
         let mut n: i64 = 0;
         while !self.oplog_starts_after(&newest).await? {
@@ -140,15 +158,10 @@ impl ReplicaSet {
                     doc! { "_id": n, "pad": &filler }
                 })
                 .collect();
-            self.command(
-                FILLER_DB,
-                doc! {
-                    "insert": "filler",
-                    "documents": documents,
-                    "writeConcern": { "w": w, "wtimeout": FILLER_WTIMEOUT_MS },
-                },
-            )
-            .await?;
+            collection
+                .insert_many(documents)
+                .await
+                .map_err(MemberError::Filler)?;
         }
         self.command(
             FILLER_DB,
