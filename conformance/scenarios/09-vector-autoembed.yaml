@@ -818,7 +818,7 @@ scenarios:
   - src/main/java/com/xgen/mongot/index/mongodb/MaterializedViewWriter.java:94 # ordered(false)
   - src/main/java/com/xgen/mongot/index/mongodb/MaterializedViewWriter.java:535 # WriteConcern.MAJORITY
   - src/main/java/com/xgen/mongot/index/mongodb/MaterializedViewWriter.java:193 # ReplaceOneModel({_id}, doc, upsert)
-  tags: [protocol, replication, needs-hook, golden]
+  tags: [protocol, replication, needs-hook]
   setup: *aeSetup
   steps:
   - mongod: {expectReceived: {match: {command: create}, count: 1}}
@@ -831,7 +831,13 @@ scenarios:
           $$partial:
             ordered: false
             writeConcern: {w: majority}
-            updates: {$$golden: true}         # batch split and statement order are recorded, the per-statement shape is in mongod-surface/09-vector.md
+            # The statement order differs between runs, as the writes are unordered. The vector
+            # values are checked by vector.autoembed.mv.documents.
+            updates:
+              $$unordered:
+              - {q: {_id: 1}, u: {category: bike, price: 100, _autoEmbed: {description: {$$type: binData}, _hash: {description: "1191409152a26c2e3a7b6e7e0fc0f0dbc04a0c2aef096f8e20239abd84a7c3c6"}}}, upsert: true}
+              - {q: {_id: 2}, u: {category: car, price: 20000, _autoEmbed: {description: {$$type: binData}, _hash: {description: "c26902d16f2915316ba0687c7d532b3699b4a7293c3edf0e0bb573316e102410"}}}, upsert: true}
+              - {q: {_id: 3}, u: {category: boat, price: 5000, _autoEmbed: {description: {$$type: binData}, _hash: {description: "e2fa063e443a45eb8ec55987d8e5fec462d2a4f3f1e2f3258b89c0e3bb72be47"}}}, upsert: true}
 
 - id: vector.autoembed.mv.empty-string-not-embedded
   title: An empty string is not sent to the provider and the document has no embedding
@@ -915,14 +921,43 @@ scenarios:
   title: Lease writes are replaceOne on auto_embedding_leases; the first one upserts
   source:
   - src/main/java/com/xgen/mongot/embedding/mongodb/leasing/StaticLeaderLeaseManager.java
-  tags: [protocol, replication, needs-hook, golden]
+  tags: [protocol, replication, needs-hook]
   setup: *aeSetup
   steps:
   - mongod:
       expectReceived:
         match: {command: update, ns: __mdb_internal_search.auto_embedding_leases}
         count: {$$gte: 1}
-        last: {$$partial: {updates: {$$golden: true}}}             # q contains _id and the leaseVersion fence, u the full lease document
+        # Written by hand: the index id, resume token, expiry, MV collection and oplog position
+        # differ per run, and leaseVersion counts the writes so far. The fence matches the stored
+        # version, or the next one with the same commitInfo (StaticLeaderLeaseManager.java).
+        last:
+          $$partial:
+            updates:
+            - q:
+                $and:
+                - {_id: {$$regex: "^[0-9a-f]{24}-5eb1c7716802069b19eb3fcd56e82386-1-0$"}}
+                - $or:
+                  - {leaseVersion: {$$type: long}}
+                  - {$and: [{leaseVersion: {$$type: long}}, {commitInfo: {$$type: string}}]}
+              u:
+                _id: {$$regex: "^[0-9a-f]{24}-5eb1c7716802069b19eb3fcd56e82386-1-0$"}
+                schemaVersion: {$numberLong: "1"}
+                collectionUuid: "09000000-0000-4000-8000-0000000000a1"
+                collectionName: products
+                leaseOwner: localhost
+                leaseExpiration: {$$type: date}
+                leaseVersion: {$$type: long}
+                commitInfo: {$$regex: "^\\{\"changeStreamResumeInfo\": \\{\"namespace\": \"test\\.products\", \"resumeToken\": \\{\"_data\": \"[0-9A-F]+\"\\}\\}, \"backendIndexVersion\": \\{\"\\$numberInt\": \"6\"\\}\\}$"}
+                latestIndexDefinitionVersion: "0"
+                indexDefinitionVersionStatusMap: {"0": {isQueryable: true, indexStatusCode: STEADY}}
+                materializedViewCollectionMetadata:
+                  mvSchemaMetadata: {schemaFieldMapping: {description: _autoEmbed.description}, mvMetadataSchemaVersion: {$numberLong: "1"}}
+                  collectionUuid: {$$type: string}
+                  collectionName: {$$regex: "^[0-9a-f]{24}-5eb1c7716802069b19eb3fcd56e82386-1-0$"}
+                steadyAsOfOplogPosition: {$$type: timestamp}
+                cleanupState: NOT_ELIGIBLE
+                epoch: {$numberLong: "0"}
   - mongod:
       expectReceived:
         match: {command: find, ns: __mdb_internal_search.auto_embedding_leases}
