@@ -243,6 +243,7 @@ Operators use a `$$` prefix so they cannot clash with mongot's own `$`-fields.
 | `$$regex: "..."` | String matches |
 | `$$len: n` | Array or string length |
 | `$$unordered: [ ... ]` | Array with these elements in any order |
+| `$$oneOf: [ ... ]` | Matches at least one of these templates. Only for values the reference really returns in more than one way, with a comment that says why |
 | `$$partial: { ... }` | Document match that ignores extra keys. Use only for fields that are out of scope for the scenario |
 | `$$rest: true` | Inside an array: the remaining elements are not checked |
 | `$$ref: name` | The value captured earlier under `name` |

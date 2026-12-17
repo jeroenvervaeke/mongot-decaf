@@ -1773,7 +1773,11 @@ scenarios:
   tags: [restart, needs-hook]     # mongot.signal, logs.expectLine
   steps:
   - mongot: {signal: SIGTERM}
-  - mongot: {expectExit: {exitCode: 143, timeoutMs: 90000}}
+      # 143 is SIGTERM. The shutdown hook never stops the config monitor
+      # (config/provider/community/OnPremMongotBootstrapper.java:447-461), so a tick after
+      # configManager::close fails ensureOpen (config/manager/DefaultConfigManager.java:617) and
+      # Crash halts with 1 (util/Crash.java:28). Which one the image returns depends on timing.
+  - mongot: {expectExit: {exitCode: {$$oneOf: [143, 1]}, timeoutMs: 90000}}
   - logs: {expectLine: {$$partial: {msg: "Received shutdown signal. Shutting down."}}}             # Shutdown.java:22
   - logs: {expectLine: {$$partial: {msg: "Shutting down gRPC server."}}}             # GrpcStreamingServer.java:412
   - logs: {expectLine: {$$partial: {msg: "Stopping periodic disk monitoring."}}}
@@ -1838,7 +1842,11 @@ scenarios:
         expect: {status: 503, json: {status: NOT_SERVING}}
       timeoutMs: 10000
   - client: {stream: s1, halfClose: true}
-  - mongot: {expectExit: {exitCode: 143, timeoutMs: 90000}}
+      # 143 is SIGTERM. The shutdown hook never stops the config monitor
+      # (config/provider/community/OnPremMongotBootstrapper.java:447-461), so a tick after
+      # configManager::close fails ensureOpen (config/manager/DefaultConfigManager.java:617) and
+      # Crash halts with 1 (util/Crash.java:28). Which one the image returns depends on timing.
+  - mongot: {expectExit: {exitCode: {$$oneOf: [143, 1]}, timeoutMs: 90000}}
 
 - id: process.shutdown.new-stream-unavailable
   title: A new stream opened after SIGTERM is rejected with UNAVAILABLE
@@ -1864,7 +1872,11 @@ scenarios:
   - client: {stream: s2, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "heat", path: title}}}}
     expect: {grpcStatus: UNAVAILABLE}
   - client: {stream: s1, halfClose: true}
-  - mongot: {expectExit: {exitCode: 143, timeoutMs: 90000}}
+      # 143 is SIGTERM. The shutdown hook never stops the config monitor
+      # (config/provider/community/OnPremMongotBootstrapper.java:447-461), so a tick after
+      # configManager::close fails ensureOpen (config/manager/DefaultConfigManager.java:617) and
+      # Crash halts with 1 (util/Crash.java:28). Which one the image returns depends on timing.
+  - mongot: {expectExit: {exitCode: {$$oneOf: [143, 1]}, timeoutMs: 90000}}
 
 - id: process.shutdown.in-flight-stream-completes
   title: An open stream can still getMore after SIGTERM until it half-closes
@@ -1890,7 +1902,11 @@ scenarios:
     expect: {reply: {$$partial: {ok: 1}}}
   - client: {stream: s1, halfClose: true}
   - client: {stream: s1, expectClosed: {grpcStatus: OK}}
-  - mongot: {expectExit: {exitCode: 143, timeoutMs: 90000}}
+      # 143 is SIGTERM. The shutdown hook never stops the config monitor
+      # (config/provider/community/OnPremMongotBootstrapper.java:447-461), so a tick after
+      # configManager::close fails ensureOpen (config/manager/DefaultConfigManager.java:617) and
+      # Crash halts with 1 (util/Crash.java:28). Which one the image returns depends on timing.
+  - mongot: {expectExit: {exitCode: {$$oneOf: [143, 1]}, timeoutMs: 90000}}
 
 - id: process.shutdown.idle-stream-delays-exit-up-to-60s
   title: A stream that never half-closes delays exit by at most the 60 s gRPC drain
@@ -1909,7 +1925,11 @@ scenarios:
   - client: {stream: s1, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "heat", path: title}}}}
   - mongot: {signal: SIGTERM}
       # awaitTermination(60, SECONDS) returns after 60 s even if the call is still open.
-  - mongot: {expectExit: {exitCode: 143, timeoutMs: 120000}}
+      # 143 is SIGTERM. The shutdown hook never stops the config monitor
+      # (config/provider/community/OnPremMongotBootstrapper.java:447-461), so a tick after
+      # configManager::close fails ensureOpen (config/manager/DefaultConfigManager.java:617) and
+      # Crash halts with 1 (util/Crash.java:28). Which one the image returns depends on timing.
+  - mongot: {expectExit: {exitCode: {$$oneOf: [143, 1]}, timeoutMs: 120000}}
 
   # ---------------------------------------------------------------------------------------------
   # Restart persistence and crash recovery

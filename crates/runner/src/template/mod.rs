@@ -35,6 +35,8 @@ pub enum Operator {
     Regex(Regex),
     Len(Template),
     Unordered(Vec<Template>),
+    /// The value matches at least one of these templates.
+    OneOf(Vec<Template>),
     Partial(Vec<(String, Template)>),
     /// Inside an array: the remaining elements are not checked.
     Rest,

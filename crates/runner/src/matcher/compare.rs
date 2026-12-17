@@ -66,6 +66,13 @@ pub(super) fn number(m: &Matcher<'_>, expected: &Template, actual: i64) -> Resul
                     .try_for_each(|op| number(m, &Template::Op(Box::new(op.clone())), actual));
             }
             Operator::Ref(_) => (Comparison::Eq, want(expected)?),
+            Operator::OneOf(items) => {
+                return if items.iter().any(|t| number(m, t, actual).is_ok()) {
+                    Ok(())
+                } else {
+                    Err(format!("expected one of {items:?}"))
+                };
+            }
             other @ (Operator::Absent
             | Operator::Type(_)
             | Operator::Contains(_)

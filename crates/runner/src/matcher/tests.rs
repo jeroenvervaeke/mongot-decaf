@@ -43,6 +43,8 @@ fn check(expected: &str, actual: &str) -> Result<Seen, Mismatch> {
     "{a: {$$unordered: [{_id: {$$type: int}}, {_id: 1}]}}",
     r#"{"a": [{"_id": 1}, {"_id": 2}]}"#
 )]
+#[case("{a: {$$oneOf: [1, 2]}}", r#"{"a": 2}"#)]
+#[case("{a: {$$oneOf: [{b: 1}, {$$type: string}]}}", r#"{"a": "x"}"#)]
 fn matches(#[case] expected: &str, #[case] actual: &str) {
     check(expected, actual).unwrap();
 }
@@ -64,6 +66,7 @@ fn matches(#[case] expected: &str, #[case] actual: &str) {
     r#"{"a": {"b": {"c": 1, "d": 1}}}"#,
     "reply.a.b.d"
 )]
+#[case("{a: {$$oneOf: [1, 2]}}", r#"{"a": 3}"#, "reply.a")]
 fn mismatches_name_the_path(#[case] expected: &str, #[case] actual: &str, #[case] path: &str) {
     assert_eq!(check(expected, actual).unwrap_err().path, path);
 }
@@ -138,6 +141,8 @@ fn golden_check_compares_with_recorded_values_and_tolerance() {
 #[case("{$$gte: 1}", 3, true)]
 #[case("{$$lt: 1}", 3, false)]
 #[case("4", 3, false)]
+#[case("{$$oneOf: [143, 1]}", 1, true)]
+#[case("{$$oneOf: [143, 1]}", 0, false)]
 fn runner_numbers_compare_by_value(#[case] expected: &str, #[case] actual: i64, #[case] ok: bool) {
     let captures = Captures::default();
     let m = Matcher::new(&captures, GoldenMode::Record);

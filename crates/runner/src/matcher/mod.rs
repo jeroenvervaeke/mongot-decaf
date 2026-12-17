@@ -234,6 +234,10 @@ impl<'a> Matcher<'a> {
                 self.unordered(items, values, path)
             }
             (Operator::Unordered(_), Some(_)) => Err(fail("expected an array".to_owned())),
+            (Operator::OneOf(items), Some(_)) => items
+                .iter()
+                .find_map(|item| self.check(item, actual, path).ok())
+                .ok_or_else(|| fail(format!("expected {}", self.show_op(op)))),
             (Operator::Partial(entries), Some(Bson::Document(doc))) => {
                 self.entries(entries, doc, path)
             }

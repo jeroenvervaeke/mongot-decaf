@@ -159,6 +159,12 @@ fn operator(name: &str, arg: &Value) -> Result<Operator, ParseError> {
                 return Err(argument("$$unordered", "expected a list"));
             }
         },
+        "$$oneOf" => match parse(arg)? {
+            Template::Array(items) if !items.is_empty() => Operator::OneOf(items),
+            Template::Array(_) | Template::Scalar(_) | Template::Document(_) | Template::Op(_) => {
+                return Err(argument("$$oneOf", "expected a non-empty list"));
+            }
+        },
         "$$partial" => match parse(arg)? {
             Template::Document(entries) => Operator::Partial(entries),
             Template::Scalar(_) | Template::Array(_) | Template::Op(_) => {

@@ -57,6 +57,7 @@ pub fn render_op(op: &Operator, captures: &Captures) -> Result<Bson, RenderError
         | Operator::Regex(_)
         | Operator::Len(_)
         | Operator::Unordered(_)
+        | Operator::OneOf(_)
         | Operator::Partial(_)
         | Operator::Rest
         | Operator::Golden(_)) => Err(RenderError::MatcherOnly(format!("{other:?}"))),
