@@ -174,7 +174,9 @@ parser fields: 219 not in a scenario, 0 of them not in COVERAGE.md
 
 ## Milestone 8: stability gate
 
-Not started. It needs CI with two runner types, which this repository does not have yet.
+Not done, and not planned: the gate needs about 1,160 runner-hours per mongod version (60 full
+runs of about 19 runner-hours each), on CI with two machine types. The suite has no
+`reference-v1` tag.
 
 ## Milestone 9: benchmark harness
 
