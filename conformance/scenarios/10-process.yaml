@@ -1663,6 +1663,13 @@ scenarios:
       timeoutMs: 60000
       # Heartbeats are majority writes to the primary; after the election they go to the new one.
   - wait: {ms: 4500}         # two 2 s metadata updater periods
+  # ready is written by the /ready probe (CommunityReadinessChecker.java:165-167), not by the
+  # heartbeat, so the probe runs once before the document is read.
+  - wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 30000
   - mongod: {find: {ns: __mdb_internal_search.serverState, filter: {}}}
     expect:
       docs:
