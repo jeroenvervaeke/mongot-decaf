@@ -138,7 +138,11 @@ impl BenchEnv {
 
     async fn run_helper(&self, mounts: &[&str], script: &str) -> Result<String, SnapshotError> {
         let label = docker::owner_label();
-        let mut args = vec!["run", "--rm", "--label", &label, "--memory", "256m"];
+        // The mongod image runs as `mongodb`, but a new volume is owned by root; as root the
+        // helper can write it, and `cp -a` keeps the files' owners.
+        let mut args = vec![
+            "run", "--rm", "--label", &label, "--memory", "256m", "--user", "0:0",
+        ];
         args.extend(mounts);
         args.extend(["--entrypoint", "sh", self.helper_image(), "-c", script]);
         let output = docker::run_unchecked(&args, None, COPY_TIMEOUT).await?;

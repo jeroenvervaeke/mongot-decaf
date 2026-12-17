@@ -58,7 +58,7 @@ pub enum MongotError {
     #[error(transparent)]
     Docker(#[from] DockerError),
     #[error("cannot render the config: {0}")]
-    Config(serde_norway::Error),
+    Config(serde_json::Error),
     #[error("mongot exited before opening its gRPC port")]
     Exited,
     #[error("mongot did not open its gRPC port within {0:?}")]
