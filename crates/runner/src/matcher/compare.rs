@@ -98,6 +98,14 @@ pub(super) fn number(m: &Matcher<'_>, expected: &Template, actual: i64) -> Resul
 }
 
 /// Equality of a golden value, with an optional tolerance in units in the last place.
+/// Equal type and value, where a NaN double equals a NaN double: NaN is a value mongot returns.
+pub(super) fn same_scalar(want: &Bson, got: &Bson) -> bool {
+    match (want, got) {
+        (Bson::Double(a), Bson::Double(b)) if a.is_nan() && b.is_nan() => true,
+        (want, got) => want == got,
+    }
+}
+
 pub(super) fn golden_equal(want: &Bson, got: &Bson, tolerance: Option<Tolerance>) -> bool {
     match (want, got, tolerance) {
         (Bson::Double(a), Bson::Double(b), Some(Tolerance { ulps })) => {

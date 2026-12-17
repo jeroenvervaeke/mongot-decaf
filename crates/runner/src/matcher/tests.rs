@@ -44,6 +44,7 @@ fn check(expected: &str, actual: &str) -> Result<Seen, Mismatch> {
     r#"{"a": [{"_id": 1}, {"_id": 2}]}"#
 )]
 #[case("{a: {$$oneOf: [1, 2]}}", r#"{"a": 2}"#)]
+#[case("{a: {$numberDouble: 'NaN'}}", r#"{"a": {"$numberDouble": "NaN"}}"#)]
 #[case("{a: {$$oneOf: [{b: 1}, {$$type: string}]}}", r#"{"a": "x"}"#)]
 fn matches(#[case] expected: &str, #[case] actual: &str) {
     check(expected, actual).unwrap();
@@ -67,6 +68,7 @@ fn matches(#[case] expected: &str, #[case] actual: &str) {
     "reply.a.b.d"
 )]
 #[case("{a: {$$oneOf: [1, 2]}}", r#"{"a": 3}"#, "reply.a")]
+#[case("{a: {$numberDouble: 'NaN'}}", r#"{"a": 1.0}"#, "reply.a")]
 fn mismatches_name_the_path(#[case] expected: &str, #[case] actual: &str, #[case] path: &str) {
     assert_eq!(check(expected, actual).unwrap_err().path, path);
 }

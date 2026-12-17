@@ -91,7 +91,7 @@ impl<'a> Matcher<'a> {
                 }
             }
             (Template::Scalar(want), Some(got)) => {
-                if want == got {
+                if compare::same_scalar(want, got) {
                     Ok(Seen::new())
                 } else {
                     Err(fail(format!("expected {}", describe(want))))
