@@ -1589,11 +1589,10 @@ scenarios:
           ns: test.bits
         ok: 1
 
-- id: vector.query.bit.padding-changes-dimensions
-  title: Bit vector padding reduces the dimension count, which then mismatches the index
+- id: vector.query.bit.nonzero-padding-rejected
+  title: A bit query vector with non-zero padding is rejected
   source:
-  - src/main/java/com/xgen/mongot/util/bson/BitVector.java # numDimensions = bytes * 8 - padding
-  - src/main/java/com/xgen/mongot/index/query/VectorQueryTimeMappingChecks.java:35
+  - src/main/java/com/xgen/mongot/util/bson/BsonVectorParser.java:174-180   # any padding other than 0 throws
   tags: [error, replication]
   setup: *bitSetup
   steps:
@@ -1602,7 +1601,7 @@ scenarios:
       method: vectorSearch
       send: {vectorSearch: bits, $db: test, collectionUUID: {$uuid: *uBits}, index: v, path: v, queryVector: {$binary: {base64: "EASA", subType: "09"}}, limit: 1, exact: true}
     expect:
-      reply: {ok: 0, errmsg: "vector field is indexed with 8 dimensions but queried with 4"}
+      reply: {ok: 0, errmsg: "The dimensions of binary vector should be a multiple of 8 and\nthe padding should be zero.\n"}
 
 - id: vector.query.bit.non-euclidean-field
   title: Bit query vectors need a euclidean field
