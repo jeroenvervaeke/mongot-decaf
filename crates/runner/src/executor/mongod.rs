@@ -432,12 +432,17 @@ fn split_member(template: &Template) -> Result<(Option<MemberRole>, Template), S
             rest.push((key.clone(), value.clone()));
             continue;
         }
-        role = Some(match value {
-            Template::Scalar(Bson::String(s)) if s == "primary" => MemberRole::Primary,
-            Template::Scalar(Bson::String(s)) if s == "secondary" => MemberRole::Secondary,
-            other => {
+        let name = if let Template::Scalar(Bson::String(name)) = value {
+            name.as_str()
+        } else {
+            ""
+        };
+        role = Some(match name {
+            "primary" => MemberRole::Primary,
+            "secondary" => MemberRole::Secondary,
+            _ => {
                 return Err(StepFailure::scenario(format!(
-                    "match.member must be primary or secondary, not {other:?}"
+                    "match.member must be primary or secondary, not {value:?}"
                 )));
             }
         });
