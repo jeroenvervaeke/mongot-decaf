@@ -1,0 +1,87 @@
+# Replication workloads. synthetic-crud documents: _id ObjectId, 5 string fields of 20 to 200 words,
+# 3 numbers, 1 date, 1 embedded array of 3 to 10 sub-documents; about 2 KB each.
+x-crudIndex: &crudIndex
+  ns: bench.crud
+  name: default
+  type: search
+  from: build
+  definition: { mappings: { dynamic: true } }
+
+workloads:
+  - id: initial-sync-1m
+    title: Initial sync of 1M documents
+    dataset: { id: synthetic-crud, count: 1000000 }
+    index: *crudIndex
+    rounds: 5
+    phases: []
+    measure: [ syncTime, resources ]
+
+  - id: initial-sync-10m
+    title: Initial sync of 10M documents
+    dataset: { id: synthetic-crud, count: 10000000 }
+    index: *crudIndex
+    rounds: 5
+    phases: []
+    measure: [ syncTime, resources ]
+
+  - id: initial-sync-100m
+    title: Initial sync of 100M documents
+    dataset: { id: synthetic-crud, count: 100000000 }
+    index: *crudIndex
+    report: true
+    rounds: 2
+    phases: []
+    measure: [ syncTime, resources ]
+
+  - id: initial-sync-vector
+    title: Initial sync of 10M 1024-dimension vectors with scalar quantization (HNSW build cost)
+    dataset: vector-wikipedia-en
+    index:
+      ns: bench.vectors
+      name: scalar
+      type: vectorSearch
+      from: build
+      definition: { fields: [ { type: vector, path: { $dataset: vectorField }, numDimensions: { $dataset: dimensions }, similarity: { $dataset: similarity }, quantization: scalar } ] }
+    rounds: 5
+    phases: []
+    measure: [ syncTime, resources ]
+
+  - id: steady-state-lag
+    title: Time until a write is searchable at increasing write rates
+    dataset: { id: synthetic-crud, count: 1000000 }
+    index: *crudIndex
+    mongot:
+      config: { }        # default refresh and commit intervals, as shipped
+    rounds: 5
+    warmup: { durationSec: 120, writes: { kind: mixed, rate: 500 } }
+    phases:
+      - { name: w-500,   durationSec: 600, load: { writes: { kind: mixed, rate: 500 },   probe: { rate: 5 } } }
+      - { name: w-2000,  durationSec: 600, load: { writes: { kind: mixed, rate: 2000 },  probe: { rate: 5 } } }
+      - { name: w-10000, durationSec: 600, load: { writes: { kind: mixed, rate: 10000 }, probe: { rate: 5 } } }
+    # kind mixed: 50% inserts, 40% updates of one indexed field, 10% deletes.
+    # probe: inserts a document with a unique token and measures the time until a text query finds it.
+    measure: [ visibility, resources ]
+
+  - id: mixed-load
+    title: Query latency and write visibility while a second index runs initial sync
+    dataset: text-wikipedia
+    index:
+      ns: bench.passages
+      name: default
+      type: search
+      from: fixture
+      definition: { mappings: { dynamic: false, fields: { body: { type: string, analyzer: lucene.english }, probe: { type: string } } } }
+    rounds: 5
+    warmup: { durationSec: 300, rate: 200 }
+    phases:
+      - name: under-sync
+        durationSec: 900
+        until: { indexReady: second, maxSec: 7200 }
+        load:
+          queries: { mix: simple, rate: 300 }
+          writes: { kind: mixed, rate: 500 }
+          probe: { rate: 5 }
+          createIndex: { name: second, definition: { mappings: { dynamic: true } } }   # starts at phase begin
+    mixes:
+      simple: [ { weight: 1, class: text-term, query: { text: { query: { $gen: term }, path: body } } } ]
+    measure: [ latency, visibility, syncTime, resources ]

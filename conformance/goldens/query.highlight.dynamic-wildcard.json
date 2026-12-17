@@ -1,0 +1,48 @@
+{
+  "steps": {
+    "0": {
+      "reply.cursor.nextBatch.0.$searchHighlights": [
+        {
+          "score": {
+            "$numberDouble": "1.4185422658920288"
+          },
+          "path": "genre",
+          "texts": [
+            {
+              "value": "fruit",
+              "type": "hit"
+            }
+          ]
+        }
+      ],
+      "reply.cursor.nextBatch.1.$searchHighlights": [
+        {
+          "score": {
+            "$numberDouble": "1.4185422658920288"
+          },
+          "path": "genre",
+          "texts": [
+            {
+              "value": "fruit",
+              "type": "hit"
+            }
+          ]
+        }
+      ],
+      "reply.cursor.nextBatch.2.$searchHighlights": [
+        {
+          "score": {
+            "$numberDouble": "1.4185422658920288"
+          },
+          "path": "genre",
+          "texts": [
+            {
+              "value": "fruit",
+              "type": "hit"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,140 @@
+{
+  "steps": {
+    "0": {
+      "reply.cursors.0.cursor.nextBatch": [
+        {
+          "type": "count",
+          "count": {
+            "$numberLong": "2"
+          }
+        },
+        {
+          "$meta/keys": {
+            "k0": "dessert",
+            "k1": {
+              "$numberInt": "0"
+            }
+          },
+          "count": {
+            "$numberLong": "0"
+          },
+          "m0": {
+            "$numberDouble": "0.0"
+          },
+          "m3": false,
+          "$meta/group_name": "f0"
+        },
+        {
+          "$meta/keys": {
+            "k0": "dessert",
+            "k1": {
+              "$numberInt": "2"
+            }
+          },
+          "count": {
+            "$numberLong": "1"
+          },
+          "m0": {
+            "$numberDouble": "3.5"
+          },
+          "m1": {
+            "$numberDouble": "3.5"
+          },
+          "m3": true,
+          "m2": {
+            "$numberDouble": "3.5"
+          },
+          "m4": {
+            "_0": {
+              "$numberDouble": "1.0"
+            }
+          },
+          "$meta/group_name": "f0"
+        },
+        {
+          "$meta/keys": {
+            "k0": "fruit",
+            "k1": {
+              "$numberInt": "0"
+            }
+          },
+          "count": {
+            "$numberLong": "1"
+          },
+          "m0": {
+            "$numberDouble": "1.25"
+          },
+          "m1": {
+            "$numberDouble": "1.25"
+          },
+          "m3": true,
+          "m2": {
+            "$numberDouble": "1.25"
+          },
+          "m4": {
+            "_0": {
+              "$numberDouble": "2.0"
+            }
+          },
+          "$meta/group_name": "f0"
+        },
+        {
+          "$meta/keys": {
+            "k0": "fruit",
+            "k1": {
+              "$numberInt": "2"
+            }
+          },
+          "count": {
+            "$numberLong": "0"
+          },
+          "m0": {
+            "$numberDouble": "0.0"
+          },
+          "m3": false,
+          "$meta/group_name": "f0"
+        }
+      ]
+    },
+    "1": {
+      "reply.cursors.0.cursor.nextBatch": [
+        {
+          "type": "count",
+          "count": {
+            "$numberLong": "2"
+          }
+        },
+        {
+          "$meta/keys": {
+            "k0": "dessert"
+          },
+          "count": {
+            "$numberLong": "1"
+          },
+          "m0": {
+            "$numberDouble": "3.5"
+          },
+          "m1": {
+            "$numberDouble": "3.5"
+          },
+          "$meta/group_name": "f0"
+        },
+        {
+          "$meta/keys": {
+            "k0": "fruit"
+          },
+          "count": {
+            "$numberLong": "1"
+          },
+          "m0": {
+            "$numberDouble": "1.25"
+          },
+          "m1": {
+            "$numberDouble": "1.25"
+          },
+          "$meta/group_name": "f0"
+        }
+      ]
+    }
+  }
+}

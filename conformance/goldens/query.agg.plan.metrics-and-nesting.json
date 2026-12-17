@@ -1,0 +1,892 @@
+{
+  "steps": {
+    "0": {
+      "reply.metaPipeline": [
+        {
+          "$group": {
+            "_id": {
+              "group_name": {
+                "$getField": {
+                  "field": {
+                    "$literal": "$meta/group_name"
+                  },
+                  "input": "$$ROOT"
+                }
+              },
+              "keys": {
+                "$getField": {
+                  "field": {
+                    "$literal": "$meta/keys"
+                  },
+                  "input": "$$ROOT"
+                }
+              }
+            },
+            "count_value": {
+              "$sum": "$count"
+            },
+            "m0": {
+              "$sum": "$m0"
+            },
+            "m1": {
+              "$sum": "$m1"
+            },
+            "m5": {
+              "$top": {
+                "output": {
+                  "$ifNull": [
+                    "$m2",
+                    null
+                  ]
+                },
+                "sortBy": {
+                  "m3": {
+                    "$numberInt": "-1"
+                  },
+                  "m4._0": {
+                    "$numberInt": "1"
+                  }
+                }
+              }
+            },
+            "m6": {
+              "$min": "$m6"
+            }
+          }
+        },
+        {
+          "$facet": {
+            "f0": [
+              {
+                "$match": {
+                  "$expr": {
+                    "$eq": [
+                      {
+                        "$getField": {
+                          "field": "group_name",
+                          "input": "$_id"
+                        }
+                      },
+                      "f0"
+                    ]
+                  }
+                }
+              },
+              {
+                "$sort": {
+                  "count_value": {
+                    "$numberInt": "-1"
+                  },
+                  "_id.keys.k0": {
+                    "$numberInt": "1"
+                  }
+                }
+              },
+              {
+                "$limit": {
+                  "$numberInt": "10"
+                }
+              },
+              {
+                "$project": {
+                  "_id": {
+                    "$getField": {
+                      "field": "k0",
+                      "input": {
+                        "$getField": {
+                          "field": "keys",
+                          "input": "$_id"
+                        }
+                      }
+                    }
+                  },
+                  "n": "$m0",
+                  "s": "$m1",
+                  "f": "$m5",
+                  "m": {
+                    "$cond": {
+                      "if": {
+                        "$eq": [
+                          {
+                            "$type": "$m6"
+                          },
+                          "minKey"
+                        ]
+                      },
+                      "then": null,
+                      "else": "$m6"
+                    }
+                  }
+                }
+              }
+            ],
+            "count": [
+              {
+                "$match": {
+                  "$expr": {
+                    "$eq": [
+                      {
+                        "$ifNull": [
+                          {
+                            "$getField": {
+                              "field": "group_name",
+                              "input": "$_id"
+                            }
+                          },
+                          null
+                        ]
+                      },
+                      null
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "$replaceWith": {
+            "count": {
+              "lowerBound": {
+                "$first": "$count.count_value"
+              }
+            },
+            "facet": {
+              "g": {
+                "buckets": "$f0"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "1": {
+      "reply.metaPipeline": [
+        {
+          "$group": {
+            "_id": {
+              "group_name": {
+                "$getField": {
+                  "field": {
+                    "$literal": "$meta/group_name"
+                  },
+                  "input": "$$ROOT"
+                }
+              },
+              "keys": {
+                "$getField": {
+                  "field": {
+                    "$literal": "$meta/keys"
+                  },
+                  "input": "$$ROOT"
+                }
+              }
+            },
+            "count_value": {
+              "$sum": "$count"
+            },
+            "m0": {
+              "$sum": "$m0"
+            },
+            "m1": {
+              "$sum": "$m1"
+            },
+            "m2": {
+              "$sum": "$m2"
+            },
+            "m3": {
+              "$sum": "$m3"
+            },
+            "m4": {
+              "$min": "$m4"
+            },
+            "m5": {
+              "$max": "$m5"
+            },
+            "m9": {
+              "$top": {
+                "output": {
+                  "$ifNull": [
+                    "$m6",
+                    null
+                  ]
+                },
+                "sortBy": {
+                  "m7": {
+                    "$numberInt": "-1"
+                  },
+                  "m8._0": {
+                    "$numberInt": "1"
+                  }
+                }
+              }
+            },
+            "m13": {
+              "$bottom": {
+                "output": {
+                  "$ifNull": [
+                    "$m10",
+                    null
+                  ]
+                },
+                "sortBy": {
+                  "m11": {
+                    "$numberInt": "1"
+                  },
+                  "m12._0": {
+                    "$numberInt": "1"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "$facet": {
+            "f0": [
+              {
+                "$match": {
+                  "$expr": {
+                    "$eq": [
+                      {
+                        "$getField": {
+                          "field": "group_name",
+                          "input": "$_id"
+                        }
+                      },
+                      "f0"
+                    ]
+                  }
+                }
+              },
+              {
+                "$group": {
+                  "_id": {
+                    "$getField": {
+                      "field": "k0",
+                      "input": {
+                        "$getField": {
+                          "field": "keys",
+                          "input": "$_id"
+                        }
+                      }
+                    }
+                  },
+                  "count_value": {
+                    "$sum": "$count_value"
+                  },
+                  "_rows": {
+                    "$push": {
+                      "k1": {
+                        "$getField": {
+                          "field": "k1",
+                          "input": {
+                            "$getField": {
+                              "field": "keys",
+                              "input": "$_id"
+                            }
+                          }
+                        }
+                      },
+                      "count_value": "$count_value",
+                      "m0": "$m0",
+                      "m1": "$m1",
+                      "m2": "$m2",
+                      "m3": "$m3",
+                      "m4": "$m4",
+                      "m5": "$m5",
+                      "m9": "$m9",
+                      "m13": "$m13"
+                    }
+                  }
+                }
+              },
+              {
+                "$sort": {
+                  "count_value": {
+                    "$numberInt": "-1"
+                  },
+                  "_id": {
+                    "$numberInt": "1"
+                  }
+                }
+              },
+              {
+                "$limit": {
+                  "$numberInt": "3"
+                }
+              },
+              {
+                "$project": {
+                  "_id": "$_id",
+                  "count": {
+                    "total": "$count_value"
+                  },
+                  "p": {
+                    "buckets": {
+                      "$map": {
+                        "input": {
+                          "$map": {
+                            "input": {
+                              "$sortArray": {
+                                "input": {
+                                  "$map": {
+                                    "input": "$_rows",
+                                    "as": "row",
+                                    "in": {
+                                      "$mergeObjects": [
+                                        "$$row",
+                                        {
+                                          "__boundarySortRank": {
+                                            "$cond": [
+                                              {
+                                                "$eq": [
+                                                  "$$row.k1",
+                                                  "other"
+                                                ]
+                                              },
+                                              {
+                                                "$numberInt": "1"
+                                              },
+                                              {
+                                                "$numberInt": "0"
+                                              }
+                                            ]
+                                          }
+                                        }
+                                      ]
+                                    }
+                                  }
+                                },
+                                "sortBy": {
+                                  "__boundarySortRank": {
+                                    "$numberInt": "1"
+                                  },
+                                  "k1": {
+                                    "$numberInt": "1"
+                                  }
+                                }
+                              }
+                            },
+                            "as": "row",
+                            "in": {
+                              "$arrayToObject": {
+                                "$filter": {
+                                  "input": {
+                                    "$objectToArray": "$$row"
+                                  },
+                                  "as": "entry",
+                                  "cond": {
+                                    "$ne": [
+                                      "$$entry.k",
+                                      "__boundarySortRank"
+                                    ]
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "as": "row",
+                        "in": {
+                          "_id": "$$row.k1",
+                          "n": "$$row.m0",
+                          "s": "$$row.m1",
+                          "a": {
+                            "$cond": {
+                              "if": {
+                                "$eq": [
+                                  "$$row.m3",
+                                  {
+                                    "$numberInt": "0"
+                                  }
+                                ]
+                              },
+                              "then": null,
+                              "else": {
+                                "$divide": [
+                                  "$$row.m2",
+                                  "$$row.m3"
+                                ]
+                              }
+                            }
+                          },
+                          "lo": {
+                            "$cond": {
+                              "if": {
+                                "$eq": [
+                                  {
+                                    "$type": "$$row.m4"
+                                  },
+                                  "minKey"
+                                ]
+                              },
+                              "then": null,
+                              "else": "$$row.m4"
+                            }
+                          },
+                          "hi": {
+                            "$cond": {
+                              "if": {
+                                "$eq": [
+                                  {
+                                    "$type": "$$row.m5"
+                                  },
+                                  "minKey"
+                                ]
+                              },
+                              "then": null,
+                              "else": "$$row.m5"
+                            }
+                          },
+                          "f": "$$row.m9",
+                          "l": "$$row.m13"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ],
+            "count": [
+              {
+                "$match": {
+                  "$expr": {
+                    "$eq": [
+                      {
+                        "$ifNull": [
+                          {
+                            "$getField": {
+                              "field": "group_name",
+                              "input": "$_id"
+                            }
+                          },
+                          null
+                        ]
+                      },
+                      null
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "$replaceWith": {
+            "count": {
+              "lowerBound": {
+                "$first": "$count.count_value"
+              }
+            },
+            "facet": {
+              "g": {
+                "buckets": "$f0"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "2": {
+      "reply.metaPipeline": [
+        {
+          "$group": {
+            "_id": {
+              "group_name": {
+                "$getField": {
+                  "field": {
+                    "$literal": "$meta/group_name"
+                  },
+                  "input": "$$ROOT"
+                }
+              },
+              "keys": {
+                "$getField": {
+                  "field": {
+                    "$literal": "$meta/keys"
+                  },
+                  "input": "$$ROOT"
+                }
+              }
+            },
+            "count_value": {
+              "$sum": "$count"
+            },
+            "m0": {
+              "$sum": "$m0"
+            },
+            "m1": {
+              "$sum": "$m1"
+            },
+            "m2": {
+              "$sum": "$m2"
+            },
+            "m3": {
+              "$sum": "$m3"
+            },
+            "m4": {
+              "$min": "$m4"
+            },
+            "m5": {
+              "$max": "$m5"
+            }
+          }
+        },
+        {
+          "$facet": {
+            "f0": [
+              {
+                "$match": {
+                  "$expr": {
+                    "$eq": [
+                      {
+                        "$getField": {
+                          "field": "group_name",
+                          "input": "$_id"
+                        }
+                      },
+                      "f0"
+                    ]
+                  }
+                }
+              },
+              {
+                "$group": {
+                  "_id": {
+                    "$getField": {
+                      "field": "k0",
+                      "input": {
+                        "$getField": {
+                          "field": "keys",
+                          "input": "$_id"
+                        }
+                      }
+                    }
+                  },
+                  "count_value": {
+                    "$sum": "$count_value"
+                  },
+                  "_rows": {
+                    "$push": {
+                      "k1": {
+                        "$getField": {
+                          "field": "k1",
+                          "input": {
+                            "$getField": {
+                              "field": "keys",
+                              "input": "$_id"
+                            }
+                          }
+                        }
+                      },
+                      "count_value": "$count_value",
+                      "m0": "$m0",
+                      "m1": "$m1",
+                      "m2": "$m2",
+                      "m3": "$m3",
+                      "m4": "$m4",
+                      "m5": "$m5"
+                    }
+                  }
+                }
+              },
+              {
+                "$sort": {
+                  "count_value": {
+                    "$numberInt": "-1"
+                  },
+                  "_id": {
+                    "$numberInt": "1"
+                  }
+                }
+              },
+              {
+                "$limit": {
+                  "$numberInt": "3"
+                }
+              },
+              {
+                "$project": {
+                  "_id": "$_id",
+                  "count": {
+                    "total": "$count_value"
+                  },
+                  "p": {
+                    "buckets": {
+                      "$map": {
+                        "input": {
+                          "$map": {
+                            "input": {
+                              "$sortArray": {
+                                "input": {
+                                  "$map": {
+                                    "input": "$_rows",
+                                    "as": "row",
+                                    "in": {
+                                      "$mergeObjects": [
+                                        "$$row",
+                                        {
+                                          "__boundarySortRank": {
+                                            "$cond": [
+                                              {
+                                                "$eq": [
+                                                  "$$row.k1",
+                                                  "other"
+                                                ]
+                                              },
+                                              {
+                                                "$numberInt": "1"
+                                              },
+                                              {
+                                                "$numberInt": "0"
+                                              }
+                                            ]
+                                          }
+                                        }
+                                      ]
+                                    }
+                                  }
+                                },
+                                "sortBy": {
+                                  "__boundarySortRank": {
+                                    "$numberInt": "1"
+                                  },
+                                  "k1": {
+                                    "$numberInt": "1"
+                                  }
+                                }
+                              }
+                            },
+                            "as": "row",
+                            "in": {
+                              "$arrayToObject": {
+                                "$filter": {
+                                  "input": {
+                                    "$objectToArray": "$$row"
+                                  },
+                                  "as": "entry",
+                                  "cond": {
+                                    "$ne": [
+                                      "$$entry.k",
+                                      "__boundarySortRank"
+                                    ]
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "as": "row",
+                        "in": {
+                          "_id": "$$row.k1",
+                          "n": "$$row.m0",
+                          "s": "$$row.m1",
+                          "a": {
+                            "$cond": {
+                              "if": {
+                                "$eq": [
+                                  "$$row.m3",
+                                  {
+                                    "$numberInt": "0"
+                                  }
+                                ]
+                              },
+                              "then": null,
+                              "else": {
+                                "$divide": [
+                                  "$$row.m2",
+                                  "$$row.m3"
+                                ]
+                              }
+                            }
+                          },
+                          "lo": {
+                            "$cond": {
+                              "if": {
+                                "$eq": [
+                                  {
+                                    "$type": "$$row.m4"
+                                  },
+                                  "minKey"
+                                ]
+                              },
+                              "then": null,
+                              "else": "$$row.m4"
+                            }
+                          },
+                          "hi": {
+                            "$cond": {
+                              "if": {
+                                "$eq": [
+                                  {
+                                    "$type": "$$row.m5"
+                                  },
+                                  "minKey"
+                                ]
+                              },
+                              "then": null,
+                              "else": "$$row.m5"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ],
+            "count": [
+              {
+                "$match": {
+                  "$expr": {
+                    "$eq": [
+                      {
+                        "$ifNull": [
+                          {
+                            "$getField": {
+                              "field": "group_name",
+                              "input": "$_id"
+                            }
+                          },
+                          null
+                        ]
+                      },
+                      null
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "$replaceWith": {
+            "count": {
+              "lowerBound": {
+                "$first": "$count.count_value"
+              }
+            },
+            "facet": {
+              "g": {
+                "buckets": "$f0"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "3": {
+      "reply.metaPipeline": [
+        {
+          "$group": {
+            "_id": {
+              "group_name": {
+                "$getField": {
+                  "field": {
+                    "$literal": "$meta/group_name"
+                  },
+                  "input": "$$ROOT"
+                }
+              },
+              "keys": {
+                "$getField": {
+                  "field": {
+                    "$literal": "$meta/keys"
+                  },
+                  "input": "$$ROOT"
+                }
+              }
+            },
+            "count_value": {
+              "$sum": "$count"
+            },
+            "m0": {
+              "$sum": "$m0"
+            }
+          }
+        },
+        {
+          "$facet": {
+            "f0": [
+              {
+                "$match": {
+                  "$expr": {
+                    "$eq": [
+                      {
+                        "$getField": {
+                          "field": "group_name",
+                          "input": "$_id"
+                        }
+                      },
+                      "f0"
+                    ]
+                  }
+                }
+              },
+              {
+                "$sort": {
+                  "_id.keys.k0": {
+                    "$numberInt": "1"
+                  }
+                }
+              },
+              {
+                "$project": {
+                  "_id": {
+                    "$getField": {
+                      "field": "k0",
+                      "input": {
+                        "$getField": {
+                          "field": "keys",
+                          "input": "$_id"
+                        }
+                      }
+                    }
+                  },
+                  "n": "$m0"
+                }
+              }
+            ],
+            "count": [
+              {
+                "$match": {
+                  "$expr": {
+                    "$eq": [
+                      {
+                        "$ifNull": [
+                          {
+                            "$getField": {
+                              "field": "group_name",
+                              "input": "$_id"
+                            }
+                          },
+                          null
+                        ]
+                      },
+                      null
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "$replaceWith": {
+            "count": {
+              "lowerBound": {
+                "$first": "$count.count_value"
+              }
+            },
+            "facet": {
+              "p": {
+                "buckets": "$f0"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

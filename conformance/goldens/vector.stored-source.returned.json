@@ -1,0 +1,29 @@
+{
+  "steps": {
+    "0": {
+      "reply.cursor.nextBatch.0.storedSource": {
+        "_id": {
+          "$numberInt": "1"
+        },
+        "genre": "drama",
+        "title": "one"
+      },
+      "reply.cursor.nextBatch.1.storedSource": {
+        "_id": {
+          "$numberInt": "4"
+        },
+        "genre": "horror",
+        "title": "four"
+      },
+      "reply.vars": {
+        "SEARCH_META": {
+          "count": {
+            "total": {
+              "$numberLong": "0"
+            }
+          }
+        }
+      }
+    }
+  }
+}

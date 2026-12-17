@@ -1,0 +1,1960 @@
+# Query features, part B: pagination with sequence tokens, facets and search aggregation.
+#
+# Line comments of the form `path:line` are relative to src/main/java/com/xgen/mongot/.
+# The `items` fixture is the same as in 07a. Ties are broken with the unique field `n`.
+area: query
+description: >
+  searchAfter and searchBefore with sequence tokens, exact page contents under a deterministic
+  sort, token validation, legacy facets (string, number, date, default buckets, drill sideways)
+  and the newer search aggregation facets.
+scenarios:
+
+  # ---------------------------------------------------------------------------------------------
+  # Pagination
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.paginate.tokens-on-every-result
+    title: requiresSearchSequenceToken adds a string $searchSequenceToken to every result
+    source:
+      - src/main/java/com/xgen/mongot/server/command/search/definition/request/CursorOptionsDefinition.java
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchBatchProducer.java
+      - src/main/java/com/xgen/mongot/index/SearchResult.java
+    tags: [protocol]
+    setup: &items_setup
+      mongod:
+        topology: replicaSet
+        collections:
+          - &items_coll
+            ns: test.items
+            uuid: "c0ffee07-0000-4000-8000-000000000001"
+            docs:
+              - { _id: 1, n: 1, title: "red apple pie", genre: "dessert", price: 3.5, qty: 10, d: { $date: { $numberLong: "1577836800000" } }, flag: true, tags: [ "sweet", "baked" ] }
+              - { _id: 2, n: 2, title: "green apple", genre: "fruit", price: 1.25, qty: 20, d: { $date: { $numberLong: "1609459200000" } }, flag: false }
+              - { _id: 3, n: 3, title: "banana bread", genre: "dessert", price: 4.0, qty: 5, d: { $date: { $numberLong: "1640995200000" } }, tags: [ "baked" ] }
+              - { _id: 4, n: 4, title: "cherry", genre: "fruit", price: 2.0, qty: 0, d: { $date: { $numberLong: "1685577600000" } } }
+              - { _id: 5, n: 5, title: "apple cider", genre: "drink", price: 6.75, d: { $date: { $numberLong: "1704067200000" } } }
+              - { _id: 6, n: 6, title: "orange juice", genre: "drink", price: 3.0, qty: 15 }
+              - { _id: 7, n: 7, title: "plain water" }
+              - { _id: 8, n: 8, title: "apple apple apple", genre: "fruit", price: 0.5, qty: 30, d: { $date: { $numberLong: "1577750400000" } }, tags: [ "sweet" ] }
+      indexes:
+        - &items_idx
+          ns: test.items
+          name: default
+          type: search
+          definition:
+            mappings:
+              dynamic: false
+              fields:
+                title: { type: string }
+                genre: [ { type: token }, { type: string } ]
+                n: { type: number }
+                price: { type: number }
+                qty: { type: number, representation: int64 }
+                d: { type: date }
+                flag: { type: boolean }
+                tags: { type: token }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: &items_env { search: items, $db: test, collectionUUID: { $uuid: "c0ffee07-0000-4000-8000-000000000001" } }
+            cursorOptions: { requiresSearchSequenceToken: true }
+            query: { range: { path: n, lte: 2 }, sort: { n: 1 } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # index/lucene/LuceneSearchBatchProducer.java:558 token built only when requested
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0 }, $searchSequenceToken: { $$type: string } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 }, $searchSequenceToken: { $$type: string } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+
+  - id: query.paginate.no-tokens-by-default
+    title: Without requiresSearchSequenceToken there is no $searchSequenceToken field
+    source:
+      - src/main/java/com/xgen/mongot/server/command/search/definition/request/CursorOptionsDefinition.java
+    tags: [protocol]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, cursorOptions: { requiresSearchSequenceToken: false }, query: { equals: { path: n, value: 1 }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0 } } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.paginate.search-after-sorted
+    title: searchAfter with a token from a sorted query returns the documents after it in sort order
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQuery.java
+      - src/main/java/com/xgen/mongot/index/query/sort/SequenceToken.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, cursorOptions: { requiresSearchSequenceToken: true }, query: { range: { path: n, lte: 3 }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0 }, $searchSequenceToken: { $$type: string } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 }, $searchSequenceToken: { $$type: string } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 3.0 }, $searchSequenceToken: { $$type: string } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+        capture: { tok3: reply.cursor.nextBatch.2.$searchSequenceToken }
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { n: 1 }, searchAfter: { $$ref: tok3 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: 5.0 } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: 6.0 } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: 7.0 } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: 8.0 } }
+            # The count of a paged query is the hit count Lucene reports for the paged search; the
+            # code read for this suite does not fix whether hits before the token are counted.
+            vars: { SEARCH_META: { count: { lowerBound: { $$type: long } } } }
+            ok: 1
+
+  - id: query.paginate.search-after-desc
+    title: searchAfter follows a descending sort
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SequenceToken.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, cursorOptions: { requiresSearchSequenceToken: true }, query: { range: { path: n, gte: 6 }, sort: { n: -1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: 8.0 }, $searchSequenceToken: { $$type: string } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: 7.0 }, $searchSequenceToken: { $$type: string } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: 6.0 }, $searchSequenceToken: { $$type: string } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+        capture: { tok6: reply.cursor.nextBatch.2.$searchSequenceToken }
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { range: { path: n, gte: 3 }, sort: { n: -1 }, searchAfter: { $$ref: tok6 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: 5.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: 4.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$type: long } } } }
+            ok: 1
+
+  - id: query.paginate.search-after-pages
+    title: Paging with batchSize and the last token of each page walks the whole result set without gaps
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SequenceToken.java
+      - src/main/java/com/xgen/mongot/cursor/batch/AdjustableBatchSizeStrategy.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: p1
+          method: search
+          send: { <<: *items_env, cursorOptions: { batchSize: 3, requiresSearchSequenceToken: true }, query: { exists: { path: n }, sort: { price: 1, n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $$ne: { $numberLong: "0" } }
+              ns: test.items
+              nextBatch:
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: { $$any: true }, _1: 7.0 }, $searchSequenceToken: { $$type: string } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: 0.5, _1: 8.0 }, $searchSequenceToken: { $$type: string } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 1.25, _1: 2.0 }, $searchSequenceToken: { $$type: string } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "8" } } } }
+            ok: 1
+        capture: { page1: reply.cursor.nextBatch.2.$searchSequenceToken }
+      - client:
+          stream: p2
+          method: search
+          send: { <<: *items_env, cursorOptions: { batchSize: 3, requiresSearchSequenceToken: true }, query: { exists: { path: n }, sort: { price: 1, n: 1 }, searchAfter: { $$ref: page1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $$ne: { $numberLong: "0" } }
+              ns: test.items
+              nextBatch:
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: 2.0, _1: 4.0 }, $searchSequenceToken: { $$type: string } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: 3.0, _1: 6.0 }, $searchSequenceToken: { $$type: string } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 3.5, _1: 1.0 }, $searchSequenceToken: { $$type: string } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$type: long } } } }
+            ok: 1
+        capture: { page2: reply.cursor.nextBatch.2.$searchSequenceToken }
+      - client:
+          stream: p3
+          method: search
+          send: { <<: *items_env, cursorOptions: { batchSize: 3, requiresSearchSequenceToken: true }, query: { exists: { path: n }, sort: { price: 1, n: 1 }, searchAfter: { $$ref: page2 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 4.0, _1: 3.0 }, $searchSequenceToken: { $$type: string } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: 6.75, _1: 5.0 }, $searchSequenceToken: { $$type: string } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$type: long } } } }
+            ok: 1
+
+  - id: query.paginate.search-after-past-end
+    title: searchAfter with the token of the last document returns an empty exhausted cursor
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchBatchProducer.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, cursorOptions: { requiresSearchSequenceToken: true }, query: { equals: { path: n, value: 8 }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: 8.0 }, $searchSequenceToken: { $$type: string } } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+        capture: { last: reply.cursor.nextBatch.0.$searchSequenceToken }
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { n: 1 }, searchAfter: { $$ref: last } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars: { SEARCH_META: { count: { lowerBound: { $$type: long } } } }
+            ok: 1
+
+  - id: query.paginate.search-before-sorted
+    title: searchBefore returns the documents before the token, nearest first, in inverted sort order
+    source:
+      - src/main/java/com/xgen/mongot/index/query/Pagination.java
+      - src/main/java/com/xgen/mongot/index/query/sort/MongotSortField.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, cursorOptions: { requiresSearchSequenceToken: true }, query: { equals: { path: n, value: 5 }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: 5.0 }, $searchSequenceToken: { $$type: string } } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+        capture: { tok5: reply.cursor.nextBatch.0.$searchSequenceToken }
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { n: 1 }, searchBefore: { $$ref: tok5 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # index/query/sort/MongotSortField.java:30 searchBefore runs the inverted sort; mongot does not reverse the batch
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: 4.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$type: long } } } }
+            ok: 1
+
+  - id: query.paginate.search-before-with-batch-size
+    title: searchBefore with a batch size returns the nearest preceding documents first
+    source:
+      - src/main/java/com/xgen/mongot/index/query/Pagination.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, cursorOptions: { requiresSearchSequenceToken: true }, query: { equals: { path: n, value: 7 }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: 7.0 }, $searchSequenceToken: { $$type: string } } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+        capture: { tok7: reply.cursor.nextBatch.0.$searchSequenceToken }
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, cursorOptions: { batchSize: 2 }, query: { exists: { path: n }, sort: { n: 1 }, searchBefore: { $$ref: tok7 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $$ne: { $numberLong: "0" } }
+              ns: test.items
+              nextBatch:
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: 6.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: 5.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$type: long } } } }
+            ok: 1
+
+  - id: query.paginate.search-after-unsorted
+    title: searchAfter on an unsorted query continues in descending score order
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SequenceToken.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, cursorOptions: { requiresSearchSequenceToken: true }, query: { range: { path: n, gte: 6, score: { function: { path: n } } } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 8, $searchScore: 8.0, $searchSequenceToken: { $$type: string } }
+                - { _id: 7, $searchScore: 7.0, $searchSequenceToken: { $$type: string } }
+                - { _id: 6, $searchScore: 6.0, $searchSequenceToken: { $$type: string } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+        capture: { tok6: reply.cursor.nextBatch.2.$searchSequenceToken }
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n, score: { function: { path: n } } }, searchAfter: { $$ref: tok6 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:   # no sort: no $searchSortValues
+                - { _id: 5, $searchScore: 5.0 }
+                - { _id: 4, $searchScore: 4.0 }
+                - { _id: 3, $searchScore: 3.0 }
+                - { _id: 2, $searchScore: 2.0 }
+                - { _id: 1, $searchScore: 1.0 }
+            vars: { SEARCH_META: { count: { lowerBound: { $$type: long } } } }
+            ok: 1
+
+  - id: query.paginate.search-before-unsorted
+    title: searchBefore on an unsorted query uses ascending relevance and emits the score as a sort value
+    source:
+      - src/main/java/com/xgen/mongot/index/query/Pagination.java
+      - src/main/java/com/xgen/mongot/index/SearchResult.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, cursorOptions: { requiresSearchSequenceToken: true }, query: { equals: { path: n, value: 6, score: { function: { path: n } } } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { _id: 6, $searchScore: 6.0, $searchSequenceToken: { $$type: string } } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+        capture: { tok6: reply.cursor.nextBatch.0.$searchSequenceToken }
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n, score: { function: { path: n } } }, searchBefore: { $$ref: tok6 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              # The implicit reverse-relevance sort is a Sort, so $searchSortValues is emitted with the score as a double.
+              nextBatch:
+                - { _id: 7, $searchScore: 7.0, $searchSortValues: { _0: 7.0 } }
+                - { _id: 8, $searchScore: 8.0, $searchSortValues: { _0: 8.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$type: long } } } }
+            ok: 1
+
+  - id: query.paginate.tokens-on-getmore
+    title: Results returned by getMore also carry sequence tokens
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchBatchProducer.java
+    tags: [protocol]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, cursorOptions: { batchSize: 1, requiresSearchSequenceToken: true }, query: { range: { path: n, lte: 2 }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $$ne: { $numberLong: "0" } }
+              ns: test.items
+              nextBatch: [ { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0 }, $searchSequenceToken: { $$type: string } } ]
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+        capture: { cid: reply.cursor.id }
+      - client:
+          stream: s1
+          method: search
+          send: { getMore: { $$ref: cid }, collection: items, $db: test }
+        expect:
+          reply:
+            cursor:
+              id: { $$type: long }
+              ns: test.items
+              nextBatch: [ { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 }, $searchSequenceToken: { $$type: string } } ]
+            ok: 1
+
+  - id: query.paginate.skip-duplicate-after-update
+    title: After the token's document is updated and re-indexed, searchAfter does not return it again
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchBatchProducer.java
+    tags: [replication]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, cursorOptions: { requiresSearchSequenceToken: true }, query: { equals: { path: n, value: 3 }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 3.0 }, $searchSequenceToken: { $$type: string } } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+        capture: { tok3: reply.cursor.nextBatch.0.$searchSequenceToken }
+      - mongod: { update: { ns: test.items, filter: { _id: 3 }, update: { $set: { title: "banana loaf" } } } }
+      - wait:
+          until:
+            client: { stream: w, method: search, send: { <<: *items_env, query: { text: { path: title, query: loaf } } } }
+            expect: { reply: { cursor: { nextBatch: { $$len: 1 }, id: { $$any: true }, ns: test.items }, vars: { $$any: true }, ok: 1 } }
+          timeoutMs: 30000
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { range: { path: n, gte: 3, lte: 5 }, sort: { n: 1 }, searchAfter: { $$ref: tok3 } } }
+        expect:
+          # index/lucene/LuceneSearchBatchProducer.java:617 the re-indexed doc 3 has a higher Lucene
+          # doc id, so it sorts after the token; it is skipped because its _id matches the token's.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: 5.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$type: long } } } }
+            ok: 1
+
+  - id: query.paginate.error.after-and-before
+    title: searchAfter and searchBefore cannot both be present
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQuery.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { text: { path: title, query: godfather }, searchBefore: "CAEVAAAAQCIGOgR0ZXN0", searchAfter: "CAEVAAAAQCIGOgR0ZXN0" } }
+        expect:
+          reply: { ok: 0, errmsg: "at most one of [searchAfter, searchBefore] may be present" }   # index/query/SearchQuery.java:138
+
+  - id: query.paginate.error.bad-base64
+    title: A token that is not base64 protobuf is rejected
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SequenceToken.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, searchAfter: "not a token!" } }
+        expect:
+          reply: { ok: 0, errmsg: "\"searchAfter\" Invalid format for token value" }   # index/query/sort/SequenceToken.java:100
+
+  - id: query.paginate.error.truncated-proto
+    title: Valid base64 that is not a complete protobuf message is rejected
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SequenceToken.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, searchBefore: "asdf" } }
+        expect:
+          reply: { ok: 0, errmsg: "\"searchBefore\" Invalid format for token value" }
+
+  - id: query.paginate.error.not-string
+    title: A non-string token is rejected
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SequenceToken.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, searchAfter: 5 } }
+        expect:
+          reply: { ok: 0, errmsg: "\"searchAfter\" must be a string" }
+
+  - id: query.paginate.error.negative-score
+    title: A token whose score is negative is rejected
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SequenceToken.java
+      - src/proto/bson/sequence-token.proto
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          # protobuf { doc_id: 1, score: -1.0f }
+          send: { <<: *items_env, query: { exists: { path: n }, searchAfter: "CAEVAACAvw==" } }
+        expect:
+          reply: { ok: 0, errmsg: "\"searchAfter\" Invalid token component" }   # index/query/sort/SequenceToken.java:115
+
+  - id: query.paginate.error.negative-doc-id
+    title: A token whose doc id is negative is rejected
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SequenceToken.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          # protobuf { doc_id: -1, score: 1.0f }
+          send: { <<: *items_env, query: { exists: { path: n }, searchAfter: "CP///////////wEVAACAPw==" } }
+        expect:
+          reply: { ok: 0, errmsg: "\"searchAfter\" Invalid token component" }   # index/query/sort/SequenceToken.java:111
+
+  - id: query.paginate.error.sort-length-mismatch
+    title: A token with fewer sort fields than the query's sort is rejected
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, cursorOptions: { requiresSearchSequenceToken: true }, query: { equals: { path: n, value: 2 }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [ { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 }, $searchSequenceToken: { $$type: string } } ] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+        capture: { tok: reply.cursor.nextBatch.0.$searchSequenceToken }
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { genre: 1, n: 1 }, searchAfter: { $$ref: tok } } }
+        expect:
+          reply: { ok: 0, errmsg: "Sequence token is incompatible with sort specification: expected 2 sort fields but token contains 1" }   # index/lucene/query/sort/LuceneSortFactory.java:176
+
+  - id: query.paginate.error.unsorted-token-on-two-key-sort
+    title: An empty token decodes as an unsorted token with one field and fails a two-key sort
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/SequenceToken.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, sort: { genre: 1, n: 1 }, searchAfter: "" } }
+        expect:
+          # index/query/sort/SequenceToken.java:136 a token without fields carries the score as its only field
+          reply: { ok: 0, errmsg: "Sequence token is incompatible with sort specification: expected 2 sort fields but token contains 1" }
+
+  - id: query.paginate.error.vectorsearch-operator
+    title: The vectorSearch operator inside $search rejects searchAfter
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQuery.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { vectorSearch: { path: v, queryVector: [ 1.0, 2.0 ], numCandidates: 10, limit: 2 }, searchAfter: "CAEVAAAAQA==" } }
+        expect:
+          reply: { ok: 0, errmsg: "Pagination is not supported with the 'vectorSearch' operator. Use $skip and $limit stages instead." }   # index/query/SearchQuery.java:350
+
+  - id: query.paginate.error.vectorsearch-sequence-token-option
+    title: requiresSearchSequenceToken with the vectorSearch operator is rejected before the index is looked up
+    source:
+      - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, cursorOptions: { requiresSearchSequenceToken: true }, query: { index: nope, vectorSearch: { path: v, queryVector: [ 1.0, 2.0 ], numCandidates: 10, limit: 2 } } }
+        expect:
+          reply: { ok: 0, errmsg: "Pagination is not supported with the 'vectorSearch' operator. Use $skip and $limit stages instead." }   # server/command/search/SearchCommand.java:472
+
+  # ---------------------------------------------------------------------------------------------
+  # Facets
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.facet.string-buckets
+    title: A string facet returns buckets by descending count, ties in lexical order, with long counts
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetCollector.java
+      - src/main/java/com/xgen/mongot/index/FacetBucket.java
+      - src/main/java/com/xgen/mongot/index/MetaResults.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { g: { type: string, path: genre } } } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: { $$len: 8 } }
+            vars:
+              SEARCH_META:
+                count: { lowerBound: { $numberLong: "8" } }   # the default operator matches all documents
+                facet:
+                  g:
+                    buckets:
+                      - { _id: fruit, count: { $numberLong: "3" } }
+                      - { _id: dessert, count: { $numberLong: "2" } }
+                      - { _id: drink, count: { $numberLong: "2" } }
+            ok: 1
+
+  - id: query.facet.string-num-buckets
+    title: numBuckets keeps only the top buckets
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetDefinition.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, optimizationFlags: { omitSearchDocumentResults: true }, query: { facet: { facets: { g: { type: string, path: genre, numBuckets: 2 } } } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars:
+              SEARCH_META:
+                count: { lowerBound: { $numberLong: "8" } }
+                facet: { g: { buckets: [ { _id: fruit, count: { $numberLong: "3" } }, { _id: dessert, count: { $numberLong: "2" } } ] } }
+            ok: 1
+
+  - id: query.facet.string-multi-valued
+    title: A document with an array of tokens counts once in each of its values' buckets
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneFacetContext.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, optimizationFlags: { omitSearchDocumentResults: true }, query: { facet: { facets: { t: { type: string, path: tags } } }, count: { type: total } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars:
+              SEARCH_META:
+                count: { total: { $numberLong: "8" } }
+                facet: { t: { buckets: [ { _id: baked, count: { $numberLong: "2" } }, { _id: sweet, count: { $numberLong: "2" } } ] } }
+            ok: 1
+
+  - id: query.facet.number-with-default
+    title: A number facet emits every boundary bucket keyed by its lower boundary, then the default bucket for everything else, including documents without the field
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetDefinition.java
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneMetaResultsBuilder.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, optimizationFlags: { omitSearchDocumentResults: true }, query: { facet: { facets: { p: { type: number, path: price, boundaries: [ 0, 2, 4 ], default: other } } } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars:
+              SEARCH_META:
+                count: { lowerBound: { $numberLong: "8" } }
+                facet:
+                  p:
+                    buckets:
+                      - { _id: 0, count: { $numberLong: "2" } }       # 0.5 and 1.25
+                      - { _id: 2, count: { $numberLong: "3" } }       # 2.0 (lower bound inclusive), 3.0, 3.5
+                      - { _id: other, count: { $numberLong: "3" } }   # 4.0 (upper bound exclusive), 6.75 and the document without price
+            ok: 1
+
+  - id: query.facet.number-without-default
+    title: Without default, out-of-range documents are not counted and empty ranges still appear
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetDefinition.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, optimizationFlags: { omitSearchDocumentResults: true }, query: { facet: { facets: { p: { type: number, path: price, boundaries: [ 0, 1, 2, 100, 200 ] } } } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars:
+              SEARCH_META:
+                count: { lowerBound: { $numberLong: "8" } }
+                facet:
+                  p:
+                    buckets:
+                      - { _id: 0, count: { $numberLong: "1" } }
+                      - { _id: 1, count: { $numberLong: "1" } }
+                      - { _id: 2, count: { $numberLong: "5" } }
+                      - { _id: 100, count: { $numberLong: "0" } }
+            ok: 1
+
+  - id: query.facet.boundary-types-preserved
+    title: Bucket _id values keep the BSON type of the boundaries the user sent
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetDefinition.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, optimizationFlags: { omitSearchDocumentResults: true }, query: { facet: { facets: { p: { type: number, path: price, boundaries: [ 0.0, { $numberLong: "2" }, 4, 7.5 ] } } } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars:
+              SEARCH_META:
+                count: { lowerBound: { $numberLong: "8" } }
+                facet:
+                  p:
+                    buckets:
+                      - { _id: 0.0, count: { $numberLong: "2" } }
+                      - { _id: { $numberLong: "2" }, count: { $numberLong: "3" } }
+                      - { _id: 4, count: { $numberLong: "2" } }
+            ok: 1
+
+  - id: query.facet.number-int64-representation
+    title: A number facet over an int64-represented field counts truncated values
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneFacetContext.java
+      - src/main/java/com/xgen/mongot/index/definition/NumericFieldOptions.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, optimizationFlags: { omitSearchDocumentResults: true }, query: { facet: { facets: { q: { type: number, path: qty, boundaries: [ 0, 10, 20, 31 ], default: none } } } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars:
+              SEARCH_META:
+                count: { lowerBound: { $numberLong: "8" } }
+                facet:
+                  q:
+                    buckets:
+                      - { _id: 0, count: { $numberLong: "2" } }      # 0, 5
+                      - { _id: 10, count: { $numberLong: "2" } }     # 10, 15
+                      - { _id: 20, count: { $numberLong: "2" } }     # 20, 30
+                      - { _id: none, count: { $numberLong: "2" } }   # docs 5 and 7 have no qty
+            ok: 1
+
+  - id: query.facet.date-with-default
+    title: A date facet buckets by date ranges and keys buckets with the boundary dates
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetDefinition.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            optimizationFlags: { omitSearchDocumentResults: true }
+            query:
+              facet:
+                facets:
+                  d:
+                    type: date
+                    path: d
+                    boundaries: [ { $date: { $numberLong: "1577836800000" } }, { $date: { $numberLong: "1640995200000" } }, { $date: { $numberLong: "1735689600000" } } ]
+                    default: elsewhen
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars:
+              SEARCH_META:
+                count: { lowerBound: { $numberLong: "8" } }
+                facet:
+                  d:
+                    buckets:
+                      - { _id: { $date: { $numberLong: "1577836800000" } }, count: { $numberLong: "2" } }   # 2020-01-01, 2021-01-01
+                      - { _id: { $date: { $numberLong: "1640995200000" } }, count: { $numberLong: "3" } }   # 2022, 2023, 2024
+                      - { _id: elsewhen, count: { $numberLong: "3" } }   # 2019-12-31 and two documents without d
+            ok: 1
+
+  - id: query.facet.multiple-facets
+    title: Several facets in one query are computed independently
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetCollector.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            optimizationFlags: { omitSearchDocumentResults: true }
+            query:
+              facet:
+                facets:
+                  g: { type: string, path: genre, numBuckets: 1 }
+                  p: { type: number, path: price, boundaries: [ 0, 5 ] }
+                  t: { type: string, path: tags }
+              count: { type: total }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars:
+              SEARCH_META:
+                count: { total: { $numberLong: "8" } }
+                facet:
+                  g: { buckets: [ { _id: fruit, count: { $numberLong: "3" } } ] }
+                  p: { buckets: [ { _id: 0, count: { $numberLong: "6" } } ] }
+                  t: { buckets: [ { _id: baked, count: { $numberLong: "2" } }, { _id: sweet, count: { $numberLong: "2" } } ] }
+            ok: 1
+
+  - id: query.facet.with-operator
+    title: facet.operator restricts both the results and the facet counts
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetCollector.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            query:
+              facet:
+                operator: { range: { path: price, gte: 2 } }
+                facets: { g: { type: string, path: genre } }
+              sort: { n: 1 }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.items
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: 5.0 } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: 6.0 } }
+            vars:
+              SEARCH_META:
+                count: { lowerBound: { $numberLong: "5" } }
+                facet:
+                  g:
+                    buckets:
+                      - { _id: dessert, count: { $numberLong: "2" } }
+                      - { _id: drink, count: { $numberLong: "2" } }
+                      - { _id: fruit, count: { $numberLong: "1" } }
+            ok: 1
+
+  - id: query.facet.no-matches
+    title: With no matching documents, string facets are empty and number facets report zero buckets
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneMetaResultsBuilder.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            query:
+              facet:
+                operator: { equals: { path: n, value: 99 } }
+                facets:
+                  g: { type: string, path: genre }
+                  p: { type: number, path: price, boundaries: [ 0, 5 ], default: other }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars:
+              SEARCH_META:
+                count: { lowerBound: { $numberLong: "0" } }
+                facet:
+                  g: { buckets: [] }
+                  p: { buckets: [ { _id: 0, count: { $numberLong: "0" } }, { _id: other, count: { $numberLong: "0" } } ] }
+            ok: 1
+
+  - id: query.facet.dynamic-number
+    title: Number facets work on dynamically indexed numbers
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneFacetContext.java
+      - src/main/java/com/xgen/mongot/index/definition/FieldDefinition.java
+    tags: []
+    setup: &items_dynamic_setup
+      mongod: { topology: replicaSet, collections: [ *items_coll ] }
+      indexes:
+        - { ns: test.items, name: default, type: search, definition: { mappings: { dynamic: true } } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, optimizationFlags: { omitSearchDocumentResults: true }, query: { facet: { facets: { n: { type: number, path: n, boundaries: [ 1, 5, 9 ] } } } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars:
+              SEARCH_META:
+                count: { lowerBound: { $numberLong: "8" } }
+                facet: { n: { buckets: [ { _id: 1, count: { $numberLong: "4" } }, { _id: 5, count: { $numberLong: "4" } } ] } }
+            ok: 1
+
+  - id: query.facet.drill-sideways-off-by-default
+    title: doesNotAffect is accepted, but with drill sideways off (the community default) facets count the filtered set
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchIndexReader.java
+      - src/main/java/com/xgen/mongot/featureflag/dynamic/DynamicFeatureFlags.java
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetCollector.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            optimizationFlags: { omitSearchDocumentResults: true }
+            query:
+              facet:
+                operator: { compound: { filter: [ { equals: { path: genre, value: fruit, doesNotAffect: g } } ] } }
+                facets: { g: { type: string, path: genre } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars:
+              SEARCH_META:
+                count: { lowerBound: { $numberLong: "3" } }
+                # featureflag/dynamic/DynamicFeatureFlags.java:32 DRILL_SIDEWAYS_FACETING falls back to false
+                facet: { g: { buckets: [ { _id: fruit, count: { $numberLong: "3" } } ] } }
+            ok: 1
+
+  - id: query.facet.drill-sideways-on
+    title: With drill sideways enabled, a facet named in doesNotAffect ignores that filter while other facets do not
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchIndexReader.java
+      - src/main/java/com/xgen/mongot/featureflag/dynamic/DynamicFeatureFlags.java
+    # Uses the test-only dynamicFeatureFlags override (scenario-format.md, "More mongot steps and setup").
+    tags: [needs-hook]
+    setup:
+      <<: *items_setup
+      mongot: { dynamicFeatureFlags: { mongot.featureFlag.enableDrillSidewaysFaceting: true } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            optimizationFlags: { omitSearchDocumentResults: true }
+            query:
+              facet:
+                operator: { compound: { filter: [ { equals: { path: genre, value: fruit, doesNotAffect: g } } ] } }
+                facets:
+                  g: { type: string, path: genre }
+                  t: { type: string, path: tags }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars:
+              SEARCH_META:
+                count: { lowerBound: { $numberLong: "3" } }
+                facet:
+                  g: { buckets: [ { _id: fruit, count: { $numberLong: "3" } }, { _id: dessert, count: { $numberLong: "2" } }, { _id: drink, count: { $numberLong: "2" } } ] }
+                  t: { buckets: [ { _id: sweet, count: { $numberLong: "1" } } ] }
+            ok: 1
+
+  - id: query.facet.with-search-results-and-count-total
+    title: A facet query returns documents, count and facets together
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetCollector.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            cursorOptions: { batchSize: 2 }
+            query:
+              facet: { operator: { exists: { path: d } }, facets: { g: { type: string, path: genre } } }
+              count: { type: total }
+              sort: { d: 1 }
+        expect:
+          reply:
+            cursor:
+              id: { $$ne: { $numberLong: "0" } }
+              ns: test.items
+              nextBatch:
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1577750400000" } } } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1577836800000" } } } }
+            vars:
+              SEARCH_META:
+                count: { total: { $numberLong: "6" } }
+                facet: { g: { buckets: [ { _id: fruit, count: { $numberLong: "3" } }, { _id: dessert, count: { $numberLong: "2" } }, { _id: drink, count: { $numberLong: "1" } } ] } }
+            ok: 1
+
+  - id: query.facet.error.string-needs-token
+    title: A string facet on a field indexed only as string fails with the token message
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneFacetContext.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { t: { type: string, path: title } } } } }
+        expect:
+          reply:
+            ok: 0
+            errmsg: "Cannot facet on field \"title\" because it was not indexed as a \"token\" field of a document type. If \"title\" is indexed inside an embeddedDocuments field, add an embeddedDocument block to the facet to scope to that path; otherwise index it as a document-level \"token\" field."   # index/lucene/LuceneFacetContext.java:462
+
+  - id: query.facet.error.dynamic-string-not-facetable
+    title: Dynamic mappings do not index strings as tokens, so string facets fail
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/FieldDefinition.java
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneFacetContext.java
+    tags: [error]
+    setup: *items_dynamic_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { g: { type: string, path: genre } } } } }
+        expect:
+          reply:
+            ok: 0
+            errmsg: "Cannot facet on field \"genre\" because it was not indexed as a \"token\" field of a document type. If \"genre\" is indexed inside an embeddedDocuments field, add an embeddedDocument block to the facet to scope to that path; otherwise index it as a document-level \"token\" field."
+
+  - id: query.facet.error.number-not-indexed
+    title: A number facet on an unmapped field fails with the number message
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneFacetContext.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { x: { type: number, path: weight, boundaries: [ 0, 1 ] } } } } }
+        expect:
+          reply:
+            ok: 0
+            errmsg: 'Cannot facet on field "weight" because it was not indexed as a "number" field of a document type. If "weight" is indexed inside an embeddedDocuments field, add an embeddedDocument block to the facet to scope to that path; otherwise index it as a document-level "number" field.'
+
+  - id: query.facet.error.date-on-number-field
+    title: A date facet on a field indexed only as a number fails with the date message
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneFacetContext.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { x: { type: date, path: price, boundaries: [ { $date: { $numberLong: "0" } }, { $date: { $numberLong: "1" } } ] } } } } }
+        expect:
+          reply:
+            ok: 0
+            errmsg: "Cannot facet on field \"price\" because it was not indexed as a \"date\" field of a document type. If \"price\" is indexed inside an embeddedDocuments field, add an embeddedDocument block to the facet to scope to that path; otherwise index it as a document-level \"date\" field."
+
+  - id: query.facet.error.int64-boundaries-collapse
+    title: Boundaries that truncate to the same int64 are rejected
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneFacetContext.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { q: { type: number, path: qty, boundaries: [ 1.2, 1.7, 5 ] } } } } }
+        expect:
+          reply:
+            ok: 0
+            # two spaces after "number." are in the source: index/lucene/LuceneFacetContext.java:328
+            errmsg: "Cannot use multiple consecutive boundaries that resolve to the same number.  This can happen when resolving very large or very small numbers, depending on the chosen representation for the field."
+
+  - id: query.facet.error.operator-and-collector
+    title: A top-level operator cannot be combined with facet
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQuery.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { exists: { path: n }, facet: { facets: { g: { type: string, path: genre } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "Top-level operator is not allowed to be used with collector" }   # index/query/SearchQuery.java:106
+
+  - id: query.facet.error.vectorsearch-operator
+    title: vectorSearch is not allowed as the facet operator
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/Operator.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { operator: { vectorSearch: { path: v, queryVector: [ 1.0 ], numCandidates: 10, limit: 2 } }, facets: { g: { type: string, path: genre } } } } }
+        expect:
+          # index/query/operators/Operator.java:218 raises the error in the parse context of the
+          # facet collector ("facet", Collector.java) and its operator field ("operator",
+          # FacetCollector.java), so the message carries the "facet.operator" prefix.
+          reply:
+            ok: 0
+            errmsg: |-
+              "facet.operator" Facets are not supported with the 'vectorSearch' operator.
+
+  - id: query.facet.error.missing-facets
+    title: facet.facets is required
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetCollector.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { operator: { exists: { path: n } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"facet.facets\" is required" }
+
+  - id: query.facet.error.empty-facets
+    title: facet.facets cannot be empty
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetCollector.java
+      - src/main/java/com/xgen/mongot/util/bson/parser/MapField.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: {} } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"facet.facets\" cannot be empty" }   # util/bson/parser/MapField.java:120
+
+  - id: query.facet.error.unknown-type
+    title: A facet type outside string, number and date is rejected
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetDefinition.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { g: { type: token, path: genre } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"facet.facets.g.type\" must be one of [date, number, string]" }
+
+  - id: query.facet.error.missing-path
+    title: A facet needs a path
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetDefinition.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { g: { type: string } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"facet.facets.g.path\" is required" }
+
+  - id: query.facet.error.num-buckets-bounds
+    title: numBuckets must be within [1..1000]
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetDefinition.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { g: { type: string, path: genre, numBuckets: 0 } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"facet.facets.g.numBuckets\" must be within bounds [1..1000]" }   # index/query/collectors/FacetDefinition.java:90
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { g: { type: string, path: genre, numBuckets: 1001 } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"facet.facets.g.numBuckets\" must be within bounds [1..1000]" }
+
+  - id: query.facet.error.boundaries-too-few
+    title: A number facet needs at least two boundaries
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetDefinition.java
+      - src/main/java/com/xgen/mongot/util/bson/parser/ListField.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { p: { type: number, path: price, boundaries: [ 1 ] } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"facet.facets.p.boundaries\" size must be within bounds: [2..1000]" }   # util/bson/parser/ListField.java:145
+
+  - id: query.facet.error.boundaries-not-ascending
+    title: Number boundaries must be strictly ascending
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetDefinition.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { p: { type: number, path: price, boundaries: [ 5, 1 ] } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"facet.facets.p.boundaries\" must be distinct numbers in ascending order" }   # index/query/collectors/FacetDefinition.java:163
+
+  - id: query.facet.error.boundaries-equal-across-types
+    title: An int and a double with the same value are not distinct boundaries
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetDefinition.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { p: { type: number, path: price, boundaries: [ 1, 1.0, 2 ] } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"facet.facets.p.boundaries\" must be distinct numbers in ascending order" }
+
+  - id: query.facet.error.date-boundaries-not-ascending
+    title: Date boundaries must be strictly ascending
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetDefinition.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { d: { type: date, path: d, boundaries: [ { $date: { $numberLong: "2" } }, { $date: { $numberLong: "1" } } ] } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"facet.facets.d.boundaries\" must be distinct dates in ascending order" }   # index/query/collectors/FacetDefinition.java:231
+
+  - id: query.facet.error.date-boundary-not-date
+    title: Date boundaries must be dates
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetDefinition.java
+      - src/main/java/com/xgen/mongot/util/bson/parser/BsonDateTimeField.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { d: { type: date, path: d, boundaries: [ 1, 2 ] } } } } }
+        expect:
+          # util/bson/parser/BsonDateTimeField.java:13 "must be a date time"; the element context
+          # formatting for list values is not pinned here.
+          reply: { ok: 0, errmsg: { $$regex: "^\"facet\\.facets\\.d\\.boundaries.*\" must be a date time$" } }
+
+  - id: query.facet.error.empty-default
+    title: The default bucket name cannot be empty
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetDefinition.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { p: { type: number, path: price, boundaries: [ 0, 1 ], default: "" } } } } }
+        expect:
+          reply: { ok: 0, errmsg: "\"facet.facets.p.default\" cannot be empty" }   # index/query/collectors/FacetDefinition.java:135
+
+  - id: query.facet.error.num-buckets-on-number
+    title: numBuckets is not a field of number facets
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/FacetDefinition.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { p: { type: number, path: price, boundaries: [ 0, 1 ], numBuckets: 5 } } } } }
+        expect:
+          reply: { ok: 0, errmsg: { $$regex: "^\"facet\\.facets\\.p\" unrecognized field \"numBuckets\"" } }
+
+  # ---------------------------------------------------------------------------------------------
+  # Search aggregation (facets with aggregations or nested facets)
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.agg.count-and-sum
+    title: A string facet with count and sum metrics returns one document per bucket with the metric names as keys
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/AggregationCollector.java
+      - src/main/java/com/xgen/mongot/index/query/collectors/AggregationFacetDefinition.java
+      - src/main/java/com/xgen/mongot/index/query/aggregation/MultiBucketAggregationResult.java
+      - src/main/java/com/xgen/mongot/index/query/aggregation/CountAggregationResult.java
+      - src/main/java/com/xgen/mongot/index/query/aggregation/SumAggregationResult.java
+      - src/main/java/com/xgen/mongot/featureflag/FeatureFlags.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            optimizationFlags: { omitSearchDocumentResults: true }
+            query:
+              facet:
+                facets:
+                  g: { type: string, path: genre, aggregations: { n: { type: count }, total: { type: sum, path: price } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars:
+              SEARCH_META:
+                count: { lowerBound: { $numberLong: "8" } }
+                facet:
+                  g:
+                    buckets:   # index/query/aggregation/MultiBucketAggregationResult.java:54 count desc, key asc
+                      - { _id: fruit, n: { $numberLong: "3" }, total: 3.75 }
+                      - { _id: dessert, n: { $numberLong: "2" }, total: 7.5 }
+                      - { _id: drink, n: { $numberLong: "2" }, total: 9.75 }
+            ok: 1
+
+  - id: query.agg.avg-min-max
+    title: avg, min and max metrics per bucket
+    source:
+      - src/main/java/com/xgen/mongot/index/query/aggregation/AvgAggregationResult.java
+      - src/main/java/com/xgen/mongot/index/query/aggregation/MinAggregationResult.java
+      - src/main/java/com/xgen/mongot/index/query/aggregation/MaxAggregationResult.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            optimizationFlags: { omitSearchDocumentResults: true }
+            query:
+              facet:
+                facets:
+                  g:
+                    type: string
+                    path: genre
+                    aggregations:
+                      a: { type: avg, path: price }
+                      lo: { type: min, path: price }
+                      hi: { type: max, path: price }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars:
+              SEARCH_META:
+                count: { lowerBound: { $numberLong: "8" } }
+                facet:
+                  g:
+                    buckets:
+                      - { _id: fruit, a: 1.25, lo: 0.5, hi: 2.0 }
+                      - { _id: dessert, a: 3.75, lo: 3.5, hi: 4.0 }
+                      - { _id: drink, a: 4.875, lo: 3.0, hi: 6.75 }
+            ok: 1
+
+  - id: query.agg.avg-of-missing-is-null
+    title: avg and min over a bucket whose documents lack the metric path are null
+    source:
+      - src/main/java/com/xgen/mongot/index/query/aggregation/AvgAggregationResult.java
+      - src/main/java/com/xgen/mongot/index/query/aggregation/MinAggregationResult.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            optimizationFlags: { omitSearchDocumentResults: true }
+            query:
+              facet:
+                operator: { equals: { path: n, value: 5 } }
+                facets:
+                  g: { type: string, path: genre, aggregations: { a: { type: avg, path: qty }, lo: { type: min, path: qty } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars:
+              SEARCH_META:
+                count: { lowerBound: { $numberLong: "1" } }
+                facet:
+                  g:
+                    buckets:   # index/query/aggregation/AvgAggregationResult.java:53 and MinAggregationResult.java:45 return null without values
+                      - { _id: drink, a: null, lo: null }
+            ok: 1
+
+  - id: query.agg.first-last-with-sort
+    title: first and last pick the metric value of the first and last document under the query sort
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/AggregationValidator.java
+      - src/main/java/com/xgen/mongot/index/query/aggregation/FirstLastAggregationResultBase.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            optimizationFlags: { omitSearchDocumentResults: true }
+            query:
+              facet:
+                facets:
+                  g: { type: string, path: genre, aggregations: { f: { type: first, path: price }, l: { type: last, path: price } } }
+              sort: { n: 1 }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars:
+              SEARCH_META:
+                count: { lowerBound: { $numberLong: "8" } }
+                facet:
+                  g:
+                    buckets:
+                      - { _id: fruit, f: 1.25, l: 0.5 }     # n = 2, 4, 8
+                      - { _id: dessert, f: 3.5, l: 4.0 }    # n = 1, 3
+                      - { _id: drink, f: 6.75, l: 3.0 }     # n = 5, 6
+            ok: 1
+
+  - id: query.agg.num-buckets-limit
+    title: numBuckets on an aggregation facet keeps the most frequent terms
+    source:
+      - src/main/java/com/xgen/mongot/index/query/aggregation/TermsAggregationResult.java
+      - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            optimizationFlags: { omitSearchDocumentResults: true }
+            query: { facet: { facets: { g: { type: string, path: genre, numBuckets: 1, aggregations: { n: { type: count } } } } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "8" } }, facet: { g: { buckets: [ { _id: fruit, n: { $numberLong: "3" } } ] } } } }
+            ok: 1
+
+  - id: query.agg.nested-facet
+    title: A nested facet adds a count document and the nested buckets under each outer bucket
+    source:
+      - src/main/java/com/xgen/mongot/index/query/aggregation/MultiBucketAggregationResult.java
+      - src/main/java/com/xgen/mongot/index/query/aggregation/IntermediateAggregationMetaField.java
+      - src/main/java/com/xgen/mongot/index/query/aggregation/BoundaryAccumulator.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            optimizationFlags: { omitSearchDocumentResults: true }
+            query:
+              facet:
+                operator: { exists: { path: price } }
+                facets:
+                  g:
+                    type: string
+                    path: genre
+                    facets:
+                      p: { type: number, path: price, boundaries: [ 0, 100 ], aggregations: { n: { type: count } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars:
+              SEARCH_META:
+                count: { lowerBound: { $numberLong: "7" } }
+                facet:
+                  g:
+                    buckets:   # index/query/aggregation/MultiBucketAggregationResult.java:80 count is { total: n } when a bucket has a group child
+                      - { _id: fruit, count: { total: { $numberLong: "3" } }, p: { buckets: [ { _id: 0, n: { $numberLong: "3" } } ] } }
+                      - { _id: dessert, count: { total: { $numberLong: "2" } }, p: { buckets: [ { _id: 0, n: { $numberLong: "2" } } ] } }
+                      - { _id: drink, count: { total: { $numberLong: "2" } }, p: { buckets: [ { _id: 0, n: { $numberLong: "2" } } ] } }
+            ok: 1
+
+  - id: query.agg.boundary-leaf-with-metrics
+    title: A number facet with metrics emits every range, including empty ones, then the default bucket
+    source:
+      - src/main/java/com/xgen/mongot/index/query/aggregation/BoundaryAccumulator.java
+      - src/main/java/com/xgen/mongot/index/query/aggregation/BoundaryAggregationResult.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            optimizationFlags: { omitSearchDocumentResults: true }
+            query:
+              facet:
+                operator: { exists: { path: price } }
+                facets:
+                  p: { type: number, path: price, boundaries: [ 0, 2, 50, 60 ], default: big, aggregations: { s: { type: sum, path: qty } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars:
+              SEARCH_META:
+                count: { lowerBound: { $numberLong: "7" } }
+                facet:
+                  p:
+                    buckets:   # index/query/aggregation/BoundaryAccumulator.java:180 every range bucket is emitted
+                      - { _id: 0, s: 50.0 }    # 0.5 (qty 30), 1.25 (qty 20)
+                      - { _id: 2, s: 30.0 }    # 2.0 (0), 3.0 (15), 3.5 (10), 4.0 (5), 6.75 (none)
+                      - { _id: 50, s: 0.0 }
+                      - { _id: big, s: 0.0 }
+            ok: 1
+
+  - id: query.agg.mixed-legacy-and-aggregation
+    title: When any facet uses aggregations, legacy-shaped siblings are answered by the aggregation path too
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/AggregationCollector.java
+      - src/main/java/com/xgen/mongot/index/query/collectors/AggregationFacetDefinition.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            optimizationFlags: { omitSearchDocumentResults: true }
+            query:
+              facet:
+                facets:
+                  t: { type: string, path: tags }
+                  g: { type: string, path: genre, aggregations: { total: { type: sum, path: price } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars:
+              SEARCH_META:
+                count: { lowerBound: { $numberLong: "8" } }
+                facet:
+                  # index/query/collectors/AggregationFacetDefinition.java:61 a node without
+                  # aggregations or facets gets a default count metric named "count"
+                  t: { buckets: [ { _id: baked, count: { $numberLong: "2" } }, { _id: sweet, count: { $numberLong: "2" } } ] }
+                  g: { buckets: [ { _id: fruit, total: 3.75 }, { _id: dessert, total: 7.5 }, { _id: drink, total: 9.75 } ] }
+            ok: 1
+
+  - id: query.agg.error.sort-without-first-last
+    title: A sort on an aggregation facet query needs a first or last metric
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/AggregationValidator.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { g: { type: string, path: genre, aggregations: { n: { type: count } } } } }, sort: { n: 1 } } }
+        expect:
+          reply: { ok: 0, errmsg: "sort (or sortBetaV1) is only supported when at least one 'first' or 'last' aggregation metric is specified" }   # index/query/collectors/AggregationValidator.java:153
+
+  - id: query.agg.error.first-with-meta-sort
+    title: first and last cannot be ordered by score
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/AggregationValidator.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { g: { type: string, path: genre, aggregations: { f: { type: first, path: price } } } } }, sort: { s: { $meta: searchScore } } } }
+        expect:
+          reply: { ok: 0, errmsg: "'first' and 'last' aggregation metrics only support sorting by document fields; a $meta sort component is not supported" }   # index/query/collectors/AggregationValidator.java:161
+
+  - id: query.agg.legacy-facet-ignores-sort
+    title: A legacy facet query accepts a sort and ignores it for the facet counts
+    source:
+      - src/main/java/com/xgen/mongot/index/query/SearchQuery.java
+    tags: []
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, optimizationFlags: { omitSearchDocumentResults: true }, query: { facet: { facets: { g: { type: string, path: genre, numBuckets: 1 } } }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: [] }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "8" } }, facet: { g: { buckets: [ { _id: fruit, count: { $numberLong: "3" } } ] } } } }
+            ok: 1
+
+  - id: query.agg.error.count-with-path
+    title: A count metric does not take a path
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/MetricSpec.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { g: { type: string, path: genre, aggregations: { n: { type: count, path: price } } } } } } }
+        expect:
+          reply: { ok: 0, errmsg: { $$regex: " metric of type 'count' does not take a path$" } }   # MetricSpec semantic error; the map-entry context prefix is not pinned
+
+  - id: query.agg.error.sum-without-path
+    title: sum needs a path
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/MetricSpec.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { g: { type: string, path: genre, aggregations: { total: { type: sum } } } } } } }
+        expect:
+          reply: { ok: 0, errmsg: { $$regex: " metric of type 'sum' requires a path$" } }
+
+  - id: query.agg.error.unknown-metric
+    title: Unknown metric types are rejected with the sorted list of metric names
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/MetricSpec.java
+      - src/main/java/com/xgen/mongot/index/query/aggregation/Operator.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { g: { type: string, path: genre, aggregations: { m: { type: median, path: price } } } } } } }
+        expect:
+          reply: { ok: 0, errmsg: { $$regex: "\\.type\" must be one of \\[avg, count, first, last, max, min, sum\\]$" } }
+
+  - id: query.agg.error.aggregations-and-facets
+    title: A facet node cannot have both aggregations and nested facets
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/AggregationFacetDefinition.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            query:
+              facet:
+                facets:
+                  g:
+                    type: string
+                    path: genre
+                    aggregations: { n: { type: count } }
+                    facets: { p: { type: number, path: price, boundaries: [ 0, 1 ] } }
+        expect:
+          reply: { ok: 0, errmsg: { $$regex: "facet cannot have both aggregations and nested facets; aggregations are leaf-only$" } }
+
+  - id: query.agg.error.two-nested-branches
+    title: An intermediate facet node cannot have two nested facets
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/AggregationFacetDefinition.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            query:
+              facet:
+                facets:
+                  g:
+                    type: string
+                    path: genre
+                    facets:
+                      p: { type: number, path: price, boundaries: [ 0, 1 ] }
+                      t: { type: string, path: tags }
+        expect:
+          reply: { ok: 0, errmsg: { $$regex: "facet cannot have more than one nested facet branch; multiple branches at an intermediate level are not yet supported$" } }
+
+  - id: query.agg.error.empty-aggregations
+    title: aggregations cannot be empty
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/AggregationFacetDefinition.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { g: { type: string, path: genre, aggregations: {} } } } } }
+        expect:
+          reply: { ok: 0, errmsg: { $$regex: "aggregations\" cannot be empty$" } }
+
+  - id: query.agg.error.min-on-token
+    title: min over a token field is rejected
+    source:
+      - src/main/java/com/xgen/mongot/index/query/collectors/AggregationValidator.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { g: { type: string, path: genre, aggregations: { m: { type: min, path: title } } } } } } }
+        expect:
+          reply: { ok: 0, errmsg: { $$regex: "^Cannot use a min/max aggregation on field \"title\" because it was not indexed as any of the following types: " } }   # index/query/collectors/AggregationValidator.java:253
+
+  - id: query.agg.error.first-needs-return-stored-source
+    title: first over a string field that only storedSource covers asks for returnStoredSource
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneAggregationContextFieldResolver.java
+      - src/main/java/com/xgen/mongot/index/query/aggregation/MetricFieldPaths.java
+    tags: [error]
+    setup:
+      mongod: { topology: replicaSet, collections: [ *items_coll ] }
+      indexes:
+        - <<: *items_idx
+          definition:
+            mappings: { dynamic: false, fields: { title: { type: string }, genre: [ { type: token }, { type: string } ], n: { type: number } } }
+            storedSource: { include: [ title ] }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            query:
+              facet:
+                facets:
+                  g: { type: string, path: genre, aggregations: { f: { type: first, path: title } } }
+              sort: { n: 1 }
+        expect:
+          # index/lucene/LuceneAggregationContextFieldResolver.java:154 first and last are token-valued
+          # metrics (MetricFieldPaths.java:56). A string field has no doc values search aggregation
+          # can read, and storedSource covers title, so the message names returnStoredSource.
+          reply:
+            ok: 0
+            errmsg: |-
+              Cannot use a token-valued aggregation on field "title" because it is indexed with no type search aggregation can read from doc values. Set "returnStoredSource" to read it from the index's storedSource instead.
+
+  - id: query.agg.error.sum-on-string
+    title: sum over a field that is not indexed as number is rejected with an empty returnScope part
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneAggregationContextFieldResolver.java
+    tags: [error]
+    setup: *items_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { g: { type: string, path: genre, aggregations: { s: { type: sum, path: title } } } } } } }
+        expect:
+          # index/lucene/LuceneAggregationContextFieldResolver.java:267 the second quoted part holds
+          # the returnScope, which is always empty here (withResolvedFields passes Optional.empty()).
+          reply:
+            ok: 0
+            errmsg: 'Cannot facet on field "title" "" because it was not indexed as a "number" field.'
+
+  - id: query.facet.error.token-faceting-disabled
+    title: With token faceting turned off, a string facet over a token field is rejected
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneMetaResultsBuilder.java
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneFacetCollectorMetaBatchProducerFactory.java
+      - src/main/java/com/xgen/mongot/featureflag/FeatureFlags.java
+    # Uses the test-only featureFlags override (scenario-format.md, "More mongot steps and setup").
+    # Community enables Feature.FACETING_OVER_TOKEN_FIELDS by default (FeatureFlags.java:290).
+    tags: [error, needs-hook]
+    setup:
+      <<: *items_setup
+      mongot: { featureFlags: { enableFacetingOverTokenFields: false } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *items_env, query: { facet: { facets: { g: { type: string, path: genre } } } } }
+        expect:
+          # index/lucene/LuceneMetaResultsBuilder.java:747 and
+          # index/lucene/LuceneFacetCollectorMetaBatchProducerFactory.java:373 build the same text:
+          # the token facets state cache is empty when the flag is off.
+          reply:
+            ok: 0
+            errmsg: "Faceting over token fields is not enabled. Facets [g] are indexed as tokens. Please remove them from this query, or index the fields as stringFacet"
+
+  - id: query.agg.explain-stats
+    title: At executionStats explain reports the aggregation phases, the aggregation tree and query statistics
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/explain/explainers/AggregationFeatureExplainer.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/AggregationStats.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/AggregationNodeStatsSpec.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/AggregationQueryStats.java
+    tags: [protocol, golden]
+    setup:
+      mongod: { topology: replicaSet, collections: [ *items_coll ], minVersion: "8.1" }
+      indexes: [ *items_idx ]
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            explain: { verbosity: executionStats }
+            query:
+              facet:
+                facets:
+                  g: { type: string, path: genre, aggregations: { total: { type: sum, path: price } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: { $$len: 8 } }
+            vars: { $$any: true }
+            # AggregationFeatureExplainer.java:198 emits nothing at queryPlanner. The phase timings
+            # are type-checked. The tree root is the synthetic "_top" node without type or path
+            # (AggregationNodeStatsSpec.java:31-33); g is a terms node with the default numBuckets
+            # 10; sum reports the Lucene field name as its path, so that path is recorded. Bucket
+            # and invocation counts are summed over search slices (AggregationNodeStatsSpec.java:24-28),
+            # so they are recorded too. partitionCount is 1 for an unpartitioned index;
+            # observedHeapBytes is a measurement.
+            explain:
+              $$partial:
+                aggregation:
+                  collect: { $$type: object }
+                  accumulatorCollect: { $$type: object }
+                  tree:
+                    name: _top
+                    observedBuckets: { $$golden: true }
+                    collectInvocations: { $$golden: true }
+                    children:
+                      - name: g
+                        type: terms
+                        path: genre
+                        requestedBuckets: 10
+                        observedBuckets: { $$golden: true }
+                        collectInvocations: { $$golden: true }
+                        children:
+                          - { name: total, type: metric, path: { $$golden: true }, observedBuckets: { $$golden: true }, collectInvocations: { $$golden: true } }
+                  query:
+                    cursorId: { $$type: long }
+                    partitionCount: 1
+                    treeDepth: { $$golden: true }
+                    nodeCountsByType: { $$golden: true }
+                    observedBuckets: { $$golden: true }
+                    observedHeapBytes: { $$type: long }
+            ok: 1
+
+  - id: query.agg.explain-partition-merge
+    title: On a partitioned index the aggregation section also reports the partition merge phase
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/explain/explainers/AggregationFeatureExplainer.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/AggregationStats.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/SearchExplainInformationBuilder.java
+    tags: [protocol, golden]
+    setup:
+      mongod: { topology: replicaSet, collections: [ *items_coll ], minVersion: "8.1" }
+      indexes:
+        - <<: *items_idx
+          definition:
+            mappings: { dynamic: false, fields: { genre: [ { type: token }, { type: string } ], price: { type: number } } }
+            numPartitions: 2
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *items_env
+            explain: { verbosity: executionStats }
+            query:
+              facet:
+                facets:
+                  g: { type: string, path: genre, aggregations: { total: { type: sum, path: price } } }
+        expect:
+          reply:
+            cursor: { id: { $numberLong: "0" }, ns: test.items, nextBatch: { $$len: 8 } }
+            vars: { $$any: true }
+            # In a partitioned explain the top-level aggregation holds only partitionMerge
+            # (AGGREGATION_MERGE timing, AggregationFeatureExplainer.java:215), which runs after the
+            # partitions join; each partition reports its own collect timings and tree. Timings
+            # depend on the run, so only their types are checked. The tree is pinned by
+            # query.agg.explain-stats.
+            explain:
+              $$partial:
+                indexPartitionExplain:
+                  - $$partial:
+                      aggregation: { $$partial: { collect: { $$type: object }, accumulatorCollect: { $$type: object }, tree: { $$type: object } } }
+                  - $$partial:
+                      aggregation: { $$partial: { collect: { $$type: object }, accumulatorCollect: { $$type: object }, tree: { $$type: object } } }
+                aggregation:
+                  partitionMerge: { $$type: object }
+            ok: 1

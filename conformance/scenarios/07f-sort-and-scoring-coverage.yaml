@@ -1,0 +1,3097 @@
+# Query features, part F: coverage of sort comparators, mixed-type sorts, scoped sorts, index sorts,
+# vector partition merging, scoreDetails explanations and explain plans.
+#
+# Line comments of the form `path:line` are relative to src/main/java/com/xgen/mongot/ at the pinned
+# commit. Every fixture is defined in this file; the shapes follow 07a, 07c and 09. Sort values
+# follow the BsonConverter of each sort field: missing values are MinKey with noData lowest and
+# MaxKey with noData highest (index/query/sort/NullEmptySortPosition.java:11-14,
+# index/lucene/query/sort/comparator/BsonConverter.java:58-62), int64 fields give int64 values,
+# double-represented numbers give doubles, dates give dates, uuid fields give binary subtype 4
+# (util/BsonUtils.java:52-53) and objectId fields give ObjectIds (util/BsonUtils.java:55-56). Ties
+# are broken by an explicit second sort key on the unique field `n`, except where the scenario says
+# otherwise.
+area: query
+description: >
+  Sort pruning, paging and searchAfter fallbacks on int64, date and token sorts; uuid, objectId,
+  boolean and null-only sorts; sortBetaV1; embeddedDocument-scoped sorts of every type; index
+  sorts; mixed-type sorts with full queues, paging, searchBefore, thresholds and NaN; vector
+  partition merging by _id; scoreDetails through the explain wrappers; and explain plans.
+scenarios:
+
+  # ---------------------------------------------------------------------------------------------
+  # Sort pruning on int64 and date sorts (MongotNumericComparator, MqlLongComparator)
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.sort-prune.int64-asc
+    title: An ascending int64 sort with a hit threshold below the batch keeps the missing value and Long.MIN_VALUE in front
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/MongotNumericComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/MqlLongComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneOperatorSearchManager.java
+    tags: []
+    setup: &sp_setup
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.sp
+            uuid: "c0ffee07-f000-4000-8000-000000000001"
+            # Listed from the largest value down, so in an ascending sort each newly collected
+            # document replaces the bottom of the queue.
+            docs:
+              - { _id: 1, n: 1, l: { $numberLong: "9223372036854775807" }, d: { $date: { $numberLong: "1704067200000" } }, t: j }
+              - { _id: 2, n: 2, l: { $numberLong: "50" }, d: { $date: { $numberLong: "1672531200000" } }, t: h }
+              - { _id: 3, n: 3, l: { $numberLong: "40" }, d: { $date: { $numberLong: "1640995200000" } }, t: g }
+              - { _id: 4, n: 4, l: { $numberLong: "30" }, d: { $date: { $numberLong: "1609459200000" } }, t: f }
+              - { _id: 5, n: 5, l: { $numberLong: "20" }, d: { $date: { $numberLong: "1577836800000" } }, t: e }
+              - { _id: 6, n: 6, l: { $numberLong: "10" }, d: { $date: { $numberLong: "1546300800000" } }, t: d }
+              - { _id: 7, n: 7, l: { $numberLong: "0" }, d: { $date: { $numberLong: "0" } }, t: c }
+              - { _id: 8, n: 8, l: { $numberLong: "-10" }, d: { $date: { $numberLong: "-86400000" } }, t: b }
+              - { _id: 9, n: 9, l: { $numberLong: "-9223372036854775808" }, d: { $date: { $numberLong: "-2208988800000" } }, t: a }
+              - { _id: 10, n: 10 }
+      indexes:
+        - ns: test.sp
+          name: default
+          type: search
+          definition:
+            mappings:
+              dynamic: false
+              fields:
+                n: { type: number }
+                l: { type: number, representation: int64 }
+                d: { type: date }
+                t: { type: token }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: &sp_env { search: sp, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000001" } }
+            cursorOptions: { batchSize: 2 }
+            query: { exists: { path: n }, sort: { l: 1 }, count: { type: lowerBound, threshold: 1 } }
+        expect:
+          # index/lucene/LuceneOperatorSearchManager.java:36-43 the hits threshold is the count
+          # threshold (1), and Lucene raises it to the batch size (2), so the comparator is told the
+          # threshold is reached during the first search and starts pruning.
+          # MqlLongComparator.java:185-198 shifts the pruning when the bottom equals the missing
+          # sentinel Long.MIN_VALUE; _id 9 holds that value for real, _id 10 is missing. The count
+          # is bounded as in query.count.lower-bound-above-threshold (07a).
+          reply:
+            cursor:
+              id: { $$ne: { $numberLong: "0" } }
+              ns: test.sp
+              nextBatch:
+                - { _id: 10, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } } }
+                - { _id: 9, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "-9223372036854775808" } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$gte: { $numberLong: "2" }, $$lte: { $numberLong: "10" } } } } }
+            ok: 1
+        capture: { cid: reply.cursor.id }
+      - client:
+          stream: s1
+          method: search
+          send: { getMore: { $$ref: cid }, $db: test, collection: sp, cursorOptions: { batchSize: 20 } }
+        expect:
+          # index/lucene/AbstractLuceneSearchManager.java:36-40 the getMore searches after the last
+          # FieldDoc, so the comparator's top value is the second document's sort value. 8 results
+          # are fewer than the batch size of 20, so the cursor is exhausted.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sp
+              nextBatch:
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "-10" } } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "0" } } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "10" } } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "20" } } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "30" } } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "40" } } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "50" } } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "9223372036854775807" } } }
+            ok: 1
+
+  - id: query.sort-prune.int64-desc
+    title: A descending int64 sort with a hit threshold keeps Long.MAX_VALUE first and the missing value last
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/MongotNumericComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/MqlLongComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneOperatorSearchManager.java
+    tags: []
+    setup: *sp_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *sp_env
+            cursorOptions: { batchSize: 2 }
+            query: { exists: { path: n }, sort: { l: -1 }, count: { type: lowerBound, threshold: 1 } }
+        expect:
+          # index/lucene/LuceneOperatorSearchManager.java:36-43 the hits threshold is the count
+          # threshold (1), and Lucene raises it to the batch size (2), so the comparator is told the
+          # threshold is reached during the first search and starts pruning.
+          # MqlLongComparator.java:202-208 uses GREATER_THAN while the bottom is missing, so
+          # Long.MIN_VALUE is not dropped. The count is bounded as in
+          # query.count.lower-bound-above-threshold (07a).
+          reply:
+            cursor:
+              id: { $$ne: { $numberLong: "0" } }
+              ns: test.sp
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "9223372036854775807" } } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "50" } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$gte: { $numberLong: "2" }, $$lte: { $numberLong: "10" } } } } }
+            ok: 1
+        capture: { cid: reply.cursor.id }
+      - client:
+          stream: s1
+          method: search
+          send: { getMore: { $$ref: cid }, $db: test, collection: sp, cursorOptions: { batchSize: 20 } }
+        expect:
+          # index/lucene/AbstractLuceneSearchManager.java:36-40 the getMore searches after the last
+          # FieldDoc, so the comparator's top value is the second document's sort value. 8 results
+          # are fewer than the batch size of 20, so the cursor is exhausted.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sp
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "40" } } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "30" } } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "20" } } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "10" } } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "0" } } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "-10" } } }
+                - { _id: 9, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "-9223372036854775808" } } }
+                - { _id: 10, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } } }
+            ok: 1
+
+  - id: query.sort-prune.int64-asc-nodata-highest
+    title: An ascending int64 sort with noData highest puts the missing value last as MaxKey
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/MongotNumericComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/MqlLongComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneOperatorSearchManager.java
+    tags: []
+    setup: *sp_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *sp_env
+            cursorOptions: { batchSize: 2 }
+            query: { exists: { path: n }, sort: { l: { order: 1, noData: highest } }, count: { type: lowerBound, threshold: 1 } }
+        expect:
+          # index/lucene/LuceneOperatorSearchManager.java:36-43 the hits threshold is the count
+          # threshold (1), and Lucene raises it to the batch size (2), so the comparator is told the
+          # threshold is reached during the first search and starts pruning.
+          # MqlLongComparator.java:56-59 the missing sentinel is Long.MAX_VALUE; :209-215 keeps
+          # documents holding Long.MAX_VALUE competitive. The count is bounded as in
+          # query.count.lower-bound-above-threshold (07a).
+          reply:
+            cursor:
+              id: { $$ne: { $numberLong: "0" } }
+              ns: test.sp
+              nextBatch:
+                - { _id: 9, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "-9223372036854775808" } } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "-10" } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$gte: { $numberLong: "2" }, $$lte: { $numberLong: "10" } } } } }
+            ok: 1
+        capture: { cid: reply.cursor.id }
+      - client:
+          stream: s1
+          method: search
+          send: { getMore: { $$ref: cid }, $db: test, collection: sp, cursorOptions: { batchSize: 20 } }
+        expect:
+          # index/lucene/AbstractLuceneSearchManager.java:36-40 the getMore searches after the last
+          # FieldDoc, so the comparator's top value is the second document's sort value. 8 results
+          # are fewer than the batch size of 20, so the cursor is exhausted.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sp
+              nextBatch:
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "0" } } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "10" } } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "20" } } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "30" } } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "40" } } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "50" } } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "9223372036854775807" } } }
+                - { _id: 10, $searchScore: 1.0, $searchSortValues: { _0: { $maxKey: 1 } } }
+            ok: 1
+
+  - id: query.sort-prune.int64-desc-nodata-highest
+    title: A descending int64 sort with noData highest puts the missing value first as MaxKey
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/MongotNumericComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/MqlLongComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneOperatorSearchManager.java
+    tags: []
+    setup: *sp_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *sp_env
+            cursorOptions: { batchSize: 2 }
+            query: { exists: { path: n }, sort: { l: { order: -1, noData: highest } }, count: { type: lowerBound, threshold: 1 } }
+        expect:
+          # index/lucene/LuceneOperatorSearchManager.java:36-43 the hits threshold is the count
+          # threshold (1), and Lucene raises it to the batch size (2), so the comparator is told the
+          # threshold is reached during the first search and starts pruning.
+          # MqlLongComparator.java:174-180 null compares above every value with HIGHEST. The count
+          # is bounded as in query.count.lower-bound-above-threshold (07a).
+          reply:
+            cursor:
+              id: { $$ne: { $numberLong: "0" } }
+              ns: test.sp
+              nextBatch:
+                - { _id: 10, $searchScore: 1.0, $searchSortValues: { _0: { $maxKey: 1 } } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "9223372036854775807" } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$gte: { $numberLong: "2" }, $$lte: { $numberLong: "10" } } } } }
+            ok: 1
+        capture: { cid: reply.cursor.id }
+      - client:
+          stream: s1
+          method: search
+          send: { getMore: { $$ref: cid }, $db: test, collection: sp, cursorOptions: { batchSize: 20 } }
+        expect:
+          # index/lucene/AbstractLuceneSearchManager.java:36-40 the getMore searches after the last
+          # FieldDoc, so the comparator's top value is the second document's sort value. 8 results
+          # are fewer than the batch size of 20, so the cursor is exhausted.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sp
+              nextBatch:
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "50" } } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "40" } } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "30" } } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "20" } } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "10" } } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "0" } } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "-10" } } }
+                - { _id: 9, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "-9223372036854775808" } } }
+            ok: 1
+
+  - id: query.sort-prune.date-asc
+    title: An ascending date sort with a hit threshold returns the same order as without pruning
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/MongotNumericComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/MqlLongComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneOperatorSearchManager.java
+    tags: []
+    setup: *sp_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *sp_env
+            cursorOptions: { batchSize: 2 }
+            query: { exists: { path: n }, sort: { d: 1 }, count: { type: lowerBound, threshold: 1 } }
+        expect:
+          # index/lucene/LuceneOperatorSearchManager.java:36-43 the hits threshold is the count
+          # threshold (1), and Lucene raises it to the batch size (2), so the comparator is told the
+          # threshold is reached during the first search and starts pruning. MongotNumericComparator
+          # updates the competitive iterator once the threshold is reached; the order must not
+          # change. The count is bounded as in query.count.lower-bound-above-threshold (07a).
+          reply:
+            cursor:
+              id: { $$ne: { $numberLong: "0" } }
+              ns: test.sp
+              nextBatch:
+                - { _id: 10, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } } }
+                - { _id: 9, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "-2208988800000" } } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$gte: { $numberLong: "2" }, $$lte: { $numberLong: "10" } } } } }
+            ok: 1
+        capture: { cid: reply.cursor.id }
+      - client:
+          stream: s1
+          method: search
+          send: { getMore: { $$ref: cid }, $db: test, collection: sp, cursorOptions: { batchSize: 20 } }
+        expect:
+          # index/lucene/AbstractLuceneSearchManager.java:36-40 the getMore searches after the last
+          # FieldDoc, so the comparator's top value is the second document's sort value. 8 results
+          # are fewer than the batch size of 20, so the cursor is exhausted.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sp
+              nextBatch:
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "-86400000" } } } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "0" } } } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1546300800000" } } } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1577836800000" } } } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1609459200000" } } } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1640995200000" } } } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1672531200000" } } } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1704067200000" } } } }
+            ok: 1
+
+  - id: query.sort-prune.date-desc
+    title: A descending date sort with a hit threshold returns the same order as without pruning
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/MongotNumericComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/MqlLongComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneOperatorSearchManager.java
+    tags: []
+    setup: *sp_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *sp_env
+            cursorOptions: { batchSize: 2 }
+            query: { exists: { path: n }, sort: { d: -1 }, count: { type: lowerBound, threshold: 1 } }
+        expect:
+          # index/lucene/LuceneOperatorSearchManager.java:36-43 the hits threshold is the count
+          # threshold (1), and Lucene raises it to the batch size (2), so the comparator is told the
+          # threshold is reached during the first search and starts pruning. Pre-epoch dates (_id 8,
+          # 9) are negative longs and must not be pruned. The count is bounded as in
+          # query.count.lower-bound-above-threshold (07a).
+          reply:
+            cursor:
+              id: { $$ne: { $numberLong: "0" } }
+              ns: test.sp
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1704067200000" } } } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1672531200000" } } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$gte: { $numberLong: "2" }, $$lte: { $numberLong: "10" } } } } }
+            ok: 1
+        capture: { cid: reply.cursor.id }
+      - client:
+          stream: s1
+          method: search
+          send: { getMore: { $$ref: cid }, $db: test, collection: sp, cursorOptions: { batchSize: 20 } }
+        expect:
+          # index/lucene/AbstractLuceneSearchManager.java:36-40 the getMore searches after the last
+          # FieldDoc, so the comparator's top value is the second document's sort value. 8 results
+          # are fewer than the batch size of 20, so the cursor is exhausted.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sp
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1640995200000" } } } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1609459200000" } } } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1577836800000" } } } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1546300800000" } } } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "0" } } } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "-86400000" } } } }
+                - { _id: 9, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "-2208988800000" } } } }
+                - { _id: 10, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } } }
+            ok: 1
+
+  - id: query.sort-prune.int64-two-keys
+    title: A two-key sort led by an int64 field with a hit threshold returns the same order and both sort values
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/MqlLongComparator.java
+      - src/main/java/com/xgen/mongot/index/query/sort/SortSpec.java
+    tags: []
+    setup: *sp_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *sp_env, cursorOptions: { batchSize: 2 }, query: { exists: { path: n }, sort: { l: 1, n: 1 }, count: { type: lowerBound, threshold: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $$ne: { $numberLong: "0" } }
+              ns: test.sp
+              nextBatch:
+                - { _id: 10, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 10.0 } }
+                - { _id: 9, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "-9223372036854775808" }, _1: 9.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$gte: { $numberLong: "2" }, $$lte: { $numberLong: "10" } } } } }
+            ok: 1
+        capture: { cid: reply.cursor.id }
+      - client:
+          stream: s1
+          method: search
+          send: { getMore: { $$ref: cid }, $db: test, collection: sp, cursorOptions: { batchSize: 20 } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sp
+              nextBatch:
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "-10" }, _1: 8.0 } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "0" }, _1: 7.0 } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "10" }, _1: 6.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "20" }, _1: 5.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "30" }, _1: 4.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "40" }, _1: 3.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "50" }, _1: 2.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "9223372036854775807" }, _1: 1.0 } }
+            ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # noData highest on single-type date and token fields
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.sort-nodata.date-desc-highest
+    title: A descending date sort with noData highest puts the document without a date first, with MaxKey
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/MqlLongComparator.java
+      - src/main/java/com/xgen/mongot/index/query/sort/NullEmptySortPosition.java
+    tags: []
+    setup: *sp_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *sp_env, query: { exists: { path: n }, sort: { d: { order: -1, noData: highest } } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sp
+              nextBatch:   # index/lucene/query/sort/comparator/MqlLongComparator.java:174-180 missing is above every date with HIGHEST
+                - { _id: 10, $searchScore: 1.0, $searchSortValues: { _0: { $maxKey: 1 } } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1704067200000" } } } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1672531200000" } } } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1640995200000" } } } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1609459200000" } } } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1577836800000" } } } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1546300800000" } } } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "0" } } } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "-86400000" } } } }
+                - { _id: 9, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "-2208988800000" } } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "10" } } } }
+            ok: 1
+
+  - id: query.sort-nodata.token-asc-highest
+    title: An ascending token sort with noData highest puts the document without a token last, with MaxKey
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/MqlSortedSetSortField.java
+      - src/main/java/com/xgen/mongot/index/query/sort/NullEmptySortPosition.java
+    tags: []
+    setup: *sp_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *sp_env, query: { exists: { path: n }, sort: { t: { order: 1, noData: highest } } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sp
+              nextBatch:   # index/lucene/query/sort/MqlSortedSetSortField.java:83-89 STRING_LAST and MaxKey for HIGHEST
+                - { _id: 9, $searchScore: 1.0, $searchSortValues: { _0: a } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: b } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: c } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: d } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: e } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: f } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: g } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: h } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: j } }
+                - { _id: 10, $searchScore: 1.0, $searchSortValues: { _0: { $maxKey: 1 } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "10" } } } }
+            ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # searchAfter on int64, date and token sorts: optimized sort and the MqlMixedSort fallback
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.sort-page.token-search-after
+    title: searchAfter on a token sort pages the same way from a token with a value and from a token of a missing value
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/MqlSortedSetSortField.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/MqlMixedSort.java
+    tags: []
+    setup: *sp_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *sp_env, cursorOptions: { requiresSearchSequenceToken: true }, query: { equals: { path: n, value: 5 }, sort: { t: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sp
+              nextBatch:
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: e }, $searchSequenceToken: { $$type: string } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+        capture: { tok5: reply.cursor.nextBatch.0.$searchSequenceToken }
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *sp_env, query: { exists: { path: n }, sort: { t: 1 }, searchAfter: { $$ref: tok5 } } }
+        expect:
+          # index/lucene/query/sort/LuceneSortFactory.java:396 the token value has the field's own
+          # type, so the optimized MqlSortedSetSortField is kept and Lucene starts after it.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sp
+              nextBatch:
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: f } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: g } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: h } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: j } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$type: long } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *sp_env, cursorOptions: { requiresSearchSequenceToken: true }, query: { equals: { path: n, value: 10 }, sort: { t: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sp
+              nextBatch:
+                - { _id: 10, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } }, $searchSequenceToken: { $$type: string } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+        capture: { tok10: reply.cursor.nextBatch.0.$searchSequenceToken }
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *sp_env, query: { exists: { path: n }, sort: { t: 1 }, searchAfter: { $$ref: tok10 } } }
+        expect:
+          # The token's value is MinKey, not the field's type, so LuceneSortFactory.java:396 returns
+          # empty and :313 falls back to MqlMixedSort. Every present value is in a higher bracket
+          # than MinKey (index/lucene/query/sort/mixed/SortUtil.java:62-77), and _id 10 is the only
+          # missing document, so the page is every other document in order.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sp
+              nextBatch:
+                - { _id: 9, $searchScore: 1.0, $searchSortValues: { _0: a } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: b } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: c } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: d } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: e } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: f } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: g } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: h } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: j } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$type: long } } } }
+            ok: 1
+
+  - id: query.sort-page.date-search-after
+    title: searchAfter on a date sort pages the same way from a token with a value and from a token of a missing value
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/MqlDateSort.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/MqlMixedSort.java
+    tags: []
+    setup: *sp_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *sp_env, cursorOptions: { requiresSearchSequenceToken: true }, query: { equals: { path: n, value: 5 }, sort: { d: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sp
+              nextBatch:
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1577836800000" } } }, $searchSequenceToken: { $$type: string } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+        capture: { tok5: reply.cursor.nextBatch.0.$searchSequenceToken }
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *sp_env, query: { exists: { path: n }, sort: { d: 1 }, searchAfter: { $$ref: tok5 } } }
+        expect:
+          # index/lucene/query/sort/LuceneSortFactory.java:403 the token value has the field's own
+          # type, so the optimized MqlDateSort is kept and Lucene starts after it.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sp
+              nextBatch:
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1609459200000" } } } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1640995200000" } } } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1672531200000" } } } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1704067200000" } } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$type: long } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *sp_env, cursorOptions: { requiresSearchSequenceToken: true }, query: { equals: { path: n, value: 10 }, sort: { d: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sp
+              nextBatch:
+                - { _id: 10, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } }, $searchSequenceToken: { $$type: string } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+        capture: { tok10: reply.cursor.nextBatch.0.$searchSequenceToken }
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *sp_env, query: { exists: { path: n }, sort: { d: 1 }, searchAfter: { $$ref: tok10 } } }
+        expect:
+          # The token's value is MinKey, not the field's type, so LuceneSortFactory.java:403 returns
+          # empty and :313 falls back to MqlMixedSort. Every present value is in a higher bracket
+          # than MinKey (index/lucene/query/sort/mixed/SortUtil.java:62-77), and _id 10 is the only
+          # missing document, so the page is every other document in order.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sp
+              nextBatch:
+                - { _id: 9, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "-2208988800000" } } } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "-86400000" } } } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "0" } } } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1546300800000" } } } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1577836800000" } } } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1609459200000" } } } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1640995200000" } } } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1672531200000" } } } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1704067200000" } } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$type: long } } } }
+            ok: 1
+
+  - id: query.sort-page.int64-search-after
+    title: searchAfter on a int64 sort pages the same way from a token with a value and from a token of a missing value
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/MqlLongSort.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/MqlMixedSort.java
+    tags: []
+    setup: *sp_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *sp_env, cursorOptions: { requiresSearchSequenceToken: true }, query: { equals: { path: n, value: 5 }, sort: { l: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sp
+              nextBatch:
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "20" } }, $searchSequenceToken: { $$type: string } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+        capture: { tok5: reply.cursor.nextBatch.0.$searchSequenceToken }
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *sp_env, query: { exists: { path: n }, sort: { l: 1 }, searchAfter: { $$ref: tok5 } } }
+        expect:
+          # index/lucene/query/sort/LuceneSortFactory.java:427 the token value has the field's own
+          # type, so the optimized MqlLongSort is kept and Lucene starts after it.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sp
+              nextBatch:
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "30" } } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "40" } } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "50" } } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "9223372036854775807" } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$type: long } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *sp_env, cursorOptions: { requiresSearchSequenceToken: true }, query: { equals: { path: n, value: 10 }, sort: { l: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sp
+              nextBatch:
+                - { _id: 10, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } }, $searchSequenceToken: { $$type: string } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+        capture: { tok10: reply.cursor.nextBatch.0.$searchSequenceToken }
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *sp_env, query: { exists: { path: n }, sort: { l: 1 }, searchAfter: { $$ref: tok10 } } }
+        expect:
+          # The token's value is MinKey, not the field's type, so LuceneSortFactory.java:427 returns
+          # empty and :313 falls back to MqlMixedSort. Every present value is in a higher bracket
+          # than MinKey (index/lucene/query/sort/mixed/SortUtil.java:62-77), and _id 10 is the only
+          # missing document, so the page is every other document in order.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sp
+              nextBatch:
+                - { _id: 9, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "-9223372036854775808" } } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "-10" } } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "0" } } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "10" } } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "20" } } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "30" } } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "40" } } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "50" } } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "9223372036854775807" } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$type: long } } } }
+            ok: 1
+
+  - id: query.sort-page.date-getmore-after-missing
+    title: A getMore after a batch that ends on documents without the date continues with the dated documents
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/AbstractLuceneSearchManager.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/BsonConverter.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/MongotNumericComparator.java
+    tags: []
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.pg
+            uuid: "c0ffee07-f000-4000-8000-000000000002"
+            docs:
+              - { _id: 1, n: 1, d: { $date: { $numberLong: "1577836800000" } } }
+              - { _id: 2, n: 2, d: { $date: { $numberLong: "1609459200000" } } }
+              - { _id: 3, n: 3, d: { $date: { $numberLong: "1546300800000" } } }
+              - { _id: 4, n: 4 }
+              - { _id: 5, n: 5 }
+              - { _id: 6, n: 6 }
+      indexes:
+        - { ns: test.pg, name: default, type: search, definition: { mappings: { dynamic: false, fields: { n: { type: number }, d: { type: date } } } } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { search: pg, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000002" }, cursorOptions: { batchSize: 3 }, query: { exists: { path: n }, sort: { d: 1 } } }
+        expect:
+          # The three documents without d tie on the missing value, and the batch holds exactly
+          # those three; their relative order is Lucene doc order, so the batch is unordered.
+          reply:
+            cursor:
+              id: { $$ne: { $numberLong: "0" } }
+              ns: test.pg
+              nextBatch:
+                $$unordered:
+                  - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } } }
+                  - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } } }
+                  - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "6" } } } }
+            ok: 1
+        capture: { cid: reply.cursor.id }
+      - client:
+          stream: s1
+          method: search
+          send: { getMore: { $$ref: cid }, $db: test, collection: pg, cursorOptions: { batchSize: 10 } }
+        expect:
+          # The last FieldDoc's value is MinKey, which decodes to the missing value
+          # (index/lucene/query/sort/comparator/BsonConverter.java:42-43), so the search continues
+          # after the missing documents.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.pg
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1546300800000" } } } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1577836800000" } } } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1609459200000" } } } }
+            ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # Sorts on uuid, objectId, boolean and null-only fields
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.sort-types.uuid-asc
+    title: A uuid field sorts by its value and returns binary subtype 4 sort values
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/MqlSortedSetSortField.java
+    tags: []
+    setup: &ut_setup
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.ut
+            uuid: "c0ffee07-f000-4000-8000-000000000003"
+            docs:
+              - { _id: 1, n: 1, u: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAw==", subType: "04" } }, o: { $oid: "65a000000000000000000002" }, b: true, z: null }
+              - { _id: 2, n: 2, u: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAQ==", subType: "04" } }, o: { $oid: "65a000000000000000000003" }, b: false, z: null }
+              - { _id: 3, n: 3, u: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAg==", subType: "04" } }, o: { $oid: "65a000000000000000000001" }, b: true }
+              - { _id: 4, n: 4 }
+      indexes:
+        - ns: test.ut
+          name: default
+          type: search
+          definition:
+            mappings:
+              dynamic: false
+              fields:
+                n: { type: number }
+                u: { type: uuid }
+                o: { type: objectId }
+                b: { type: boolean }
+                z: { type: token }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: &ut_env { search: ut, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000003" } }
+            query: { exists: { path: n }, sort: { u: 1 } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.ut
+              nextBatch:   # index/lucene/query/sort/LuceneSortFactory.java:89 validates uuid, :438-445 uuidSort
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAQ==", subType: "04" } } } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAg==", subType: "04" } } } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAw==", subType: "04" } } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+
+  - id: query.sort-types.objectid-desc
+    title: An objectId field sorts descending by its bytes and returns ObjectId sort values
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/MqlSortedSetSortField.java
+    tags: []
+    setup: *ut_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *ut_env, query: { exists: { path: n }, sort: { o: -1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.ut
+              nextBatch:   # index/lucene/query/sort/LuceneSortFactory.java:95 validates objectId, :451-457 objectIdSort
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $oid: "65a000000000000000000003" } } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $oid: "65a000000000000000000002" } } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $oid: "65a000000000000000000001" } } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+
+  - id: query.sort-types.boolean-values
+    title: A boolean sort returns false and true as BSON booleans, with missing first
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/MqlSortedSetSortField.java
+    tags: []
+    setup: *ut_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *ut_env, query: { exists: { path: n }, sort: { b: 1, n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.ut
+              nextBatch:   # index/lucene/query/sort/MqlSortedSetSortField.java:177-180 encodes BsonBoolean
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 4.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: false, _1: 2.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: true, _1: 1.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: true, _1: 3.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+
+  - id: query.sort-types.null-only-field
+    title: A field that holds only nulls sorts through MqlMixedSort, and null and missing both sort as MinKey
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/MixedNullLeafComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/document/single/LuceneSearchIndexFieldValueHandler.java
+    tags: []
+    setup: *ut_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *ut_env, query: { exists: { path: n }, sort: { z: -1, n: 1 } } }
+        expect:
+          # The null values are indexed as the NULL type
+          # (LuceneSearchIndexFieldValueHandler.java:346-351), so z's only sortable type is NULL and
+          # LuceneSortFactory.java:447-449 uses MqlMixedSort. Null shares the missing bracket
+          # (index/lucene/query/sort/mixed/SortUtil.java:66), and its sort value is the missing
+          # value (MixedNullLeafComparator.java:46-49), so n decides.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.ut
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 2.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 4.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+
+  - id: query.sort-types.uuid-search-after
+    title: searchAfter on a uuid sort pages after the token, and a token of another type falls back to the mixed sort
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/CompositeLeafComparator.java
+    tags: []
+    setup: *ut_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *ut_env, cursorOptions: { requiresSearchSequenceToken: true }, query: { equals: { path: n, value: 2 }, sort: { u: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.ut
+              nextBatch:
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAQ==", subType: "04" } } }, $searchSequenceToken: { $$type: string } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+        capture: { tokU: reply.cursor.nextBatch.0.$searchSequenceToken }
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *ut_env, query: { exists: { path: n }, sort: { u: 1 }, searchAfter: { $$ref: tokU } } }
+        expect:
+          # index/lucene/query/sort/LuceneSortFactory.java:439-444 a subtype 4 binary keeps
+          # uuidSort.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.ut
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAg==", subType: "04" } } } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAw==", subType: "04" } } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$type: long } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *ut_env, cursorOptions: { requiresSearchSequenceToken: true }, query: { equals: { path: n, value: 2 }, sort: { n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.ut
+              nextBatch:
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 }, $searchSequenceToken: { $$type: string } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+        capture: { tokN: reply.cursor.nextBatch.0.$searchSequenceToken }
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *ut_env, query: { exists: { path: n }, sort: { o: -1 }, searchAfter: { $$ref: tokN } } }
+        expect:
+          # Same fallback for objectId (LuceneSortFactory.java:452-456). Descending, only values in
+          # a lower bracket than number come after the top: the missing _id 4.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.ut
+              nextBatch:
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$type: long } } } }
+            ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # sortBetaV1 on the beta sortable types
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.sort-beta.date-number-string
+    title: sortBetaV1 sorts sortableDateBetaV1, sortableNumberBetaV1 and sortableStringBetaV1 fields
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/MqlDateSort.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/MqlDoubleSort.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/MqlSortedSetSortField.java
+      - src/main/java/com/xgen/mongot/index/lucene/document/single/IndexableFieldFactory.java
+    tags: []
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.beta
+            uuid: "c0ffee07-f000-4000-8000-000000000004"
+            docs:
+              - { _id: 1, n: 1, sd: { $date: { $numberLong: "1609459200000" } }, sn: 3.5, ss: "b" }
+              - { _id: 2, n: 2, sd: { $date: { $numberLong: "1546300800000" } }, sn: 10, ss: "c" }
+              - { _id: 3, n: 3, sd: { $date: { $numberLong: "1577836800000" } }, sn: -1, ss: "a" }
+      indexes:
+        - ns: test.beta
+          name: default
+          type: search
+          definition:
+            mappings:
+              dynamic: false
+              fields:
+                n: { type: number }
+                sd: { type: sortableDateBetaV1 }
+                sn: { type: sortableNumberBetaV1 }
+                ss: { type: sortableStringBetaV1 }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { search: beta, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000004" }, query: { exists: { path: n }, sortBetaV1: { sd: -1 } } }
+        expect:
+          # Only the GA sort returns $searchSortValues:
+          # index/lucene/LuceneSearchIndexReader.java:1580 passes isGaSort = sortSpec instanceof
+          # Sort, and LuceneSearchBatchProducer.java:147-150 uses the no-op sort values provider
+          # otherwise.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.beta
+              nextBatch:   # index/lucene/query/sort/LuceneSortFactory.java:113 validateBeta, :470-480 MqlDateSort without pruning
+                - { _id: 1, $searchScore: 1.0 }
+                - { _id: 3, $searchScore: 1.0 }
+                - { _id: 2, $searchScore: 1.0 }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { search: beta, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000004" }, query: { exists: { path: n }, sortBetaV1: { sn: 1 } } }
+        expect:
+          # index/lucene/document/single/IndexableFieldFactory.java:903-911 integers and doubles are
+          # both indexed as MQL-sortable doubles and sort by value.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.beta
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0 }
+                - { _id: 1, $searchScore: 1.0 }
+                - { _id: 2, $searchScore: 1.0 }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { search: beta, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000004" }, query: { exists: { path: n }, sortBetaV1: { ss: -1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.beta
+              nextBatch:   # index/lucene/query/sort/LuceneSortFactory.java:492-500 stringSort on SORTABLE_STRING_BETA_V1
+                - { _id: 2, $searchScore: 1.0 }
+                - { _id: 1, $searchScore: 1.0 }
+                - { _id: 3, $searchScore: 1.0 }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # embeddedDocument-scoped sorts of every sortable type
+  # ---------------------------------------------------------------------------------------------
+  # Fixture test.so. With the scope operator exists items.sku: _id 1 has two matching children, _id
+  # 2 one, _id 3 none (empty array), _id 4 one that has no sort field (and q: null), and _id 5 one
+  # child without sku, which does not match. Ascending reduces with MIN and descending with MAX over
+  # the matching children (index/lucene/query/sort/comparator/
+  # BlockJoinReducedNumericDocValues.java:63-97); roots without a matching value sort as missing.
+
+  - id: query.sort-scoped.token
+    title: An embeddedDocument-scoped sort on a token child field uses MqlSortedSetSortField.scopedTokenSort and reduces over the matching children
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributor.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/MqlSortedSetSortField.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/BlockJoinReducedNumericDocValues.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/BlockJoinReducedSortedDocValues.java
+    tags: []
+    setup: &so_setup
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.so
+            uuid: "c0ffee07-f000-4000-8000-000000000005"
+            docs:
+              - { _id: 1, n: 1, items: [ { sku: "a", t: "b", q: { $numberLong: "2" }, qty: 3.5, when: { $date: { $numberLong: "1609459200000" } }, f: true, u: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAg==", subType: "04" } }, o: { $oid: "65a000000000000000000002" }, m: 1 }, { sku: "b", t: "a", q: { $numberLong: "7" }, qty: 1.5, when: { $date: { $numberLong: "1577836800000" } }, f: false, u: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAQ==", subType: "04" } }, o: { $oid: "65a000000000000000000001" }, m: "x" } ] }
+              - { _id: 2, n: 2, items: [ { sku: "a", t: "c", q: { $numberLong: "5" }, qty: 2.5, when: { $date: { $numberLong: "1640995200000" } }, f: true, u: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAw==", subType: "04" } }, o: { $oid: "65a000000000000000000003" }, m: 2 } ] }
+              - { _id: 3, n: 3, items: [] }
+              - { _id: 4, n: 4, items: [ { sku: "a", q: null } ] }
+              - { _id: 5, n: 5, items: [ { t: "0", q: { $numberLong: "-1" }, qty: -1.0, when: { $date: { $numberLong: "631152000000" } }, f: false, u: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAA==", subType: "04" } }, o: { $oid: "65a000000000000000000000" }, m: -5 } ] }
+      indexes:
+        - ns: test.so
+          name: default
+          type: search
+          definition:
+            mappings:
+              dynamic: false
+              fields:
+                n: { type: number }
+                items:
+                  type: embeddedDocuments
+                  dynamic: false
+                  fields:
+                    sku: { type: token }
+                    t: { type: token }
+                    q: { type: number, representation: int64 }
+                    qty: { type: number }
+                    when: { type: date }
+                    f: { type: boolean }
+                    u: { type: uuid }
+                    o: { type: objectId }
+                    m: [ { type: number }, { type: token } ]
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: &so_env { search: so, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000005" } }
+            query: { exists: { path: n }, sort: { items.t: { order: 1, embeddedDocument: { path: items, operator: { exists: { path: items.sku } } } }, n: 1 } }
+        expect:
+          # LuceneSearchQueryFactoryDistributor.java:646 builds
+          # MqlSortedSetSortField.scopedTokenSort.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.so
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 5.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: a, _1: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: c, _1: 2.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "5" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *so_env
+            query: { exists: { path: n }, sort: { items.t: { order: -1, embeddedDocument: { path: items, operator: { exists: { path: items.sku } } } }, n: 1 } }
+        expect:
+          # Missing values sort last descending with the default noData lowest.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.so
+              nextBatch:
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: c, _1: 2.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: b, _1: 1.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 5.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "5" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *so_env, query: { exists: { path: n }, sort: { items.t: { order: 1, embeddedDocument: { path: items, operator: { equals: { path: items.sku, value: "zzz" } } } }, n: 1 } } }
+        expect:
+          # No child matches the scope operator, so every root sorts as missing
+          # (index/lucene/query/sort/comparator/BlockJoinReducedSortedDocValues.java:48-77) and n
+          # decides.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.so
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 2.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 5.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "5" } } } }
+            ok: 1
+
+  - id: query.sort-scoped.int64
+    title: An embeddedDocument-scoped sort on an int64 child field uses EmbeddedScopedLongSort and reduces over the matching children
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributor.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/EmbeddedScopedLongSort.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/BlockJoinReducedNumericDocValues.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/BlockJoinReducedSortedDocValues.java
+    tags: []
+    setup: *so_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *so_env
+            query: { exists: { path: n }, sort: { items.q: { order: 1, embeddedDocument: { path: items, operator: { exists: { path: items.sku } } } }, n: 1 } }
+        expect:
+          # LuceneSearchQueryFactoryDistributor.java:643 builds EmbeddedScopedLongSort. _id 4's
+          # child has q: null, indexed as the NULL type; the single-type check allows NULL next to
+          # the int64 type (LuceneSearchQueryFactoryDistributor.java:608), and the root sorts as
+          # missing.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.so
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 5.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "2" }, _1: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "5" }, _1: 2.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "5" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *so_env
+            query: { exists: { path: n }, sort: { items.q: { order: -1, embeddedDocument: { path: items, operator: { exists: { path: items.sku } } } }, n: 1 } }
+        expect:
+          # Missing values sort last descending with the default noData lowest.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.so
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "7" }, _1: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "5" }, _1: 2.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 5.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "5" } } } }
+            ok: 1
+
+  - id: query.sort-scoped.double
+    title: An embeddedDocument-scoped sort on a double child field uses EmbeddedScopedDoubleSort and reduces over the matching children
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributor.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/EmbeddedScopedDoubleSort.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/BlockJoinReducedNumericDocValues.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/BlockJoinReducedSortedDocValues.java
+    tags: []
+    setup: *so_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *so_env
+            query: { exists: { path: n }, sort: { items.qty: { order: 1, embeddedDocument: { path: items, operator: { exists: { path: items.sku } } } }, n: 1 } }
+        expect:
+          # LuceneSearchQueryFactoryDistributor.java:644 builds EmbeddedScopedDoubleSort.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.so
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 5.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.5, _1: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.5, _1: 2.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "5" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *so_env
+            query: { exists: { path: n }, sort: { items.qty: { order: -1, embeddedDocument: { path: items, operator: { exists: { path: items.sku } } } }, n: 1 } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.so
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 3.5, _1: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.5, _1: 2.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 5.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "5" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *so_env, cursorOptions: { batchSize: 1 }, query: { exists: { path: n }, sort: { items.qty: { order: 1, embeddedDocument: { path: items, operator: { exists: { path: items.sku } } } }, n: 1 } } }
+        expect:
+          # A batch of one fills the queue at once; the getMore below rebuilds the scoped sort and
+          # searches after [MinKey, 3.0].
+          reply:
+            cursor:
+              id: { $$ne: { $numberLong: "0" } }
+              ns: test.so
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "5" } } } }
+            ok: 1
+        capture: { cid: reply.cursor.id }
+      - client:
+          stream: s1
+          method: search
+          send: { getMore: { $$ref: cid }, $db: test, collection: so, cursorOptions: { batchSize: 10 } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.so
+              nextBatch:
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 5.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.5, _1: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.5, _1: 2.0 } }
+            ok: 1
+
+  - id: query.sort-scoped.date
+    title: An embeddedDocument-scoped sort on a date child field uses EmbeddedScopedDateSort and reduces over the matching children
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributor.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/EmbeddedScopedDateSort.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/BlockJoinReducedNumericDocValues.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/BlockJoinReducedSortedDocValues.java
+    tags: []
+    setup: *so_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *so_env
+            query: { exists: { path: n }, sort: { items.when: { order: 1, embeddedDocument: { path: items, operator: { exists: { path: items.sku } } } }, n: 1 } }
+        expect:
+          # LuceneSearchQueryFactoryDistributor.java:645 builds EmbeddedScopedDateSort.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.so
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 5.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1577836800000" } }, _1: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1640995200000" } }, _1: 2.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "5" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *so_env
+            query: { exists: { path: n }, sort: { items.when: { order: -1, embeddedDocument: { path: items, operator: { exists: { path: items.sku } } } }, n: 1 } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.so
+              nextBatch:
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1640995200000" } }, _1: 2.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1609459200000" } }, _1: 1.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 5.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "5" } } } }
+            ok: 1
+
+  - id: query.sort-scoped.boolean
+    title: An embeddedDocument-scoped sort on a boolean child field uses MqlMixedSort.scoped and reduces over the matching children
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributor.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/MixedFieldComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/BlockJoinReducedNumericDocValues.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/BlockJoinReducedSortedDocValues.java
+    tags: []
+    setup: *so_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *so_env
+            query: { exists: { path: n }, sort: { items.f: { order: 1, embeddedDocument: { path: items, operator: { exists: { path: items.sku } } } }, n: 1 } }
+        expect:
+          # LuceneSearchQueryFactoryDistributor.java:570-575, :639 builds MqlMixedSort.scoped. _id
+          # 1's children hold true and false: false ascending, true descending.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.so
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 5.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: false, _1: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: true, _1: 2.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "5" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *so_env
+            query: { exists: { path: n }, sort: { items.f: { order: -1, embeddedDocument: { path: items, operator: { exists: { path: items.sku } } } }, n: 1 } }
+        expect:
+          # Descending, _id 1 and 2 both reduce to true; n breaks the tie.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.so
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: true, _1: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: true, _1: 2.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 5.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "5" } } } }
+            ok: 1
+
+  - id: query.sort-scoped.uuid
+    title: An embeddedDocument-scoped sort on an uuid child field uses MqlMixedSort.scoped and reduces over the matching children
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributor.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/MixedFieldComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/BlockJoinReducedNumericDocValues.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/BlockJoinReducedSortedDocValues.java
+    tags: []
+    setup: *so_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *so_env
+            query: { exists: { path: n }, sort: { items.u: { order: 1, embeddedDocument: { path: items, operator: { exists: { path: items.sku } } } }, n: 1 } }
+        expect:
+          # LuceneSearchQueryFactoryDistributor.java:570-575, :639 builds MqlMixedSort.scoped.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.so
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 5.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAQ==", subType: "04" } }, _1: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAw==", subType: "04" } }, _1: 2.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "5" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *so_env
+            query: { exists: { path: n }, sort: { items.u: { order: -1, embeddedDocument: { path: items, operator: { exists: { path: items.sku } } } }, n: 1 } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.so
+              nextBatch:
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAw==", subType: "04" } }, _1: 2.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAg==", subType: "04" } }, _1: 1.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 5.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "5" } } } }
+            ok: 1
+
+  - id: query.sort-scoped.objectid
+    title: An embeddedDocument-scoped sort on an objectId child field uses MqlMixedSort.scoped and reduces over the matching children
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributor.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/MixedFieldComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/BlockJoinReducedNumericDocValues.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/BlockJoinReducedSortedDocValues.java
+    tags: []
+    setup: *so_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *so_env
+            query: { exists: { path: n }, sort: { items.o: { order: 1, embeddedDocument: { path: items, operator: { exists: { path: items.sku } } } }, n: 1 } }
+        expect:
+          # LuceneSearchQueryFactoryDistributor.java:570-575, :639 builds MqlMixedSort.scoped.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.so
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 5.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $oid: "65a000000000000000000001" }, _1: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $oid: "65a000000000000000000003" }, _1: 2.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "5" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *so_env
+            query: { exists: { path: n }, sort: { items.o: { order: -1, embeddedDocument: { path: items, operator: { exists: { path: items.sku } } } }, n: 1 } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.so
+              nextBatch:
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $oid: "65a000000000000000000003" }, _1: 2.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $oid: "65a000000000000000000002" }, _1: 1.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 5.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "5" } } } }
+            ok: 1
+
+  - id: query.sort-scoped.multi-type
+    title: An embeddedDocument-scoped sort on a number-and-token child field uses MqlMixedSort.scoped and reduces over the matching children
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributor.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/CompositeLeafComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/BlockJoinReducedNumericDocValues.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/comparator/BlockJoinReducedSortedDocValues.java
+    tags: []
+    setup: *so_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *so_env
+            query: { exists: { path: n }, sort: { items.m: { order: 1, embeddedDocument: { path: items, operator: { exists: { path: items.sku } } } }, n: 1 } }
+        expect:
+          # LuceneSearchQueryFactoryDistributor.java:568-575, :639 builds MqlMixedSort.scoped.
+          # Ascending selects the lowest bracket: _id 1's children hold 1 and "x", so its key is
+          # 1.0.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.so
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 5.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0, _1: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0, _1: 2.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "5" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *so_env
+            query: { exists: { path: n }, sort: { items.m: { order: -1, embeddedDocument: { path: items, operator: { exists: { path: items.sku } } } }, n: 1 } }
+        expect:
+          # Descending selects the highest bracket: "x" (string, 60) beats 2.0 (number, 30).
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.so
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: x, _1: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0, _1: 2.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 5.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "5" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *so_env, query: { exists: { path: n }, sort: { items.m: { order: -1, embeddedDocument: { path: items, operator: { equals: { path: items.sku, value: "a" } } } }, n: 1 } } }
+        expect:
+          # Only children with sku a match, so _id 1's "x" child is ignored and its key is 1.0; _id
+          # 5's child has no sku and _id 4's has no m.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.so
+              nextBatch:
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0, _1: 2.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0, _1: 1.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 4.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 5.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "5" } } } }
+            ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # Sorted queries against an index with an index sort
+  # ---------------------------------------------------------------------------------------------
+  # usesIndexSort compares the query sort with the index sort field by field
+  # (index/lucene/query/sort/IndexSortUtils.java:44-56). Explain wraps each query sort field in
+  # ExplainSortField, whose equals delegates to the wrapped field
+  # (index/lucene/query/sort/common/ExplainSortField.java:81-102), and the sort fields built for a
+  # sorted index use the relaxed equals of MqlSortedNumericSortField.java:57-80 and
+  # MqlSortedSetSortField.java:102-124, so a matching sort compares equal to the index sort read
+  # back from the segment.
+
+  - id: query.sort-index.date-index-sort
+    title: On an index sorted by a date, matching, reversed, other-field, longer and score sorts return the plain sort order and report index sort use
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/IndexSortUtils.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/MqlNullnessSortField.java
+      - src/main/java/com/xgen/mongot/index/lucene/LuceneSearchBatchProducer.java
+    tags: []
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.isort
+            uuid: "c0ffee07-f000-4000-8000-000000000006"
+            docs:
+              - { _id: 1, n: 1, d: { $date: { $numberLong: "1609459200000" } }, t: b }
+              - { _id: 2, n: 2, d: { $date: { $numberLong: "1546300800000" } }, t: c }
+              - { _id: 3, n: 3 }
+              - { _id: 4, n: 4, d: { $date: { $numberLong: "1577836800000" } }, t: a }
+      indexes:
+        - ns: test.isort
+          name: default
+          type: search
+          definition:
+            mappings: { dynamic: false, fields: { n: { type: number }, d: { type: date }, t: { type: token } } }
+            sort: { d: 1 }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { search: isort, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000006" }, query: { exists: { path: n }, sort: { d: 1 } } }
+        expect:
+          # The matching sort is expanded with the $nullness field (LuceneSortFactory.java:270-285),
+          # which is stripped from $searchSortValues
+          # (index/lucene/LuceneSearchBatchProducer.java:675-690).
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.isort
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1546300800000" } } } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1577836800000" } } } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1609459200000" } } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { search: isort, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000006" }, explain: { verbosity: queryPlanner }, query: { exists: { path: n }, sort: { d: 1 } } }
+        expect:
+          reply:
+            # index/lucene/query/sort/LuceneSortFactory.java:223-228 sets usesIndexSort whenever the
+            # index has a sort; the other sort section keys are out of scope here.
+            explain: { $$partial: { collectors: { $$partial: { sort: { $$partial: { usesIndexSort: true } } } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { search: isort, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000006" }, query: { exists: { path: n }, sort: { d: -1 } } }
+        expect:
+          # Reversed: the expanded fields differ from the index sort in reverse.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.isort
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1609459200000" } } } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1577836800000" } } } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1546300800000" } } } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { search: isort, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000006" }, explain: { verbosity: queryPlanner }, query: { exists: { path: n }, sort: { d: -1 } } }
+        expect:
+          reply:
+            # index/lucene/query/sort/LuceneSortFactory.java:223-228 sets usesIndexSort whenever the
+            # index has a sort; the other sort section keys are out of scope here.
+            explain: { $$partial: { collectors: { $$partial: { sort: { $$partial: { usesIndexSort: false } } } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { search: isort, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000006" }, query: { exists: { path: n }, sort: { n: 1 } } }
+        expect:
+          # Another field: not aligned (IndexSortUtils.java:104-121), so not expanded and not a
+          # prefix.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.isort
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: 4.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { search: isort, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000006" }, explain: { verbosity: queryPlanner }, query: { exists: { path: n }, sort: { n: 1 } } }
+        expect:
+          reply:
+            # index/lucene/query/sort/LuceneSortFactory.java:223-228 sets usesIndexSort whenever the
+            # index has a sort; the other sort section keys are out of scope here.
+            explain: { $$partial: { collectors: { $$partial: { sort: { $$partial: { usesIndexSort: false } } } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { search: isort, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000006" }, query: { exists: { path: n }, sort: { d: 1, n: 1 } } }
+        expect:
+          # Longer than the index sort's value fields (IndexSortUtils.java:104-106), so not
+          # expanded; [d, n] is not a prefix of [$nullness, d] (:50-56).
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.isort
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1546300800000" } }, _1: 2.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1577836800000" } }, _1: 4.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1609459200000" } }, _1: 1.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { search: isort, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000006" }, explain: { verbosity: queryPlanner }, query: { exists: { path: n }, sort: { d: 1, n: 1 } } }
+        expect:
+          reply:
+            # index/lucene/query/sort/LuceneSortFactory.java:223-228 sets usesIndexSort whenever the
+            # index has a sort; the other sort section keys are out of scope here.
+            explain: { $$partial: { collectors: { $$partial: { sort: { $$partial: { usesIndexSort: false } } } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { search: isort, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000006" }, query: { exists: { path: n }, sort: { d: { $meta: searchScore }, n: 1 } } }
+        expect:
+          # A score sort is never expanded (LuceneSortFactory.java:130).
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.isort
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0, _1: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 1.0, _1: 2.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 1.0, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: 1.0, _1: 4.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { search: isort, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000006" }, explain: { verbosity: queryPlanner }, query: { exists: { path: n }, sort: { d: { $meta: searchScore }, n: 1 } } }
+        expect:
+          reply:
+            # index/lucene/query/sort/LuceneSortFactory.java:223-228 sets usesIndexSort whenever the
+            # index has a sort; the other sort section keys are out of scope here.
+            explain: { $$partial: { collectors: { $$partial: { sort: { $$partial: { usesIndexSort: false } } } } } }
+            ok: 1
+
+  - id: query.sort-index.token-index-sort
+    title: On an index sorted by a token, the matching sort uses the index sort and the reversed sort does not
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/LuceneSortFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/IndexSortUtils.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/MqlSortedSetSortField.java
+    tags: []
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.isort
+            uuid: "c0ffee07-f000-4000-8000-000000000006"
+            docs:
+              - { _id: 1, n: 1, d: { $date: { $numberLong: "1609459200000" } }, t: b }
+              - { _id: 2, n: 2, d: { $date: { $numberLong: "1546300800000" } }, t: c }
+              - { _id: 3, n: 3 }
+              - { _id: 4, n: 4, d: { $date: { $numberLong: "1577836800000" } }, t: a }
+      indexes:
+        - ns: test.isort
+          name: default
+          type: search
+          definition:
+            mappings: { dynamic: false, fields: { n: { type: number }, d: { type: date }, t: { type: token } } }
+            sort: { t: 1 }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { search: isort, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000006" }, query: { exists: { path: n }, sort: { t: 1 } } }
+        expect:
+          # A token sort needs no $nullness field
+          # (index/lucene/sort/LuceneIndexSortFactory.java:76-78).
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.isort
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: a } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: b } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: c } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { search: isort, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000006" }, explain: { verbosity: queryPlanner }, query: { exists: { path: n }, sort: { t: 1 } } }
+        expect:
+          reply:
+            # index/lucene/query/sort/LuceneSortFactory.java:223-228 sets usesIndexSort whenever the
+            # index has a sort; the other sort section keys are out of scope here.
+            explain: { $$partial: { collectors: { $$partial: { sort: { $$partial: { usesIndexSort: true } } } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { search: isort, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000006" }, query: { exists: { path: n }, sort: { t: -1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.isort
+              nextBatch:
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: c } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: b } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: a } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { search: isort, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000006" }, explain: { verbosity: queryPlanner }, query: { exists: { path: n }, sort: { t: -1 } } }
+        expect:
+          reply:
+            # index/lucene/query/sort/LuceneSortFactory.java:223-228 sets usesIndexSort whenever the
+            # index has a sort; the other sort section keys are out of scope here.
+            explain: { $$partial: { collectors: { $$partial: { sort: { $$partial: { usesIndexSort: false } } } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { search: isort, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000006" }, query: { exists: { path: n }, sort: { t: 1, n: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.isort
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 }, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: a, _1: 4.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: b, _1: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: c, _1: 2.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { search: isort, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000006" }, explain: { verbosity: queryPlanner }, query: { exists: { path: n }, sort: { t: 1, n: 1 } } }
+        expect:
+          reply:
+            # index/lucene/query/sort/LuceneSortFactory.java:223-228 sets usesIndexSort whenever the
+            # index has a sort; the other sort section keys are out of scope here.
+            explain: { $$partial: { collectors: { $$partial: { sort: { $$partial: { usesIndexSort: false } } } } } }
+            ok: 1
+
+  - id: query.sort-index.multi-type-asc
+    title: An index sorted ascending by a field of several types reaches READY and returns the bracket order, also after new documents
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/IndexSortValidator.java
+      - src/main/java/com/xgen/mongot/index/lucene/sort/LuceneIndexSortFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/MqlMixedIndexSorter.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/MqlMixedSort.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.mx6
+            uuid: "c0ffee07-f000-4000-8000-000000000007"
+            docs:
+              - { _id: 1, n: 1, v: 3 }
+              - { _id: 2, n: 2, v: "b" }
+              - { _id: 3, n: 3, v: { $date: { $numberLong: "1577836800000" } } }
+              - { _id: 4, n: 4 }
+              - { _id: 5, n: 5, v: -2.5 }
+      indexes:
+        - ns: test.mx6
+          name: default
+          type: search
+          definition:
+            mappings: { dynamic: false, fields: { n: { type: number }, v: [ { type: number }, { type: token }, { type: date } ] } }
+            sort: { v: 1 }
+    steps:
+      - mongod: { insert: { ns: test.mx6, docs: [ { _id: 6, n: 6, v: "a" }, { _id: 7, n: 7, v: { $date: { $numberLong: "1546300800000" } } } ] } }
+      - wait:
+          until:
+            client: { stream: w, method: search, send: { search: mx6, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000007" }, query: { exists: { path: n } } } }
+            expect: { reply: { cursor: { id: { $numberLong: "0" }, ns: test.mx6, nextBatch: { $$len: 7 } }, vars: { $$any: true }, ok: 1 } }
+          timeoutMs: 30000
+      - client:
+          stream: s1
+          method: search
+          send: { search: mx6, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000007" }, query: { exists: { path: n }, sort: { v: 1 } } }
+        expect:
+          # index/definition/IndexSortValidator.java:97-133 accepts number, token and date. With
+          # more than one type, index/lucene/sort/LuceneIndexSortFactory.java:93 installs
+          # MqlMixedSort as the index sort, whose IndexSorter (MqlMixedIndexSorter.java:57-74)
+          # orders every flushed segment. Brackets: missing 10, number 30, string 60, date 120
+          # (index/lucene/query/sort/mixed/SortUtil.java:62-82).
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.mx6
+              nextBatch:
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: -2.5 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: a } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: b } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1546300800000" } } } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1577836800000" } } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "7" } } } }
+            ok: 1
+
+  - id: query.sort-index.multi-type-desc
+    title: An index sorted descending by a field of several types returns the reversed bracket order
+    source:
+      - src/main/java/com/xgen/mongot/index/definition/IndexSortValidator.java
+      - src/main/java/com/xgen/mongot/index/lucene/sort/LuceneIndexSortFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/MqlMixedIndexSorter.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/MqlMixedSort.java
+    tags: [replication]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.mx6
+            uuid: "c0ffee07-f000-4000-8000-000000000007"
+            docs:
+              - { _id: 1, n: 1, v: 3 }
+              - { _id: 2, n: 2, v: "b" }
+              - { _id: 3, n: 3, v: { $date: { $numberLong: "1577836800000" } } }
+              - { _id: 4, n: 4 }
+              - { _id: 5, n: 5, v: -2.5 }
+      indexes:
+        - ns: test.mx6
+          name: default
+          type: search
+          definition:
+            mappings: { dynamic: false, fields: { n: { type: number }, v: [ { type: number }, { type: token }, { type: date } ] } }
+            sort: { v: -1 }
+    steps:
+      - mongod: { insert: { ns: test.mx6, docs: [ { _id: 6, n: 6, v: "a" }, { _id: 7, n: 7, v: { $date: { $numberLong: "1546300800000" } } } ] } }
+      - wait:
+          until:
+            client: { stream: w, method: search, send: { search: mx6, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000007" }, query: { exists: { path: n } } } }
+            expect: { reply: { cursor: { id: { $numberLong: "0" }, ns: test.mx6, nextBatch: { $$len: 7 } }, vars: { $$any: true }, ok: 1 } }
+          timeoutMs: 30000
+      - client:
+          stream: s1
+          method: search
+          send: { search: mx6, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000007" }, query: { exists: { path: n }, sort: { v: -1 } } }
+        expect:
+          # index/definition/IndexSortValidator.java:97-133 accepts number, token and date. With
+          # more than one type, index/lucene/sort/LuceneIndexSortFactory.java:93 installs
+          # MqlMixedSort as the index sort, whose IndexSorter (MqlMixedIndexSorter.java:57-74)
+          # orders every flushed segment. Brackets: missing 10, number 30, string 60, date 120
+          # (index/lucene/query/sort/mixed/SortUtil.java:62-82).
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.mx6
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1577836800000" } } } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1546300800000" } } } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: b } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: a } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: -2.5 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "7" } } } }
+            ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # Mixed-type sorts: full queue and getMore, searchBefore, threshold, int64 and NaN
+  # ---------------------------------------------------------------------------------------------
+  # Fixture test.mx: one value of each sortable type per document, two per type, one document
+  # without v, and _id 13 with an array of a number, a string and a date, so several type columns
+  # hold values in the same segment whatever the flush layout.
+
+  - id: query.sort-mixed.getmore-asc
+    title: An ascending mixed-type sort with a full queue keeps the bracket order across getMore batches
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/CompositeComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/CompositeLeafComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/SortUtil.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/MixedOrdinalLeafComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/MixedBooleanLeafComparator.java
+    tags: []
+    setup: &mx_setup
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.mx
+            uuid: "c0ffee07-f000-4000-8000-000000000008"
+            docs:
+              - { _id: 1, n: 1, v: 5 }
+              - { _id: 2, n: 2, v: "abc" }
+              - { _id: 3, n: 3, v: "abd" }
+              - { _id: 4, n: 4, v: { $oid: "65a000000000000000000001" } }
+              - { _id: 5, n: 5, v: { $oid: "65a000000000000000000002" } }
+              - { _id: 6, n: 6, v: true }
+              - { _id: 7, n: 7, v: false }
+              - { _id: 8, n: 8, v: { $date: { $numberLong: "1577836800000" } } }
+              - { _id: 9, n: 9, v: { $date: { $numberLong: "1609459200000" } } }
+              - { _id: 10, n: 10, v: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAQ==", subType: "04" } } }
+              - { _id: 11, n: 11, v: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAg==", subType: "04" } } }
+              - { _id: 12, n: 12 }
+              - { _id: 13, n: 13, v: [ 4, "zz", { $date: { $numberLong: "1546300800000" } } ] }
+      indexes:
+        - ns: test.mx
+          name: default
+          type: search
+          definition:
+            mappings:
+              dynamic: false
+              fields:
+                n: { type: number }
+                v: [ { type: number }, { type: token }, { type: objectId }, { type: boolean }, { type: date }, { type: uuid } ]
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: &mx_env { search: mx, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000008" } }
+            cursorOptions: { batchSize: 4 }
+            query: { exists: { path: n }, sort: { v: 1 } }
+        expect:
+          # Brackets: missing 10, number 30, string 60, binary 90, objectId 100, bool 110, date 120
+          # (index/lucene/query/sort/mixed/SortUtil.java:62-82). Ascending selects MIN, so _id 13
+          # sorts at 4.0 (index/query/sort/SortOptions.java:106). A batch of 4 fills the queue, so
+          # compareBottom runs (CompositeLeafComparator.java:105-122).
+          reply:
+            cursor:
+              id: { $$ne: { $numberLong: "0" } }
+              ns: test.mx
+              nextBatch:
+                - { _id: 12, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } } }
+                - { _id: 13, $searchScore: 1.0, $searchSortValues: { _0: 4.0 } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 5.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: "abc" } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "13" } } } }
+            ok: 1
+        capture: { cid: reply.cursor.id }
+      - client:
+          stream: s1
+          method: search
+          send: { getMore: { $$ref: cid }, $db: test, collection: mx }
+        expect:
+          # Each getMore searches after the last FieldDoc, so setTopValue records the top's bracket
+          # (CompositeComparator.java:99-104) and compareTop skips everything up to it
+          # (CompositeLeafComparator.java:200-219). The batch size stays 4
+          # (cursor/batch/AdjustableBatchSizeStrategy.java).
+          reply:
+            cursor:
+              id: { $$ref: cid }
+              ns: test.mx
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: "abd" } }
+                - { _id: 10, $searchScore: 1.0, $searchSortValues: { _0: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAQ==", subType: "04" } } } }
+                - { _id: 11, $searchScore: 1.0, $searchSortValues: { _0: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAg==", subType: "04" } } } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $oid: "65a000000000000000000001" } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { getMore: { $$ref: cid }, $db: test, collection: mx }
+        expect:
+          reply:
+            cursor:
+              id: { $$ref: cid }
+              ns: test.mx
+              nextBatch:
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $oid: "65a000000000000000000002" } } }
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: false } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: true } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1577836800000" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { getMore: { $$ref: cid }, $db: test, collection: mx }
+        expect:
+          # One document is fewer than the batch size, so the cursor is exhausted.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.mx
+              nextBatch:
+                - { _id: 9, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1609459200000" } } } }
+            ok: 1
+
+  - id: query.sort-mixed.getmore-desc
+    title: A descending mixed-type sort with a full queue keeps the reversed bracket order across getMore batches
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/CompositeComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/CompositeLeafComparator.java
+    tags: []
+    setup: *mx_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *mx_env
+            cursorOptions: { batchSize: 4 }
+            query: { exists: { path: n }, sort: { v: -1 } }
+        expect:
+          # Descending selects MAX, so _id 13 sorts at its date, below the other two dates. The
+          # missing document is last with noData lowest; its sort value is MinKey
+          # (CompositeLeafComparator.java:229-230).
+          reply:
+            cursor:
+              id: { $$ne: { $numberLong: "0" } }
+              ns: test.mx
+              nextBatch:
+                - { _id: 9, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1609459200000" } } } }
+                - { _id: 8, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1577836800000" } } } }
+                - { _id: 13, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1546300800000" } } } }
+                - { _id: 6, $searchScore: 1.0, $searchSortValues: { _0: true } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "13" } } } }
+            ok: 1
+        capture: { cid: reply.cursor.id }
+      - client:
+          stream: s1
+          method: search
+          send: { getMore: { $$ref: cid }, $db: test, collection: mx }
+        expect:
+          # Each getMore searches after the last FieldDoc, so setTopValue records the top's bracket
+          # (CompositeComparator.java:99-104) and compareTop skips everything up to it
+          # (CompositeLeafComparator.java:200-219). The batch size stays 4
+          # (cursor/batch/AdjustableBatchSizeStrategy.java).
+          reply:
+            cursor:
+              id: { $$ref: cid }
+              ns: test.mx
+              nextBatch:
+                - { _id: 7, $searchScore: 1.0, $searchSortValues: { _0: false } }
+                - { _id: 5, $searchScore: 1.0, $searchSortValues: { _0: { $oid: "65a000000000000000000002" } } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $oid: "65a000000000000000000001" } } }
+                - { _id: 11, $searchScore: 1.0, $searchSortValues: { _0: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAg==", subType: "04" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { getMore: { $$ref: cid }, $db: test, collection: mx }
+        expect:
+          reply:
+            cursor:
+              id: { $$ref: cid }
+              ns: test.mx
+              nextBatch:
+                - { _id: 10, $searchScore: 1.0, $searchSortValues: { _0: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAQ==", subType: "04" } } } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: "abd" } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: "abc" } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 5.0 } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { getMore: { $$ref: cid }, $db: test, collection: mx }
+        expect:
+          # One document is fewer than the batch size, so the cursor is exhausted.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.mx
+              nextBatch:
+                - { _id: 12, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } } }
+            ok: 1
+
+  - id: query.sort-mixed.search-before
+    title: searchBefore on a mixed-type sort returns the earlier documents nearest first and keeps the MIN selector
+    source:
+      - src/main/java/com/xgen/mongot/index/query/sort/UserFieldSortOptions.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/CompositeLeafComparator.java
+      - src/main/java/com/xgen/mongot/index/query/Pagination.java
+    tags: []
+    setup: *mx_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *mx_env, cursorOptions: { requiresSearchSequenceToken: true }, query: { equals: { path: n, value: 10 }, sort: { v: 1 } } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.mx
+              nextBatch:
+                - { _id: 10, $searchScore: 1.0, $searchSortValues: { _0: { $binary: { base64: "AAAAAAAAQACAAAAAAAAAAQ==", subType: "04" } } }, $searchSequenceToken: { $$type: string } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+        capture: { tok10: reply.cursor.nextBatch.0.$searchSequenceToken }
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *mx_env, query: { exists: { path: n }, sort: { v: 1 }, searchBefore: { $$ref: tok10 } } }
+        expect:
+          # index/query/sort/UserFieldSortOptions.java:59-63 searchBefore inverts the order but
+          # keeps the MIN selector, so the order is descending while _id 13 still sorts at 4.0, and
+          # the most competitive child is the last one (CompositeLeafComparator.java:69-72). mongot
+          # does not reverse the batch (query.paginate.search-before-sorted in 07b).
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.mx
+              nextBatch:
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: "abd" } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: "abc" } }
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 5.0 } }
+                - { _id: 13, $searchScore: 1.0, $searchSortValues: { _0: 4.0 } }
+                - { _id: 12, $searchScore: 1.0, $searchSortValues: { _0: { $minKey: 1 } } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$type: long } } } }
+            ok: 1
+
+  - id: query.sort-mixed.threshold-and-missing
+    title: A mixed-type sort that reaches the hit threshold returns the present values first, with and without noData highest
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/CompositeLeafComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/SortUtil.java
+    tags: []
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.mx3
+            uuid: "c0ffee07-f000-4000-8000-000000000009"
+            # The documents without v are listed first so they fill the queue before the present
+            # values.
+            docs:
+              - { _id: 5, n: 5 }
+              - { _id: 6, n: 6 }
+              - { _id: 7, n: 7 }
+              - { _id: 8, n: 8 }
+              - { _id: 9, n: 9 }
+              - { _id: 1, n: 1, v: 1 }
+              - { _id: 2, n: 2, v: "b" }
+              - { _id: 3, n: 3, v: true }
+              - { _id: 4, n: 4, v: { $date: { $numberLong: "1577836800000" } } }
+      indexes:
+        - ns: test.mx3
+          name: default
+          type: search
+          definition:
+            mappings:
+              dynamic: false
+              fields:
+                n: { type: number }
+                v: [ { type: number }, { type: token }, { type: objectId }, { type: boolean }, { type: date }, { type: uuid } ]
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { search: mx3, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000009" }, cursorOptions: { batchSize: 2 }, query: { exists: { path: n }, sort: { v: -1 }, count: { type: lowerBound, threshold: 1 } } }
+        expect:
+          # Lucene calls setHitsThresholdReached once it counts past max(threshold, batch size),
+          # which runs updateCompetitiveIterator (CompositeLeafComparator.java:237-255, :291-295).
+          reply:
+            cursor:
+              id: { $$ne: { $numberLong: "0" } }
+              ns: test.mx3
+              nextBatch:
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $date: { $numberLong: "1577836800000" } } } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: true } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$gte: { $numberLong: "2" }, $$lte: { $numberLong: "9" } } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { search: mx3, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-000000000009" }, cursorOptions: { batchSize: 2 }, query: { exists: { path: n }, sort: { v: { order: 1, noData: highest } }, count: { type: lowerBound, threshold: 1 } } }
+        expect:
+          # With noData highest the missing value is MaxKey, whose bracket comes from the MAX_KEY
+          # arm (SortUtil.java:77).
+          reply:
+            cursor:
+              id: { $$ne: { $numberLong: "0" } }
+              ns: test.mx3
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: "b" } }
+            vars: { SEARCH_META: { count: { lowerBound: { $$gte: { $numberLong: "2" }, $$lte: { $numberLong: "9" } } } } }
+            ok: 1
+
+  - id: query.sort-mixed.int64-and-nan
+    title: A mixed sort compares int64 values as longs and orders NaN before every other number
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/SortUtil.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/MixedLongLeafComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/MixedDoubleLeafComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/document/single/IndexableFieldFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/util/LuceneDoubleConversionUtils.java
+    tags: []
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.mx4
+            uuid: "c0ffee07-f000-4000-8000-00000000000a"
+            docs:
+              - { _id: 1, n: 1, a: 3, b: { $numberDouble: "NaN" } }
+              - { _id: 2, n: 2, a: 7, b: { $numberDouble: "NaN" } }
+              - { _id: 3, n: 3, a: "x", b: 1.5 }
+              - { _id: 4, n: 4, a: 5, b: "y" }
+      indexes:
+        - ns: test.mx4
+          name: default
+          type: search
+          definition:
+            mappings:
+              dynamic: false
+              fields:
+                n: { type: number }
+                a: [ { type: number, representation: int64 }, { type: token } ]
+                b: [ { type: number }, { type: token } ]
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { search: mx4, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-00000000000a" }, query: { exists: { path: n }, sort: { a: 1 } } }
+        expect:
+          # a has the int64 and token types, so MqlMixedSort is used. Two int64 values compare with
+          # Long.compare (SortUtil.java:95-98), and MixedLongLeafComparator returns BsonInt64
+          # values.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.mx4
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "3" } } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "5" } } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $numberLong: "7" } } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: "x" } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { search: mx4, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-00000000000a" }, query: { exists: { path: n }, sort: { b: 1, n: 1 } } }
+        expect:
+          # NaN is indexed in the double column as NAN_SENTINEL (IndexableFieldFactory.java:887-893,
+          # LuceneDoubleConversionUtils.java:42-45) and decoded back to NaN; mqlDoubleCompare orders
+          # NaN before every other number (SortUtil.java:154-170). The two NaN documents tie, so n
+          # decides.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.mx4
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: { $numberDouble: "NaN" }, _1: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: { $numberDouble: "NaN" }, _1: 2.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 1.5, _1: 3.0 } }
+                - { _id: 4, $searchScore: 1.0, $searchSortValues: { _0: "y", _1: 4.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "4" } } } }
+            ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # Vector partitions: merging equal scores by _id
+  # ---------------------------------------------------------------------------------------------
+  # With numPartitions 2 each partition returns its own top list, and the lists are merged by score
+  # and then by _id in MQL order (index/lucene/MultiLuceneVectorIndexReader.java:182-188,
+  # index/VectorSearchResult.java:27-32), which runs index/lucene/query/pushdown/MqlComparator.java
+  # on the _id values. Inside one partition equal scores keep Lucene doc order, and which partition
+  # holds a document depends on the partitioning hash, so the merged order of equal scores is not
+  # fixed by the code read here; the results are matched unordered.
+
+  - id: vector.partition.merge-mixed-id-types
+    title: A partitioned vector index merges equal-score results across partitions by comparing _ids of many BSON types
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/MultiLuceneVectorIndexReader.java
+      - src/main/java/com/xgen/mongot/index/VectorSearchResult.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/pushdown/MqlComparator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/pushdown/MqlNumberUtils.java
+    tags: []
+    note: >
+      Every document has the same vector, so every score is equal and the merge compares _ids:
+      numbers of four types (MqlComparator.java:145-154, :169-174), strings, documents and
+      arrays inside documents (:91-118), binary, ObjectId, boolean, date, timestamp, MinKey,
+      MaxKey and code (:163-197). Decimal128 -0 is left out because mongod treats it as a
+      duplicate of the int 0 _id. The query vector equals every stored vector, so the euclidean
+      distance is 0 and every score is 1 / (1 + 0) = 1.0 (Lucene VectorSimilarityFunction.EUCLIDEAN).
+    setup:
+      mongod:
+        collections:
+          - ns: test.vp
+            uuid: &uVp "c0ffee07-f000-4000-8000-00000000000b"
+            docs:
+              - { _id: 0, v: [ 1.0, 0.0 ] }
+              - { _id: 1, v: [ 1.0, 0.0 ] }
+              - { _id: { $numberLong: "2" }, v: [ 1.0, 0.0 ] }
+              - { _id: 2.5, v: [ 1.0, 0.0 ] }
+              - { _id: { $numberLong: "9007199254740993" }, v: [ 1.0, 0.0 ] }
+              - { _id: 9007199254740992.0, v: [ 1.0, 0.0 ] }
+              - { _id: 1.0e+19, v: [ 1.0, 0.0 ] }
+              - { _id: { $numberDouble: "-Infinity" }, v: [ 1.0, 0.0 ] }
+              - { _id: { $numberDouble: "NaN" }, v: [ 1.0, 0.0 ] }
+              - { _id: { $numberDecimal: "3" }, v: [ 1.0, 0.0 ] }
+              - { _id: "a", v: [ 1.0, 0.0 ] }
+              - { _id: { a: 1 }, v: [ 1.0, 0.0 ] }
+              - { _id: { a: [ 1, 2 ] }, v: [ 1.0, 0.0 ] }
+              - { _id: { a: null }, v: [ 1.0, 0.0 ] }
+              - { _id: { $binary: { base64: "AQ==", subType: "00" } }, v: [ 1.0, 0.0 ] }
+              - { _id: { $oid: "65a000000000000000000009" }, v: [ 1.0, 0.0 ] }
+              - { _id: true, v: [ 1.0, 0.0 ] }
+              - { _id: { $date: { $numberLong: "1577836800000" } }, v: [ 1.0, 0.0 ] }
+              - { _id: { $timestamp: { t: 1, i: 1 } }, v: [ 1.0, 0.0 ] }
+              - { _id: { $minKey: 1 }, v: [ 1.0, 0.0 ] }
+              - { _id: { $maxKey: 1 }, v: [ 1.0, 0.0 ] }
+              - { _id: { $code: "x" }, v: [ 1.0, 0.0 ] }
+      indexes:
+        - ns: test.vp
+          name: v
+          type: vectorSearch
+          definition:
+            numPartitions: 2
+            fields:
+              - { type: vector, path: v, numDimensions: 2, similarity: euclidean }
+    steps:
+      - client:
+          stream: q
+          method: vectorSearch
+          send: { vectorSearch: vp, $db: test, collectionUUID: { $uuid: *uVp }, index: v, path: v, queryVector: [ 1.0, 0.0 ], limit: 30, exact: true }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              nextBatch:
+                $$unordered:
+                  - { _id: 0, $vectorSearchScore: 1.0 }
+                  - { _id: 1, $vectorSearchScore: 1.0 }
+                  - { _id: { $numberLong: "2" }, $vectorSearchScore: 1.0 }
+                  - { _id: 2.5, $vectorSearchScore: 1.0 }
+                  - { _id: { $numberLong: "9007199254740993" }, $vectorSearchScore: 1.0 }
+                  - { _id: 9007199254740992.0, $vectorSearchScore: 1.0 }
+                  - { _id: 1.0e+19, $vectorSearchScore: 1.0 }
+                  - { _id: { $numberDouble: "-Infinity" }, $vectorSearchScore: 1.0 }
+                  - { _id: { $numberDouble: "NaN" }, $vectorSearchScore: 1.0 }
+                  - { _id: { $numberDecimal: "3" }, $vectorSearchScore: 1.0 }
+                  - { _id: "a", $vectorSearchScore: 1.0 }
+                  - { _id: { a: 1 }, $vectorSearchScore: 1.0 }
+                  - { _id: { a: [ 1, 2 ] }, $vectorSearchScore: 1.0 }
+                  - { _id: { a: null }, $vectorSearchScore: 1.0 }
+                  - { _id: { $binary: { base64: "AQ==", subType: "00" } }, $vectorSearchScore: 1.0 }
+                  - { _id: { $oid: "65a000000000000000000009" }, $vectorSearchScore: 1.0 }
+                  - { _id: true, $vectorSearchScore: 1.0 }
+                  - { _id: { $date: { $numberLong: "1577836800000" } }, $vectorSearchScore: 1.0 }
+                  - { _id: { $timestamp: { t: 1, i: 1 } }, $vectorSearchScore: 1.0 }
+                  - { _id: { $minKey: 1 }, $vectorSearchScore: 1.0 }
+                  - { _id: { $maxKey: 1 }, $vectorSearchScore: 1.0 }
+                  - { _id: { $code: "x" }, $vectorSearchScore: 1.0 }
+              ns: test.vp
+            ok: 1
+
+  - id: vector.partition.merge-binary-ids
+    title: A partitioned vector index merges equal-score results with binary _ids by length, subtype and bytes
+    source:
+      - src/main/java/com/xgen/mongot/index/VectorSearchResult.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/mixed/SortUtil.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/pushdown/MqlComparator.java
+    tags: [golden]
+    note: >
+      Binary _ids compare by data length, then subtype, then bytes (SortUtil.java:134-152, through
+      MqlComparator.java:186). Subtypes 0 and 0x80 are used because mongod checks the length of
+      the UUID and MD5 subtypes. The order of equal scores is not fixed (see above), so the results
+      are matched unordered.
+    setup:
+      mongod:
+        collections:
+          - ns: test.vb
+            uuid: &uVb "c0ffee07-f000-4000-8000-00000000000c"
+            docs:
+              - { _id: { $binary: { base64: "AQ==", subType: "00" } }, v: [ 1.0, 0.0 ] }
+              - { _id: { $binary: { base64: "AQI=", subType: "00" } }, v: [ 1.0, 0.0 ] }
+              - { _id: { $binary: { base64: "AQI=", subType: "80" } }, v: [ 1.0, 0.0 ] }
+              - { _id: { $binary: { base64: "YWI=", subType: "00" } }, v: [ 1.0, 0.0 ] }
+              - { _id: { $binary: { base64: "YWM=", subType: "00" } }, v: [ 1.0, 0.0 ] }
+              - { _id: { $binary: { base64: "AQ==", subType: "80" } }, v: [ 1.0, 0.0 ] }
+      indexes:
+        - ns: test.vb
+          name: v
+          type: vectorSearch
+          definition:
+            numPartitions: 2
+            fields:
+              - { type: vector, path: v, numDimensions: 2, similarity: cosine }
+    steps:
+      - client:
+          stream: q
+          method: vectorSearch
+          send: { vectorSearch: vb, $db: test, collectionUUID: { $uuid: *uVb }, index: v, path: v, queryVector: [ 1.0, 0.0 ], limit: 6, numCandidates: 10 }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              nextBatch:
+                $$unordered:
+                  - { _id: { $binary: { base64: "AQ==", subType: "00" } }, $vectorSearchScore: { $$golden: true } }
+                  - { _id: { $binary: { base64: "AQI=", subType: "00" } }, $vectorSearchScore: { $$golden: true } }
+                  - { _id: { $binary: { base64: "AQI=", subType: "80" } }, $vectorSearchScore: { $$golden: true } }
+                  - { _id: { $binary: { base64: "YWI=", subType: "00" } }, $vectorSearchScore: { $$golden: true } }
+                  - { _id: { $binary: { base64: "YWM=", subType: "00" } }, $vectorSearchScore: { $$golden: true } }
+                  - { _id: { $binary: { base64: "AQ==", subType: "80" } }, $vectorSearchScore: { $$golden: true } }
+              ns: test.vb
+            ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # scoreDetails through the explain wrappers
+  # ---------------------------------------------------------------------------------------------
+  # Each query sorts by n so the order is fixed; scoreDetails is computed for sorted queries too
+  # (query.score-details.text in 07c). The explanation trees are Lucene's, so they are recorded.
+
+  - id: query.score-details.embedded-parent-join
+    title: scoreDetails of an embeddedDocument clause explains the parent block join
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/ScoreDetailsWrappedQuery.java
+      - src/main/java/com/xgen/mongot/index/lucene/weights/WrappedExplainWeight.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EmbeddedDocumentQueryFactory.java
+    tags: [golden]
+    setup: &sd_setup
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.sd
+            uuid: "c0ffee07-f000-4000-8000-00000000000d"
+            docs:
+              - { _id: 1, n: 1, title: "red apple", f: "apple", fb: "apple", items: [ { name: "x y" }, { name: "z" } ] }
+              - { _id: 2, n: 2, title: "green pear", f: "pear", fb: "pear", items: [ { name: "x" } ] }
+              - { _id: 3, n: 3, title: "apple pear tart", f: "apple pear", fb: "apple pear", items: [] }
+      indexes:
+        - ns: test.sd
+          name: default
+          type: search
+          definition:
+            mappings:
+              dynamic: false
+              fields:
+                n: { type: number }
+                title: { type: string }
+                f: { type: string }
+                fb: { type: string, similarity: { type: boolean } }
+                items: { type: embeddedDocuments, dynamic: false, fields: { name: { type: string } } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: &sd_env { search: sd, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-00000000000d" } }
+            query: { compound: { must: [ { embeddedDocument: { path: items, operator: { text: { path: items.name, query: x } } } } ] }, scoreDetails: true, sort: { n: 1 } }
+        expect:
+          # ScoreDetailsWrappedQuery.java:47-64 and WrappedExplainWeight.java:53-69 wrap the block
+          # join weight.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sd
+              nextBatch:
+                - { _id: 1, $searchScore: { $$golden: true }, $searchScoreDetails: { $$golden: true }, $searchSortValues: { _0: 1.0 } }
+                - { _id: 2, $searchScore: { $$golden: true }, $searchScoreDetails: { $$golden: true }, $searchSortValues: { _0: 2.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+
+  - id: query.score-details.dismax
+    title: scoreDetails of a compound with a dismax score explains the DisjunctionMaxQuery
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/CompoundQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/weights/WrappedExplainWeight.java
+    tags: [golden]
+    setup: *sd_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *sd_env
+            query: { compound: { should: [ { text: { path: title, query: apple } }, { text: { path: title, query: green } } ], score: { dismax: { tieBreakerScore: 0.1 } } }, scoreDetails: true, sort: { n: 1 } }
+        expect:
+          # index/lucene/query/CompoundQueryFactory.java:172-177 two should clauses build a
+          # DisjunctionMaxQuery. Each document matches one clause: with apple and pear, _id 3
+          # matched both with equal scores, and the order of the two explanations differed between
+          # runs.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sd
+              nextBatch:
+                - { _id: 1, $searchScore: { $$golden: true }, $searchScoreDetails: { $$golden: true }, $searchSortValues: { _0: 1.0 } }
+                - { _id: 2, $searchScore: { $$golden: true }, $searchScoreDetails: { $$golden: true }, $searchSortValues: { _0: 2.0 } }
+                - { _id: 3, $searchScore: { $$golden: true }, $searchScoreDetails: { $$golden: true }, $searchSortValues: { _0: 3.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.score-details.must-not
+    title: scoreDetails of a compound with mustNot explains through DisableBulkScorerQuery
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/CompoundQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/weights/WrappedExplainWeight.java
+    tags: [golden]
+    setup: *sd_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *sd_env
+            query: { compound: { must: [ { text: { path: title, query: apple } } ], mustNot: [ { text: { path: title, query: pear } } ] }, scoreDetails: true, sort: { n: 1 } }
+        expect:
+          # index/lucene/query/CompoundQueryFactory.java:111-114 wraps the query in
+          # DisableBulkScorerQuery (flag default true,
+          # featureflag/dynamic/DynamicFeatureFlags.java:97-98).
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sd
+              nextBatch:
+                - { _id: 1, $searchScore: { $$golden: true }, $searchScoreDetails: { $$golden: true }, $searchSortValues: { _0: 1.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.score-details.function-score
+    title: scoreDetails of a function score explains the FunctionScoreQuery, and the score is the function value
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/ScoreDetailsWrappedQuery.java
+    tags: [golden]
+    setup: *sd_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *sd_env
+            query: { text: { path: title, query: apple, score: { function: { path: n } } }, scoreDetails: true, sort: { n: 1 } }
+        expect:
+          # The function { path: n } replaces the relevance score with n, as in
+          # query.score.function-path (07a).
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sd
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchScoreDetails: { $$golden: true }, $searchSortValues: { _0: 1.0 } }
+                - { _id: 3, $searchScore: 3.0, $searchScoreDetails: { $$golden: true }, $searchSortValues: { _0: 3.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+
+  - id: query.score-details.phrase
+    title: scoreDetails of a phrase query explains the phrase weight
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/ScoreDetailsWrappedQuery.java
+      - src/main/java/com/xgen/mongot/index/lucene/weights/WrappedExplainWeight.java
+    tags: [golden]
+    setup: *sd_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *sd_env
+            query: { phrase: { path: title, query: "apple pear" }, scoreDetails: true, sort: { n: 1 } }
+        expect:
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sd
+              nextBatch:
+                - { _id: 3, $searchScore: { $$golden: true }, $searchScoreDetails: { $$golden: true }, $searchSortValues: { _0: 3.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "1" } } } }
+            ok: 1
+
+  - id: query.score-details.non-matching-clause
+    title: scoreDetails of a two-clause should explains the clause that does not match each document
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/weights/WrappedExplainWeight.java
+    tags: [golden]
+    setup: *sd_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *sd_env
+            query: { compound: { should: [ { text: { path: f, query: apple } }, { text: { path: f, query: pear } } ] }, scoreDetails: true, sort: { n: 1 } }
+        expect:
+          # _id 1 matches only apple and _id 2 only pear, so each explains one non-matching clause
+          # (WrappedExplainWeight.java:129, :140).
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sd
+              nextBatch:
+                - { _id: 1, $searchScore: { $$golden: true }, $searchScoreDetails: { $$golden: true }, $searchSortValues: { _0: 1.0 } }
+                - { _id: 2, $searchScore: { $$golden: true }, $searchScoreDetails: { $$golden: true }, $searchSortValues: { _0: 2.0 } }
+                - { _id: 3, $searchScore: { $$golden: true }, $searchScoreDetails: { $$golden: true }, $searchSortValues: { _0: 3.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.score-details.boolean-similarity
+    title: A field with the boolean similarity scores each matching term 1 and explains it with BooleanSimilarity
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/weights/SafeTermWeight.java
+      - src/main/java/com/xgen/mongot/index/lucene/similarity/SimilarityWrapperBuilder.java
+      - src/main/java/com/xgen/mongot/index/definition/SimilarityDefinition.java
+    tags: [golden]
+    setup: *sd_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: *sd_env
+            query: { text: { path: fb, query: apple }, scoreDetails: true, sort: { n: 1 } }
+        expect:
+          # Lucene's BooleanSimilarity scores a matching term with its boost, 1 here
+          # (index/lucene/similarity/SimilarityWrapperBuilder.java:51); SafeTermWeight.java:32-41
+          # builds the description.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.sd
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchScoreDetails: { $$golden: true }, $searchSortValues: { _0: 1.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchScoreDetails: { $$golden: true }, $searchSortValues: { _0: 3.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+
+  - id: query.score-details.exact-vector-search
+    title: scoreDetails of an exact vectorSearch operator explains the ExactVectorSearchQuery match
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/custom/ExactVectorSearchQuery.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java
+    tags: [golden]
+    setup: &vec_setup
+      mongod:
+        collections:
+          - ns: test.vec7
+            uuid: "c0ffee07-f000-4000-8000-00000000000e"
+            docs:
+              - { _id: 1, vv: [ 1.0, 0.0, 0.0 ], c: "a" }
+              - { _id: 2, vv: [ 0.0, 1.0, 0.0 ], c: "b" }
+              - { _id: 3, vv: [ 0.0, 0.0, 1.0 ], c: "a" }
+              - { _id: 4, vv: [ 1.0, 1.0, 0.0 ], c: "b" }
+      indexes:
+        - ns: test.vec7
+          name: default
+          type: search
+          definition: { mappings: { dynamic: false, fields: { vv: { type: vector, numDimensions: 3, similarity: euclidean }, c: { type: token } } } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send:
+            <<: &vec_env { search: vec7, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-00000000000e" } }
+            query: { vectorSearch: { path: vv, queryVector: [ 1, 0, 0 ], limit: 2, exact: true }, scoreDetails: true }
+        expect:
+          # index/lucene/query/custom/ExactVectorSearchQuery.java:120-130 explains each match. The
+          # squared distances to [1, 0, 0] are 0 for _id 1 and 1 for _id 4 and 2 for the others, so
+          # _id 1 and 4 are the two best and come in that order; the scores themselves are recorded.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.vec7
+              nextBatch:
+                - { _id: 1, $searchScore: { $$golden: true }, $searchScoreDetails: { $$golden: true } }
+                - { _id: 4, $searchScore: { $$golden: true }, $searchScoreDetails: { $$golden: true } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # Explain plans
+  # ---------------------------------------------------------------------------------------------
+
+  - id: query.explain.omit-results-constant-score
+    title: Explain with omitSearchDocumentResults wraps the plan in a ConstantScoreQuery
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributor.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/creator/LuceneQuerySpecificationCreator.java
+    tags: [protocol, golden]
+    setup: *sd_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *sd_env, explain: { verbosity: queryPlanner }, optimizationFlags: { omitSearchDocumentResults: true }, query: { text: { path: title, query: apple } } }
+        expect:
+          reply:
+            # index/lucene/query/LuceneSearchQueryFactoryDistributor.java:397-399 wraps the explain
+            # query in a ConstantScoreQuery, explained as such by
+            # LuceneQuerySpecificationCreator.java:70-73. Node keys other than type and args
+            # (operator path) are out of scope; the wrapped plan is recorded.
+            explain: { $$partial: { query: { $$partial: { type: ConstantScoreQuery, args: { query: { $$golden: true } } } } } }
+            ok: 1
+
+  - id: query.explain.vector-search-operator
+    title: Explain of a $search vectorSearch operator on a search index builds the vector explain query
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneSearchQueryFactoryDistributor.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java
+    tags: [protocol, golden]
+    setup: *vec_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *vec_env, explain: { verbosity: queryPlanner }, query: { vectorSearch: { path: vv, queryVector: [ 1, 0, 0 ], numCandidates: 10, limit: 2 } } }
+        expect:
+          reply:
+            # index/lucene/query/LuceneSearchQueryFactoryDistributor.java:415-424 sends a top-level
+            # vectorSearch operator through createVectorSearchExplainQuery; the plan is recorded.
+            explain: { $$partial: { query: { $$golden: true } } }
+            ok: 1
+
+  - id: query.explain.compound-operator-paths
+    title: Explain of a compound with two must clauses and a mustNot clause matches the Java plan, including operator paths
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/CompoundQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/explain/information/QueryExplainInformation.java
+    tags: [protocol, golden]
+    setup: *sd_setup
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { <<: *sd_env, explain: { verbosity: queryPlanner }, query: { compound: { must: [ { text: { path: title, query: apple } }, { text: { path: f, query: apple } } ], mustNot: [ { text: { path: title, query: pear } } ] } } }
+        expect:
+          reply:
+            # index/lucene/query/CompoundQueryFactory.java:198-201, :225-229 record the operator
+            # paths compound.must[0], compound.must[1] and compound.mustNot on the clauses; the plan
+            # is recorded.
+            explain: { $$partial: { query: { $$golden: true } } }
+            ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # Hook-only: V2 range queries with and without the index sort range optimization
+  # ---------------------------------------------------------------------------------------------
+  # These use the test-only dynamicFeatureFlags override, as query.explain.index-sort-range (07c).
+
+  - id: query.range-v2.index-sort-optimized
+    title: With the index sort range optimization, date and number ranges on a date-sorted index return the plain range results
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/IndexSortUtils.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/custom/NullnessAwareIndexSortRangeQuery.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/DateRangeQueryFactory.java
+    tags: [needs-hook]
+    setup: &hr_sorted_setup
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.hr
+            uuid: "c0ffee07-f000-4000-8000-00000000000f"
+            docs:
+              - { _id: 1, n: 1, d: { $date: { $numberLong: "1577836800000" } } }
+              - { _id: 2, n: 2, d: { $date: { $numberLong: "1609459200000" } } }
+              - { _id: 3, n: 3, d: { $date: { $numberLong: "1640995200000" } } }
+              - { _id: 4, n: 4 }
+      mongot:
+        dynamicFeatureFlags:
+          mongot.featureFlag.numericV2Semantics: true
+          mongot.featureFlag.indexSortRangeQueryOptimizationEnabled: true
+      indexes:
+        - ns: test.hr
+          name: default
+          type: search
+          definition:
+            mappings: { dynamic: false, fields: { n: { type: number }, d: { type: date } } }
+            sort: { d: 1 }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { search: hr, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-00000000000f" }, query: { range: { path: d, gte: { $date: { $numberLong: "1590969600000" } }, lt: { $date: { $numberLong: "1654041600000" } } }, sort: { n: 1 } } }
+        expect:
+          # IndexSortUtils.java:148-155 wraps the range in NullnessAwareIndexSortRangeQuery; without
+          # explain it rewrites through the wrapped query
+          # (NullnessAwareIndexSortRangeQuery.java:83-100).
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.hr
+              nextBatch:
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { search: hr, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-00000000000f" }, query: { range: { path: d, gte: { $date: { $numberLong: "-2208988800000" } }, lte: { $date: { $numberLong: "4102444800000" } } }, sort: { n: 1 } } }
+        expect:
+          # The range covers every indexed date but _id 4 has no d, so Lucene's fallback rewrites to
+          # a FieldExistsQuery and the wrapper wraps it again
+          # (NullnessAwareIndexSortRangeQuery.java:90-91).
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.hr
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+      - client:
+          stream: s1
+          method: search
+          send: { search: hr, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-00000000000f" }, query: { range: { path: n, gte: 2, lte: 3 }, sort: { n: 1 } } }
+        expect:
+          # A range on n is wrapped too, but n is not the primary index sort field, so the applied
+          # counter is not incremented (IndexSortUtils.java:151, :167-173). The results are
+          # unchanged.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.hr
+              nextBatch:
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+
+  - id: query.range-v2.index-sort-all-dated
+    title: With the optimization, a range covering every document's date rewrites to match all and returns every document
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/custom/NullnessAwareIndexSortRangeQuery.java
+    tags: [needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.hr
+            uuid: "c0ffee07-f000-4000-8000-00000000000f"
+            docs:
+              - { _id: 1, n: 1, d: { $date: { $numberLong: "1577836800000" } } }
+              - { _id: 2, n: 2, d: { $date: { $numberLong: "1609459200000" } } }
+              - { _id: 3, n: 3, d: { $date: { $numberLong: "1640995200000" } } }
+      mongot:
+        dynamicFeatureFlags:
+          mongot.featureFlag.numericV2Semantics: true
+          mongot.featureFlag.indexSortRangeQueryOptimizationEnabled: true
+      indexes:
+        - ns: test.hr
+          name: default
+          type: search
+          definition:
+            mappings: { dynamic: false, fields: { n: { type: number }, d: { type: date } } }
+            sort: { d: 1 }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { search: hr, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-00000000000f" }, query: { range: { path: d, gte: { $date: { $numberLong: "-2208988800000" } }, lte: { $date: { $numberLong: "4102444800000" } } }, sort: { n: 1 } } }
+        expect:
+          # Every document has d inside the range, so Lucene's fallback rewrites to
+          # MatchAllDocsQuery and the wrapper returns it as is
+          # (NullnessAwareIndexSortRangeQuery.java:93).
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.hr
+              nextBatch:
+                - { _id: 1, $searchScore: 1.0, $searchSortValues: { _0: 1.0 } }
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "3" } } } }
+            ok: 1
+
+  - id: query.range-v2.no-index-sort
+    title: With numericV2Semantics on an index without a sort, a date range uses the IndexOrDocValues fallback
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/IndexSortUtils.java
+    tags: [needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.hr
+            uuid: "c0ffee07-f000-4000-8000-00000000000f"
+            docs:
+              - { _id: 1, n: 1, d: { $date: { $numberLong: "1577836800000" } } }
+              - { _id: 2, n: 2, d: { $date: { $numberLong: "1609459200000" } } }
+              - { _id: 3, n: 3, d: { $date: { $numberLong: "1640995200000" } } }
+              - { _id: 4, n: 4 }
+      mongot:
+        dynamicFeatureFlags:
+          mongot.featureFlag.numericV2Semantics: true
+          mongot.featureFlag.indexSortRangeQueryOptimizationEnabled: true
+      indexes:
+        - ns: test.hr
+          name: default
+          type: search
+          definition:
+            mappings: { dynamic: false, fields: { n: { type: number }, d: { type: date } } }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { search: hr, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-00000000000f" }, query: { range: { path: d, gte: { $date: { $numberLong: "1590969600000" } }, lt: { $date: { $numberLong: "1654041600000" } } }, sort: { n: 1 } } }
+        expect:
+          # IndexSortUtils.java:148 there is no index sort, so :158 builds the fallback query.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.hr
+              nextBatch:
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1
+
+  - id: query.range-v2.index-sort-optimization-off
+    title: With the optimization off on a date-sorted index, a date range uses the fallback and returns the same documents
+    source:
+      - src/main/java/com/xgen/mongot/index/lucene/query/sort/IndexSortUtils.java
+    tags: [needs-hook]
+    setup:
+      mongod:
+        topology: replicaSet
+        collections:
+          - ns: test.hr
+            uuid: "c0ffee07-f000-4000-8000-00000000000f"
+            docs:
+              - { _id: 1, n: 1, d: { $date: { $numberLong: "1577836800000" } } }
+              - { _id: 2, n: 2, d: { $date: { $numberLong: "1609459200000" } } }
+              - { _id: 3, n: 3, d: { $date: { $numberLong: "1640995200000" } } }
+              - { _id: 4, n: 4 }
+      mongot:
+        dynamicFeatureFlags:
+          mongot.featureFlag.numericV2Semantics: true
+          mongot.featureFlag.indexSortRangeQueryOptimizationEnabled: false
+      indexes:
+        - ns: test.hr
+          name: default
+          type: search
+          definition:
+            mappings: { dynamic: false, fields: { n: { type: number }, d: { type: date } } }
+            sort: { d: 1 }
+    steps:
+      - client:
+          stream: s1
+          method: search
+          send: { search: hr, $db: test, collectionUUID: { $uuid: "c0ffee07-f000-4000-8000-00000000000f" }, query: { range: { path: d, gte: { $date: { $numberLong: "1590969600000" } }, lt: { $date: { $numberLong: "1654041600000" } } }, sort: { n: 1 } } }
+        expect:
+          # IndexSortUtils.java:148 the optimization is disabled, so :158 builds the fallback query.
+          reply:
+            cursor:
+              id: { $numberLong: "0" }
+              ns: test.hr
+              nextBatch:
+                - { _id: 2, $searchScore: 1.0, $searchSortValues: { _0: 2.0 } }
+                - { _id: 3, $searchScore: 1.0, $searchSortValues: { _0: 3.0 } }
+            vars: { SEARCH_META: { count: { lowerBound: { $numberLong: "2" } } } }
+            ok: 1

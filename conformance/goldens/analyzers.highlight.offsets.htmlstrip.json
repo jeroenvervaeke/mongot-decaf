@@ -1,0 +1,66 @@
+{
+  "steps": {
+    "0": {
+      "reply.cursor.nextBatch[_id=1].$searchHighlights": [
+        {
+          "score": {
+            "$numberDouble": "1.3554810285568237"
+          },
+          "path": "f",
+          "texts": [
+            {
+              "value": "<p>Hello <b>",
+              "type": "text"
+            },
+            {
+              "value": "World</b>",
+              "type": "hit"
+            },
+            {
+              "value": "</p>",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "reply.cursor.nextBatch[_id=2].$searchHighlights": [
+        {
+          "score": {
+            "$numberDouble": "1.3584460020065308"
+          },
+          "path": "f",
+          "texts": [
+            {
+              "value": "caf&eacute; <i>",
+              "type": "text"
+            },
+            {
+              "value": "world</i>",
+              "type": "hit"
+            }
+          ]
+        }
+      ]
+    },
+    "1": {
+      "reply.cursor.nextBatch.0.$searchHighlights": [
+        {
+          "score": {
+            "$numberDouble": "1.3584460020065308"
+          },
+          "path": "f",
+          "texts": [
+            {
+              "value": "caf&eacute;",
+              "type": "hit"
+            },
+            {
+              "value": " <i>world</i>",
+              "type": "text"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

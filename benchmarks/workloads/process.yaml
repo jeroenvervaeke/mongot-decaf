@@ -1,0 +1,33 @@
+workloads:
+  - id: restart-recovery
+    title: Startup, graceful restart and crash recovery with 1M indexed documents
+    dataset: { id: synthetic-crud, count: 1000000 }
+    index: { ns: bench.crud, name: default, type: search, from: build, definition: { mappings: { dynamic: true } } }
+    rounds: 5
+    phases:
+      - { name: graceful, action: restart }   # SIGTERM, start, measure startup until READY
+      - { name: crash,    action: kill }      # SIGKILL, start, measure startup until READY
+    measure: [ startup, resources ]
+
+  - id: idle-footprint
+    title: Memory and CPU at rest with 20 indexes of 100k documents each
+    dataset: { id: synthetic-crud, count: 2000000, collections: 20 }
+    index: { ns: bench.crud_*, name: default, type: search, from: build, definition: { mappings: { dynamic: true } } }
+    rounds: 5
+    phases:
+      - { name: idle, durationSec: 900, load: {} }
+    measure: [ resources ]
+
+  - id: autoembed-throughput
+    title: Auto-embedding indexing throughput against a fake provider with fixed latency
+    dataset: { id: synthetic-crud, count: 200000 }
+    embedding: { latencyMs: 150, rateLimitPerSec: 50, dimensions: 1024 }   # fake provider; the limit counts requests
+    index:
+      ns: bench.crud
+      name: embed
+      type: vectorSearch
+      from: build
+      definition: { fields: [ { type: autoEmbed, path: s1, model: voyage-4, modality: text, numDimensions: 1024, similarity: cosine } ] }
+    rounds: 5
+    phases: []
+    measure: [ syncTime, resources ]

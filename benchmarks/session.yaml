@@ -1,0 +1,15 @@
+# Settings for one benchmark session. Every report includes this file. Change it only between
+# sessions, and run the A/A test again after any change (chapter 18).
+hosts:
+  mongot: FILL            # SSH target of the host that runs the mongot container
+  replicaSet: [FILL, FILL, FILL]
+  loadGenerator: FILL     # runs the harness
+instanceType: FILL        # the same type for every host, for example a 16 vCPU, 64 GB machine
+container:
+  cpus: 8                 # docker --cpus for the mongot container
+  memory: 32g             # docker --memory for the mongot container
+mongod:
+  version: FILL           # one version from conformance/reference.yaml
+images:
+  reference: mongodb/mongodb-community-search@sha256:4eab2db5e2516124ca1a0d7cd28cc7061ac331e05f352a9e99f943c0baba8812
+  candidate: FILL         # the Rust image, by digest

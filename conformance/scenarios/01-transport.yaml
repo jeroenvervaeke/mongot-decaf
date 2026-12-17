@@ -1,0 +1,1793 @@
+# Transport and protocol: gRPC methods, request and response headers, OP_MSG framing, built-in
+# commands, dispatch, per-stream cursor rules, envoy headers, load shedding, health and readiness.
+#
+# Conventions used in this file (see the closing notes of the report for format gaps):
+#
+# - `headers` on a client step lists request metadata. A value of `null` means "do not send this
+#   key at all", which is how scenarios remove the runner's default `mongodb-wireversion`.
+#   A `:authority` key means "override the call authority" (gRPC clients expose this as a call
+#   option, not as ordinary metadata).
+# - `expect.headers` is read as a subset match over the response headers: listed keys must match,
+#   unlisted transport headers (content-type and so on) are ignored.
+# - `$$absent` and `$$any` are written as `{ $$absent: true }` and `{ $$any: true }`.
+# - `$$ref` is also used inside `send`, meaning "substitute the captured value".
+# - Scenarios tagged `needs-hook` use one of these proposed extensions, each explained where used:
+#     client.sendRaw: { hex: "..." }       send these exact bytes as one gRPC message
+#     expect.opMsg: { ... }                assert the OP_MSG header and sections of the reply frame
+#     client.method: health                grpc.health.v1.Health/Check, send { service }, reply { status }
+#     client.method: { fullName: "..." }   call an arbitrary gRPC method name
+#     client.method: commandAuthenticated  mongodb.CommandService/AuthenticatedCommandStream
+#     send value { $$repeat: { string, times } }  build a large string without inlining it
+#     embedding.fault.delayMs              hold the embedding call, to keep a query worker busy
+#     mongot: { stopAsync: true }          send SIGTERM and continue without waiting for exit
+#     files: { patchJson: ... }            edit a file under the data directory while mongot is stopped
+#
+# All source paths are relative to src/main/java/com/xgen/mongot/ unless they start with src/.
+
+area: transport
+description: >-
+  gRPC methods and their framing, mongodb-* header validation, built-in commands, dispatch by
+  first key, per-stream cursor ownership, half-close and cancel, envoy retry and shadow headers,
+  load shedding, grpc.health.v1, and the HTTP /health and /ready probes.
+
+scenarios:
+
+  # ---------------------------------------------------------------------------------------------
+  # Built-in commands. All five are registered in CommandRegistry.java:42-48 as SYNC commands that
+  # ignore their arguments (each FACTORY is `(ignored) -> new ...`).
+  # ---------------------------------------------------------------------------------------------
+
+- id: transport.builtin.hello.op-msg
+  title: hello over OP_MSG returns the fixed handshake document
+  source:
+  - src/main/java/com/xgen/mongot/server/command/builtin/HelloCommand.java
+  - src/main/java/com/xgen/mongot/server/command/builtin/WireProtocolCapabilities.java
+  - src/main/java/com/xgen/mongot/server/message/MessageLimits.java
+  tags: [protocol]
+  steps:
+  - client:
+      stream: s1
+      method: command
+      headers: {mongodb-wireversion: "26"}
+      send: {hello: 1, $db: admin}
+    expect:
+      grpcStatus: OK
+      headers: {mongodb-maxwireversion: "26"}         # MongoDbGrpcProtocolInterceptor.java:117-120
+      reply:                                          # HelloCommand.java:27-45, field set is exact
+        isWritablePrimary: true
+        maxBsonObjectSize: 16777216                   # WireProtocolCapabilities.java:11
+        maxMessageSizeBytes: 48000000                 # MessageLimits.java:10
+        maxWriteBatchSize: 100000                     # WireProtocolCapabilities.java:12
+        localTime: {$$type: long}                     # BsonInt64 of currentTimeMillis, not a BSON date (HelloCommand.java:34)
+        minWireVersion: 0                             # WireProtocolCapabilities.java:19
+        maxWireVersion: 2147483646                    # Integer.MAX_VALUE - 1, WireProtocolCapabilities.java:20
+        readOnly: false
+        saslSupportedMechs: ["SCRAM-SHA-1", "SCRAM-SHA-256"]         # WireProtocolCapabilities.java:22-23
+        ok: 1
+
+- id: transport.builtin.hello.ignores-arguments
+  title: hello ignores every argument, including helloOk and client metadata
+  source:
+  - src/main/java/com/xgen/mongot/server/command/builtin/HelloCommand.java
+  tags: [protocol]
+  steps:
+  - client:
+      stream: s1
+      method: command
+      send:
+        hello: 1
+        helloOk: true
+        client: {driver: {name: "conformance", version: "0"}}
+        compression: ["zlib"]
+        $db: admin
+    expect:
+      reply:
+        isWritablePrimary: true
+        maxBsonObjectSize: 16777216
+        maxMessageSizeBytes: 48000000
+        maxWriteBatchSize: 100000
+        localTime: {$$type: long}
+        minWireVersion: 0
+        maxWireVersion: 2147483646
+        readOnly: false
+        saslSupportedMechs: ["SCRAM-SHA-1", "SCRAM-SHA-256"]
+        ok: 1         # no helloOk in the reply even when the request sets it
+
+- id: transport.builtin.ismaster.both-spellings
+  title: isMaster and ismaster both return ismaster true and never helloOk
+  source:
+  - src/main/java/com/xgen/mongot/server/command/builtin/IsMasterCommand.java
+  - src/main/java/com/xgen/mongot/server/command/registry/CommandRegistry.java
+  tags: [protocol]
+  steps:
+  - client: {stream: s1, method: command, send: {isMaster: 1, $db: admin}}
+    expect:
+      reply: &isMasterReply
+                                                # IsMasterCommand.java:32-48
+        ismaster: true
+        maxBsonObjectSize: 16777216
+        maxMessageSizeBytes: 48000000
+        maxWriteBatchSize: 100000
+        localTime: {$$type: long}
+        minWireVersion: 0
+        maxWireVersion: 2147483646
+        readOnly: false
+        saslSupportedMechs: ["SCRAM-SHA-1", "SCRAM-SHA-256"]
+        ok: 1
+  - client: {stream: s1, method: command, send: {ismaster: 1, $db: admin}}           # CommandRegistry.java:46-47
+    expect:
+      reply: *isMasterReply
+
+- id: transport.builtin.buildinfo
+  title: buildinfo (lowercase) reports version 4.2.0
+  source:
+  - src/main/java/com/xgen/mongot/server/command/builtin/BuildInfoCommand.java
+  tags: [protocol]
+  steps:
+  - client: {stream: s1, method: command, send: {buildinfo: 1, $db: admin}}
+    expect:
+      reply:                                    # BuildInfoCommand.java:24-31
+        version: "4.2.0"
+        versionArray: [4, 2, 0, 0]
+        ok: 1
+
+- id: transport.builtin.buildinfo.camel-case-not-registered
+  title: buildInfo in camel case is not registered and fails with CommandNotFound
+  source:
+  - src/main/java/com/xgen/mongot/server/command/registry/CommandRegistry.java
+  - src/main/java/com/xgen/mongot/server/command/registry/CommandNotFoundException.java
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  tags: [protocol, error]
+  steps:
+      # Only BuildInfoCommand.ALT_NAME ("buildinfo") is registered: CommandRegistry.java:42-43.
+  - client: {stream: s1, method: command, send: {buildInfo: 1, $db: admin}}
+    expect:
+      grpcStatus: OK
+      reply: {ok: 0, code: 59, codeName: CommandNotFound, errmsg: "no command registered for buildInfo"}
+
+- id: transport.builtin.ping
+  title: ping returns ok 1 whatever its value
+  source:
+  - src/main/java/com/xgen/mongot/server/command/builtin/PingCommand.java
+  tags: [protocol]
+  steps:
+  - client: {stream: s1, method: command, send: {ping: 1, $db: admin}}
+    expect: {reply: {ok: 1}}                  # PingCommand.java:20
+  - client: {stream: s1, method: command, send: {ping: "anything", extra: [1, 2], $db: admin}}
+    expect: {reply: {ok: 1}}
+
+- id: transport.builtin.on-bson-and-unary
+  title: built-ins also work on the raw BSON stream methods and on the unary manageSearchIndex method
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/BsonMessageCallHandler.java
+  - src/main/java/com/xgen/mongot/server/grpc/ManageSearchIndexUnaryCallHandler.java
+  - src/main/java/com/xgen/mongot/server/grpc/GrpcStreamingServer.java
+  tags: [protocol]
+  steps:
+      # The method name does not pick the command; the first key does (BsonMessageCallHandler.java:47-49,
+      # ManageSearchIndexUnaryCallHandler.java:66). All three methods share one registry.
+  - client: {stream: b1, method: search, send: {ping: 1}}
+    expect: {grpcStatus: OK, reply: {ok: 1}}
+  - client: {stream: b2, method: vectorSearch, send: {buildinfo: 1}}
+    expect: {reply: {version: "4.2.0", versionArray: [4, 2, 0, 0], ok: 1}}
+  - client: {method: manage, send: {hello: 1}}
+    expect:
+      grpcStatus: OK
+      reply:
+        isWritablePrimary: true
+        maxBsonObjectSize: 16777216
+        maxMessageSizeBytes: 48000000
+        maxWriteBatchSize: 100000
+        localTime: {$$type: long}
+        minWireVersion: 0
+        maxWireVersion: 2147483646
+        readOnly: false
+        saslSupportedMechs: ["SCRAM-SHA-1", "SCRAM-SHA-256"]
+        ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # Unknown commands and dispatch by first key.
+  # ---------------------------------------------------------------------------------------------
+
+- id: transport.dispatch.unknown-command.op-msg
+  title: an unknown command over OP_MSG gets code 59 in-band and the stream stays usable
+  source:
+  - src/main/java/com/xgen/mongot/server/command/registry/CommandRegistry.java
+  - src/main/java/com/xgen/mongot/server/command/registry/CommandNotFoundException.java
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  - src/main/java/com/xgen/mongot/server/message/MessageUtils.java
+  tags: [protocol, error]
+  steps:
+  - client: {stream: s1, method: command, send: {frobnicate: 1, $db: admin}}
+    expect:
+      grpcStatus: OK
+          # ServerCallHandler.java:262-265, MessageUtils.java:67-73 (field order ok, code, codeName, errmsg)
+      reply: {ok: 0, code: 59, codeName: CommandNotFound, errmsg: "no command registered for frobnicate"}
+  - client: {stream: s1, method: command, send: {ping: 1, $db: admin}}
+    expect: {reply: {ok: 1}}
+
+- id: transport.dispatch.unknown-command.bson-stream
+  title: an unknown command on the BSON search stream gets code 59 in-band
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  - src/main/java/com/xgen/mongot/server/command/registry/CommandNotFoundException.java
+  tags: [protocol, error]
+  steps:
+  - client: {stream: b1, method: search, send: {frobnicate: 1}}
+    expect:
+      grpcStatus: OK
+      reply: {ok: 0, code: 59, codeName: CommandNotFound, errmsg: "no command registered for frobnicate"}
+
+- id: transport.dispatch.unknown-command.unary
+  title: an unknown command on the unary manageSearchIndex method gets code 59 and status OK
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ManageSearchIndexUnaryCallHandler.java
+  tags: [protocol, error]
+  steps:
+  - client: {method: manage, send: {frobnicate: 1}}
+    expect:
+      grpcStatus: OK              # errors are always a BSON body then onCompleted, ManageSearchIndexUnaryCallHandler.java:130-139
+      reply: {ok: 0, code: 59, codeName: CommandNotFound, errmsg: "no command registered for frobnicate"}
+
+- id: transport.dispatch.case-sensitive
+  title: command names are case sensitive
+  source:
+  - src/main/java/com/xgen/mongot/server/command/registry/CommandRegistry.java
+  tags: [protocol, error]
+  steps:
+      # CommandRegistry.java:69-75 is a plain map lookup.
+  - client: {stream: s1, method: command, send: {Ping: 1, $db: admin}}
+    expect: {reply: {ok: 0, code: 59, codeName: CommandNotFound, errmsg: "no command registered for Ping"}}
+  - client: {stream: s1, method: command, send: {HELLO: 1, $db: admin}}
+    expect: {reply: {ok: 0, code: 59, codeName: CommandNotFound, errmsg: "no command registered for HELLO"}}
+  - client: {stream: s1, method: command, send: {ISMASTER: 1, $db: admin}}
+    expect: {reply: {ok: 0, code: 59, codeName: CommandNotFound, errmsg: "no command registered for ISMASTER"}}
+
+- id: transport.dispatch.first-key-only
+  title: only the first key names the command, so a document that starts with $db is unknown
+  source:
+  - src/main/java/com/xgen/mongot/server/command/WireCommandParser.java
+  - src/main/java/com/xgen/mongot/server/grpc/BsonMessageCallHandler.java
+  tags: [protocol, error]
+  steps:
+  - client: {stream: s1, method: command, send: {$db: admin, ping: 1}}           # WireCommandParser.java:22
+    expect: {reply: {ok: 0, code: 59, codeName: CommandNotFound, errmsg: "no command registered for $db"}}
+  - client: {stream: b1, method: search, send: {$db: admin, ping: 1}}             # BsonMessageCallHandler.java:47-49
+    expect: {reply: {ok: 0, code: 59, codeName: CommandNotFound, errmsg: "no command registered for $db"}}
+
+- id: transport.dispatch.searchbeta-alias
+  title: searchBeta is registered as an alias of search
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommandsRegister.java
+  tags: [protocol, error]
+  steps:
+      # SearchCommandsRegister.java:118-119 registers searchBeta. Sending it with no fields reaches the
+      # search parser rather than CommandNotFound. The parse error text belongs to the search area,
+      # so only "not code 59" is asserted here.
+  - client: {stream: s1, method: command, send: {searchBeta: movies, $db: test}}
+    expect:
+      reply: {ok: 0, errmsg: {$$type: string}, code: {$$absent: true}}
+
+- id: transport.dispatch.empty-document.op-msg
+  title: an OP_MSG body with no keys fails in-band with a fixed message
+  source:
+  - src/main/java/com/xgen/mongot/server/command/WireCommandParser.java
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  tags: [protocol, error]
+  steps:
+  - client: {stream: s1, method: command, send: {}}
+    expect:
+      grpcStatus: OK
+      reply: {ok: 0, errmsg: "invalid command format; expected at least one body key"}         # WireCommandParser.java:24-25
+
+- id: transport.dispatch.empty-document.bson-and-unary
+  title: an empty BSON document on the BSON stream and the unary method fails in-band
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/BsonMessageCallHandler.java
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  - src/main/java/com/xgen/mongot/server/grpc/ManageSearchIndexUnaryCallHandler.java
+  tags: [protocol, error]
+  steps:
+      # RawBsonDocument.getFirstKey throws NoSuchElementException on an empty document (the same
+      # exception WireCommandParser.java:24 catches). The BSON paths do not catch it, so the reply is
+      # createErrorBody(message or "unknown error") at ServerCallHandler.java:273-276 and
+      # ManageSearchIndexUnaryCallHandler.java:133-137. The Java driver throws it without a
+      # message, which makes the text "unknown error"; that comes from the driver, not from mongot
+      # code, so the match is kept to the type.
+  - client: {stream: b1, method: search, send: {}}
+    expect: {grpcStatus: OK, reply: {ok: 0, errmsg: {$$type: string}}}
+  - client: {method: manage, send: {}}
+    expect: {grpcStatus: OK, reply: {ok: 0, errmsg: {$$type: string}}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Request header validation. MongoDbGrpcProtocolInterceptor applies only to
+  # mongodb.CommandService (MongoDbGrpcProtocolInterceptor.java:34-39). On failure it sends response
+  # headers carrying mongodb-maxwireversion, then closes the call (lines 41-48).
+  # ---------------------------------------------------------------------------------------------
+
+- id: transport.headers.wireversion.missing
+  title: a CommandService stream without mongodb-wireversion fails with FAILED_PRECONDITION
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/MongoDbGrpcProtocolInterceptor.java
+  - src/main/java/com/xgen/mongot/server/grpc/GrpcMetadata.java
+  tags: [protocol, error]
+  steps:
+  - client:
+      stream: s1
+      method: command
+      headers: {mongodb-wireversion: null}
+      send: {ping: 1, $db: admin}
+    expect:
+      grpcStatus: FAILED_PRECONDITION
+          # MongoDbGrpcProtocolInterceptor.java:86-91
+      grpcMessage: "Clients must specify the server wire version they are targeting in the \"mongodb-wireversion\" metadata entry"
+      headers: {mongodb-maxwireversion: "26"}          # MongoDbGrpcProtocolInterceptor.java:44-46
+      reply: {$$absent: true}
+
+- id: transport.headers.wireversion.too-high
+  title: a wire version above 26 fails with FAILED_PRECONDITION naming both versions
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/MongoDbGrpcProtocolInterceptor.java
+  tags: [protocol, error]
+  steps:
+  - client: {stream: s1, method: command, headers: {mongodb-wireversion: "27"}, send: {ping: 1, $db: admin}}
+    expect:
+      grpcStatus: FAILED_PRECONDITION
+      grpcMessage: "Provided wire version (27) exceeds cluster's max wire version (26)"       # MongoDbGrpcProtocolInterceptor.java:83-85
+      headers: {mongodb-maxwireversion: "26"}
+  - client: {stream: s2, method: command, headers: {mongodb-wireversion: "2147483647"}, send: {ping: 1, $db: admin}}
+    expect:
+      grpcStatus: FAILED_PRECONDITION
+      grpcMessage: "Provided wire version (2147483647) exceeds cluster's max wire version (26)"
+
+- id: transport.headers.wireversion.accepted-values
+  title: any integer up to 26 is accepted, including 0, negative numbers, a plus sign and leading zeros
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/MongoDbGrpcProtocolInterceptor.java
+  - src/main/java/com/xgen/mongot/server/grpc/GrpcMetadata.java
+  tags: [protocol]
+  steps:
+      # GrpcMetadata.java:18-20 parses with Integer.parseInt, which accepts "+26", "026" and "-5".
+      # MongoDbGrpcProtocolInterceptor.java:75-76 only checks the upper bound.
+  - client: {stream: s1, method: command, headers: {mongodb-wireversion: "26"}, send: {ping: 1, $db: admin}}
+    expect: {grpcStatus: OK, reply: {ok: 1}, headers: {mongodb-maxwireversion: "26"}}
+  - client: {stream: s2, method: command, headers: {mongodb-wireversion: "0"}, send: {ping: 1, $db: admin}}
+    expect: {reply: {ok: 1}}
+  - client: {stream: s3, method: command, headers: {mongodb-wireversion: "-5"}, send: {ping: 1, $db: admin}}
+    expect: {reply: {ok: 1}}
+  - client: {stream: s4, method: command, headers: {mongodb-wireversion: "+26"}, send: {ping: 1, $db: admin}}
+    expect: {reply: {ok: 1}}
+  - client: {stream: s5, method: command, headers: {mongodb-wireversion: "021"}, send: {ping: 1, $db: admin}}
+    expect: {reply: {ok: 1}}
+
+- id: transport.headers.wireversion.not-an-integer
+  title: a non-integer wire version fails with INVALID_ARGUMENT quoting the raw value
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/MongoDbGrpcProtocolInterceptor.java
+  tags: [protocol, error]
+  steps:
+  - client: {stream: s1, method: command, headers: {mongodb-wireversion: "abc"}, send: {ping: 1, $db: admin}}
+    expect:
+      grpcStatus: INVALID_ARGUMENT
+      grpcMessage: 'Invalid wire version: "abc"'         # MongoDbGrpcProtocolInterceptor.java:67-73
+      headers: {mongodb-maxwireversion: "26"}
+  - client: {stream: s2, method: command, headers: {mongodb-wireversion: "21.0"}, send: {ping: 1, $db: admin}}
+    expect: {grpcStatus: INVALID_ARGUMENT, grpcMessage: "Invalid wire version: \"21.0\""}
+      # One past Integer.MAX_VALUE does not parse as an int.
+  - client: {stream: s3, method: command, headers: {mongodb-wireversion: "2147483648"}, send: {ping: 1, $db: admin}}
+    expect: {grpcStatus: INVALID_ARGUMENT, grpcMessage: "Invalid wire version: \"2147483648\""}
+  - client: {stream: s4, method: command, headers: {mongodb-wireversion: ""}, send: {ping: 1, $db: admin}}
+    expect: {grpcStatus: INVALID_ARGUMENT, grpcMessage: "Invalid wire version: \"\""}
+
+- id: transport.headers.unknown-reserved-key
+  title: any mongodb-* request key other than the three allowed ones fails with INVALID_ARGUMENT
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/MongoDbGrpcProtocolInterceptor.java
+  tags: [protocol, error]
+  steps:
+  - client:
+      stream: s1
+      method: command
+      headers: {mongodb-wireversion: "26", mongodb-foo: "1"}
+      send: {ping: 1, $db: admin}
+    expect:
+      grpcStatus: INVALID_ARGUMENT
+      grpcMessage: 'Unrecognized reserved metadata key: "mongodb-foo"'       # MongoDbGrpcProtocolInterceptor.java:95-99
+      headers: {mongodb-maxwireversion: "26"}
+      # Binary keys use the same prefix test on the full key name.
+  - client:
+      stream: s2
+      method: command
+      headers: {mongodb-wireversion: "26", mongodb-trace-bin: "AAE="}
+      send: {ping: 1, $db: admin}
+    expect: {grpcStatus: INVALID_ARGUMENT, grpcMessage: "Unrecognized reserved metadata key: \"mongodb-trace-bin\""}
+      # The prefix alone is a reserved key too.
+  - client:
+      stream: s3
+      method: command
+      headers: {mongodb-wireversion: "26", "mongodb-": "x"}
+      send: {ping: 1, $db: admin}
+    expect: {grpcStatus: INVALID_ARGUMENT, grpcMessage: "Unrecognized reserved metadata key: \"mongodb-\""}
+
+- id: transport.headers.non-reserved-keys-allowed
+  title: keys that merely contain mongodb, and mongodb-client with any value, are accepted
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/MongoDbGrpcProtocolInterceptor.java
+  tags: [protocol]
+  steps:
+      # Only keys that start with "mongodb-" are checked (line 96); mongodb-client is allowed and
+      # never validated (lines 25-29, 113).
+  - client:
+      stream: s1
+      method: command
+      headers:
+        mongodb-wireversion: "26"
+        mongodb-client: "{\"driver\":{\"name\":\"not json either way\"}}"
+        x-mongodb-foo: "1"
+        mongodbx-foo: "1"
+      send: {ping: 1, $db: admin}
+    expect: {grpcStatus: OK, reply: {ok: 1}}
+
+- id: transport.headers.clientid
+  title: mongodb-clientid must parse with java.util.UUID.fromString
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/MongoDbGrpcProtocolInterceptor.java
+  - src/main/java/com/xgen/mongot/server/grpc/GrpcMetadata.java
+  tags: [protocol, error]
+  steps:
+  - client:
+      stream: s1
+      method: command
+      headers: {mongodb-wireversion: "26", mongodb-clientid: "8d3c2c1e-6c3b-4f5e-9b9a-0a1b2c3d4e5f"}
+      send: {ping: 1, $db: admin}
+    expect: {grpcStatus: OK, reply: {ok: 1}}
+  - client:
+      stream: s2
+      method: command
+      headers: {mongodb-wireversion: "26", mongodb-clientid: "8D3C2C1E-6C3B-4F5E-9B9A-0A1B2C3D4E5F"}
+      send: {ping: 1, $db: admin}
+    expect: {grpcStatus: OK, reply: {ok: 1}}
+      # UUID.fromString (GrpcMetadata.java:32-34) accepts five dash-separated hex groups of any
+      # length up to 36 characters, so this short form is valid. A port must accept it too.
+  - client:
+      stream: s3
+      method: command
+      headers: {mongodb-wireversion: "26", mongodb-clientid: "1-2-3-4-5"}
+      send: {ping: 1, $db: admin}
+    expect: {grpcStatus: OK, reply: {ok: 1}}
+  - client:
+      stream: s4
+      method: command
+      headers: {mongodb-wireversion: "26", mongodb-clientid: "not-a-uuid"}
+      send: {ping: 1, $db: admin}
+    expect:
+      grpcStatus: INVALID_ARGUMENT
+      grpcMessage: 'The provided client ID ("not-a-uuid") is not a valid UUID'       # MongoDbGrpcProtocolInterceptor.java:102-111
+      headers: {mongodb-maxwireversion: "26"}
+  - client:
+      stream: s5
+      method: command
+      headers: {mongodb-wireversion: "26", mongodb-clientid: ""}
+      send: {ping: 1, $db: admin}
+    expect: {grpcStatus: INVALID_ARGUMENT, grpcMessage: "The provided client ID (\"\") is not a valid UUID"}
+
+- id: transport.headers.check-order
+  title: header checks run in order wire version, then unknown keys, then client id
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/MongoDbGrpcProtocolInterceptor.java
+  tags: [protocol, error]
+  steps:
+      # checkRequestHeaders returns at the first failure: lines 62-93, then 95-100, then 102-111.
+  - client:
+      stream: s1
+      method: command
+      headers: {mongodb-wireversion: "99", mongodb-foo: "1", mongodb-clientid: "bad"}
+      send: {ping: 1, $db: admin}
+    expect:
+      grpcStatus: FAILED_PRECONDITION
+      grpcMessage: "Provided wire version (99) exceeds cluster's max wire version (26)"
+  - client:
+      stream: s2
+      method: command
+      headers: {mongodb-wireversion: "26", mongodb-foo: "1", mongodb-clientid: "bad"}
+      send: {ping: 1, $db: admin}
+    expect:
+      grpcStatus: INVALID_ARGUMENT
+      grpcMessage: "Unrecognized reserved metadata key: \"mongodb-foo\""
+
+- id: transport.headers.bson-service-not-checked
+  title: BsonCommandService and the unary method skip all mongodb-* checks and send no maxwireversion header
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/MongoDbGrpcProtocolInterceptor.java
+  - src/main/java/com/xgen/mongot/server/grpc/CommandStreamMethods.java
+  tags: [protocol]
+  steps:
+      # The interceptor returns early for any service other than mongodb.CommandService (lines 34-39),
+      # and only the wrapped call adds mongodb-maxwireversion (lines 51-58).
+  - client:
+      stream: b1
+      method: search
+      headers: {mongodb-wireversion: null, mongodb-foo: "1", mongodb-clientid: "bad"}
+      send: {ping: 1}
+    expect:
+      grpcStatus: OK
+      reply: {ok: 1}
+      headers: {mongodb-maxwireversion: {$$absent: true}}
+  - client:
+      stream: b2
+      method: vectorSearch
+      headers: {mongodb-wireversion: "99"}
+      send: {ping: 1}
+    expect: {grpcStatus: OK, reply: {ok: 1}, headers: {mongodb-maxwireversion: {$$absent: true}}}
+  - client:
+      method: manage
+      headers: {mongodb-wireversion: "abc", mongodb-foo: "1"}
+      send: {ping: 1}
+    expect: {grpcStatus: OK, reply: {ok: 1}, headers: {mongodb-maxwireversion: {$$absent: true}}}
+
+- id: transport.headers.authenticated-stream
+  title: AuthenticatedCommandStream behaves exactly like UnauthenticatedCommandStream
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/CommandStreamMethods.java
+  - src/main/java/com/xgen/mongot/server/grpc/GrpcStreamingServer.java
+  tags: [protocol, needs-hook]
+    # Missing hook: the format's `method: command` does not say which of the two CommandService
+    # methods it calls. Proposed `method: commandAuthenticated` for the second one. Both are bound
+    # to the same handler at GrpcStreamingServer.java:286-292 and both get the header checks
+    # because they share the service name.
+  steps:
+  - client: {stream: s1, method: commandAuthenticated, headers: {mongodb-wireversion: "26"}, send: {ping: 1, $db: admin}}
+    expect: {grpcStatus: OK, reply: {ok: 1}, headers: {mongodb-maxwireversion: "26"}}
+  - client: {stream: s2, method: commandAuthenticated, headers: {mongodb-wireversion: "27"}, send: {ping: 1, $db: admin}}
+    expect:
+      grpcStatus: FAILED_PRECONDITION
+      grpcMessage: "Provided wire version (27) exceeds cluster's max wire version (26)"
+
+- id: transport.grpc.unknown-method
+  title: a method name the server does not register gets UNIMPLEMENTED
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/GrpcStreamingServer.java
+  - src/main/java/com/xgen/mongot/server/grpc/CommandStreamMethods.java
+  tags: [protocol, error, needs-hook]
+    # Missing hook: calling an arbitrary method name. Proposed `method: { fullName: ... }`.
+    # The server registers exactly the methods at GrpcStreamingServer.java:284-303. The status for
+    # any other name comes from the gRPC library (grpc-java and tonic both answer UNIMPLEMENTED),
+    # so the message is not asserted.
+  steps:
+  - client: {stream: s1, method: {fullName: "mongodb.CommandService/Frobnicate"}, send: {ping: 1}}
+    expect: {grpcStatus: UNIMPLEMENTED}
+  - client: {stream: s2, method: {fullName: "mongodb.BsonCommandService/getMore"}, send: {ping: 1}}
+    expect: {grpcStatus: UNIMPLEMENTED}
+
+- id: transport.grpc.max-inbound-message-size
+  title: a gRPC message over 48,000,000 bytes is rejected with RESOURCE_EXHAUSTED
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/GrpcStreamingServer.java
+  - src/main/java/com/xgen/mongot/cursor/CursorConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  tags: [protocol, error, needs-hook]
+    # Missing hook: a way to build a 48 MB document without inlining it. Proposed `$$repeat`.
+    # The limit is maxInboundMessageSize (GrpcStreamingServer.java:304), which community sets to
+    # CursorConfig.DEFAULT_MESSAGE_SIZE_LIMIT, 48,000,000 bytes (CursorConfig.java:19,
+    # OnPremMongotBootstrapper.java:1142). The status and text come from grpc-java's deframer, so
+    # only the limit value is asserted in the message.
+  steps:
+  - client:
+      stream: b1
+      method: search
+      send: {ping: 1, pad: {$$repeat: {string: "x", times: 48000000}}}
+    expect:
+      grpcStatus: RESOURCE_EXHAUSTED
+      grpcMessage: {$$contains: "48000000"}
+      # A message just under the limit is accepted.
+  - client:
+      stream: b2
+      method: search
+      send: {ping: 1, pad: {$$repeat: {string: "x", times: 47999000}}}
+    expect: {grpcStatus: OK, reply: {ok: 1}}
+
+  # ---------------------------------------------------------------------------------------------
+  # OP_MSG framing. Frames are written as hex because the format's `send` always produces a
+  # well-formed single-section frame. Each frame uses requestID 42 (0x2a) unless stated.
+  # ---------------------------------------------------------------------------------------------
+
+- id: transport.opmsg.reply-frame
+  title: the reply frame has requestID 17, responseTo the request id, flags 0 and one kind 0 section
+  source:
+  - src/main/java/com/xgen/mongot/server/message/MessageMessage.java
+  - src/main/java/com/xgen/mongot/server/message/MessageSectionBody.java
+  - src/main/java/com/xgen/mongot/server/grpc/WireMessageCallHandler.java
+  tags: [protocol, needs-hook]
+    # Missing hooks: `sendRaw` (to control requestID) and `expect.opMsg` (to see the frame header).
+  steps:
+  - client:
+      stream: s1
+      method: command
+      sendRaw: {hex: "240000002a00000000000000dd07000000000000000f0000001070696e67000100000000"}         # {ping: 1}
+    expect:
+      opMsg:
+        messageLength: 34                # 16 header + 4 flagBits + 1 kind + 13 for {ok: int32 1}, MessageMessage.java:44-51
+        requestId: 17                    # hard-coded, MessageMessage.java:16
+        responseTo: 42                   # the request's requestID, MessageMessage.java:26-27
+        opCode: 2013
+        flagBits: 0                      # MessageMessage.java:27
+        sections: [{kind: 0, body: {ok: 1}}]
+
+- id: transport.opmsg.bad-opcode
+  title: a frame whose opCode is not 2013 fails the gRPC call instead of getting an error document
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/MessageMarshaller.java
+  - src/main/java/com/xgen/mongot/server/message/OpCode.java
+  tags: [protocol, error, needs-hook]
+    # Missing hook: `sendRaw`. MessageMarshaller.parse throws Status.INTERNAL "cannot decode OP_MSG"
+    # (MessageMarshaller.java:61-66). How a marshaller failure reaches the client is decided by
+    # grpc-java (it either keeps that status or closes with UNKNOWN "Application error processing
+    # RPC"), so the match allows both. Rust must pick one of the two.
+  steps:
+      # OP_QUERY (2004) is a known opcode but not MSG: MessageMarshaller.java:51-52.
+  - client: {stream: s1, method: command, sendRaw: {hex: "240000002a00000000000000d407000000000000000f0000001070696e67000100000000"}}
+    expect: &decodeFailure
+      grpcStatus: {$$regex: "^(INTERNAL|UNKNOWN)$"}
+      grpcMessage: {$$regex: "^(cannot decode OP_MSG|Application error processing RPC)$"}
+      # 9999 is not in OpCode.fromCode at all: OpCode.java:38.
+  - client: {stream: s2, method: command, sendRaw: {hex: "240000002a000000000000000f27000000000000000f0000001070696e67000100000000"}}
+    expect: *decodeFailure
+
+- id: transport.opmsg.bad-header
+  title: frames shorter than 16 bytes or declaring a length below 16 fail the call
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/MessageMarshaller.java
+  tags: [protocol, error, needs-hook]
+    # Missing hook: `sendRaw`. See transport.opmsg.bad-opcode for the status rule.
+  steps:
+  - client: {stream: s1, method: command, sendRaw: {hex: "240000002a0000000000"}}           # 10 bytes, MessageMarshaller.java:70-74
+    expect:
+      grpcStatus: {$$regex: "^(INTERNAL|UNKNOWN)$"}
+      grpcMessage: {$$regex: "^(cannot decode OP_MSG|Application error processing RPC)$"}
+  - client: {stream: s2, method: command, sendRaw: {hex: "0f0000002a00000000000000dd07000000000000000f0000001070696e67000100000000"}}           # messageLength 15, lines 81-85
+    expect:
+      grpcStatus: {$$regex: "^(INTERNAL|UNKNOWN)$"}
+      grpcMessage: {$$regex: "^(cannot decode OP_MSG|Application error processing RPC)$"}
+      # messageLength 18 leaves 2 body bytes, too few for flagBits (MessageMessage.java:32).
+  - client: {stream: s3, method: command, sendRaw: {hex: "120000002a00000000000000dd0700000000"}}
+    expect:
+      grpcStatus: {$$regex: "^(INTERNAL|UNKNOWN)$"}
+      grpcMessage: {$$regex: "^(cannot decode OP_MSG|Application error processing RPC)$"}
+
+- id: transport.opmsg.bad-section
+  title: an unknown section kind or a BSON length past the end of the frame fails the call
+  source:
+  - src/main/java/com/xgen/mongot/server/message/MessageSection.java
+  - src/main/java/com/xgen/mongot/server/message/MessageUtils.java
+  - src/main/java/com/xgen/mongot/server/grpc/MessageMarshaller.java
+  tags: [protocol, error, needs-hook]
+    # Missing hook: `sendRaw`.
+  steps:
+  - client: {stream: s1, method: command, sendRaw: {hex: "240000002a00000000000000dd07000000000000020f0000001070696e67000100000000"}}           # kind 2, MessageSection.java:19
+    expect:
+      grpcStatus: {$$regex: "^(INTERNAL|UNKNOWN)$"}
+      grpcMessage: {$$regex: "^(cannot decode OP_MSG|Application error processing RPC)$"}
+  - client: {stream: s2, method: command, sendRaw: {hex: "240000002a00000000000000dd0700000000000000e80300001070696e67000100000000"}}           # BSON length 1000, MessageUtils.java:46-48
+    expect:
+      grpcStatus: {$$regex: "^(INTERNAL|UNKNOWN)$"}
+      grpcMessage: {$$regex: "^(cannot decode OP_MSG|Application error processing RPC)$"}
+
+- id: transport.opmsg.section-rules
+  title: a frame without sections, or whose first section is kind 1, fails in-band and keeps the stream
+  source:
+  - src/main/java/com/xgen/mongot/server/command/WireCommandParser.java
+  - src/main/java/com/xgen/mongot/server/message/MessageMessage.java
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  tags: [protocol, error, needs-hook]
+    # Missing hook: `sendRaw`. These pass the marshaller and fail in WireCommandParser, whose
+    # IllegalArgumentException becomes {ok: 0, errmsg} (ServerCallHandler.java:273-277).
+  steps:
+  - client: {stream: s1, method: command, sendRaw: {hex: "140000002a00000000000000dd07000000000000"}}           # flagBits only
+    expect:
+      grpcStatus: OK
+      reply: {ok: 0, errmsg: "OP_MSG must have at least one body section"}         # WireCommandParser.java:16
+      # kind 1 sequence "documents" with {a: 1}, then kind 0 {ping: 1}.
+  - client:
+      stream: s1
+      method: command
+      sendRaw: {hex: "3f0000002a00000000000000dd07000000000000011a000000646f63756d656e7473000c0000001061000100000000000f0000001070696e67000100000000"}
+    expect:
+      reply: {ok: 0, errmsg: "OP_MSG must have first section as a body section"}         # WireCommandParser.java:18-19
+  - client: {stream: s1, method: command, send: {ping: 1, $db: admin}}
+    expect: {reply: {ok: 1}}
+
+- id: transport.opmsg.tolerated-shapes
+  title: extra sections, flag bits, trailing bytes and a wrong messageLength are tolerated
+  source:
+  - src/main/java/com/xgen/mongot/server/message/MessageMessage.java
+  - src/main/java/com/xgen/mongot/server/grpc/MessageMarshaller.java
+  - src/main/java/com/xgen/mongot/server/command/WireCommandParser.java
+  tags: [protocol, needs-hook]
+    # Missing hook: `sendRaw`. Each frame carries {ping: 1} first, so the reply is {ok: 1}.
+  steps:
+      # kind 0 then a kind 1 sequence: kind 1 is parsed and never merged into the command body.
+  - client: {stream: s1, method: command, sendRaw: {hex: "3f0000002a00000000000000dd07000000000000000f0000001070696e67000100000000011a000000646f63756d656e7473000c0000001061000100000000"}}
+    expect: {reply: {ok: 1}}
+      # A second kind 0 section {foo: 1} is ignored; only sections[0] is read (WireCommandParser.java:17).
+  - client: {stream: s1, method: command, sendRaw: {hex: "330000002a00000000000000dd07000000000000000f0000001070696e67000100000000000e00000010666f6f000100000000"}}
+    expect: {reply: {ok: 1}}
+      # checksumPresent (bit 0) with a 4-byte trailer: fewer than 5 bytes remain, so the section
+      # loop stops (MessageMessage.java:35). The checksum is not verified.
+  - client: {stream: s1, method: command, sendRaw: {hex: "280000002a00000000000000dd07000001000000000f0000001070696e67000100000000deadbeef"}}
+    expect: {reply: {ok: 1}}
+      # moreToCome (bit 1) is ignored; mongot still replies.
+  - client: {stream: s1, method: command, sendRaw: {hex: "240000002a00000000000000dd07000002000000000f0000001070696e67000100000000"}}
+    expect: {reply: {ok: 1}}
+      # Three trailing bytes after the last section are ignored.
+  - client: {stream: s1, method: command, sendRaw: {hex: "270000002a00000000000000dd07000000000000000f0000001070696e67000100000000010203"}}
+    expect: {reply: {ok: 1}}
+      # messageLength 200 on a 36-byte frame: readNBytes returns what is there (MessageMarshaller.java:53-55).
+  - client: {stream: s1, method: command, sendRaw: {hex: "c80000002a00000000000000dd07000000000000000f0000001070696e67000100000000"}}
+    expect: {reply: {ok: 1}}
+      # messageLength 20 on a 36-byte frame: only flagBits are read, so there is no section.
+  - client: {stream: s1, method: command, sendRaw: {hex: "140000002a00000000000000dd07000000000000000f0000001070696e67000100000000"}}
+    expect: {reply: {ok: 0, errmsg: "OP_MSG must have at least one body section"}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Stream rules: cursor ownership, half-close, cancel. ServerCallHandler.java:191-204 runs after
+  # the factory has parsed the command, so parse errors win over stream errors.
+  # ---------------------------------------------------------------------------------------------
+
+- id: transport.stream.getmore-on-fresh-stream
+  title: getMore on a stream that created no cursor fails with "gRPC stream is broken"
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  - src/main/java/com/xgen/mongot/server/command/search/GetMoreCommand.java
+  tags: [protocol, error]
+  steps:
+  - client: {stream: b1, method: search, send: {getMore: {$numberLong: "12345"}, $db: test, collection: movies}}
+    expect:
+      grpcStatus: OK
+      reply: {ok: 0, errmsg: "gRPC stream is broken"}          # ServerCallHandler.java:192-194
+  - client: {stream: s1, method: command, send: {getMore: {$numberLong: "12345"}, $db: test, collection: movies}}
+    expect: {reply: {ok: 0, errmsg: "gRPC stream is broken"}}
+      # The stream is still usable afterwards.
+  - client: {stream: b1, method: search, send: {ping: 1}}
+    expect: {reply: {ok: 1}}
+
+- id: transport.stream.killcursors-on-fresh-stream
+  title: killCursors on a stream that created no cursor fails, even with an empty list
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  - src/main/java/com/xgen/mongot/server/command/search/KillCursorsCommand.java
+  tags: [protocol, error]
+  steps:
+  - client: {stream: b1, method: search, send: {killCursors: movies, cursors: [$numberLong: "12345"], $db: test}}
+    expect: {reply: {ok: 0, errmsg: "gRPC stream is broken"}}
+      # The emptiness check is on created cursors, not addressed ones (ServerCallHandler.java:192).
+  - client: {stream: b1, method: search, send: {killCursors: movies, cursors: [], $db: test}}
+    expect: {reply: {ok: 0, errmsg: "gRPC stream is broken"}}
+
+- id: transport.stream.parse-errors-before-stream-checks
+  title: malformed getMore and killCursors report parse errors, not the stream error
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/GetMoreCommandDefinition.java
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/KillCursorsCommandDefinition.java
+  - src/main/java/com/xgen/mongot/util/bson/parser/BsonParseException.java
+  - src/main/java/com/xgen/mongot/util/bson/parser/BsonParseContext.java
+  - src/main/java/com/xgen/mongot/util/bson/parser/LongField.java
+  - src/main/java/com/xgen/mongot/util/bson/parser/NumericField.java
+  tags: [protocol, error]
+  steps:
+      # factory.create at ServerCallHandler.java:189 runs before the checks at lines 192-204. The
+      # BsonParseException text is '"<path>" <description>' (BsonParseException.java:19-27).
+  - client: {stream: b1, method: search, send: {getMore: 0, $db: test, collection: movies}}
+    expect: {reply: {ok: 0, errmsg: "\"getMore\" must be positive"}}           # NumericField.java:67
+  - client: {stream: b1, method: search, send: {getMore: "abc", $db: test, collection: movies}}
+    expect: {reply: {ok: 0, errmsg: "\"getMore\" must be a number"}}           # LongField.java:86
+  - client: {stream: b1, method: search, send: {getMore: 1.5, $db: test, collection: movies}}
+    expect: {reply: {ok: 0, errmsg: "\"getMore\" must be a long"}}             # LongField.java:80
+  - client: {stream: b1, method: search, send: {killCursors: movies, $db: test}}
+    expect: {reply: {ok: 0, errmsg: "\"cursors\" is required"}}
+      # Element paths are built by BsonParseContext.arrayElement; the exact rendering of the
+      # element path goes through FieldPath, so only the description is pinned.
+  - client: {stream: b1, method: search, send: {killCursors: movies, cursors: [0], $db: test}}
+    expect: {reply: {ok: 0, errmsg: {$$contains: "must be positive"}}}
+
+- id: transport.stream.cursor-ownership
+  title: getMore and killCursors only address cursors created on the same stream
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  - src/main/java/com/xgen/mongot/server/command/search/GetMoreCommand.java
+  - src/main/java/com/xgen/mongot/server/command/search/KillCursorsCommand.java
+  tags: [protocol, error]
+  setup: &movies
+    mongod:
+      topology: replicaSet
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs:
+        - {_id: 1, title: "The Godfather"}
+        - {_id: 2, title: "Heat"}
+        - {_id: 3, title: "Alien"}
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+      # batchSize 1 over 3 matches leaves the cursor open (AdjustableBatchSizeStrategy uses
+      # batchSize as is). The rest of the reply shape is covered by the search and cursor areas.
+  - client:
+      stream: a
+      method: search
+      send: &search1
+        search: movies
+        $db: test
+        collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}
+        query: {index: default, exists: {path: title}}
+        cursorOptions: {batchSize: 1}
+    expect: &openCursor
+      reply: {$$partial: {ok: 1, cursor: {$$partial: {id: {$$ne: {$numberLong: "0"}}}}}}
+    capture: {cidA: reply.cursor.id}
+  - client: {stream: b, method: search, send: *search1}
+    expect: *openCursor
+    capture: {cidB: reply.cursor.id}
+      # Stream b owns cidB only.
+  - client: {stream: b, method: search, send: {getMore: {$$ref: cidA}, $db: test, collection: movies}}
+    expect:
+      reply: {ok: 0, errmsg: "getMore addresses a cursor that was not created by this gRPC stream"}         # ServerCallHandler.java:199-204
+  - client: {stream: b, method: search, send: {killCursors: movies, cursors: [$$ref: cidB, $$ref: cidA], $db: test}}
+    expect:
+      reply: {ok: 0, errmsg: "killCursors addresses a cursor that was not created by this gRPC stream"}
+      # The rejected killCursors did not run, so cidB is still alive and cidA was untouched.
+  - client: {stream: b, method: search, send: {getMore: {$$ref: cidB}, $db: test, collection: movies}}
+    expect: {reply: {$$partial: {ok: 1}}}
+  - client: {stream: a, method: search, send: {getMore: {$$ref: cidA}, $db: test, collection: movies}}
+    expect: {reply: {$$partial: {ok: 1}}}
+      # A third stream that never ran a search is "broken" even for an id that exists.
+  - client: {stream: c, method: search, send: {getMore: {$$ref: cidA}, $db: test, collection: movies}}
+    expect: {reply: {ok: 0, errmsg: "gRPC stream is broken"}}
+
+- id: transport.stream.killcursors-reply
+  title: killCursors reports every requested id as killed, as longs, with ok 1.0
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/KillCursorsCommand.java
+  - src/main/java/com/xgen/mongot/util/mongodb/serialization/KillCursorsResponseProxy.java
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client: {stream: a, method: search, send: *search1}
+    expect: *openCursor
+    capture: {cid: reply.cursor.id}
+  - client: {stream: a, method: search, send: {killCursors: movies, cursors: [$$ref: cid], $db: test}}
+    expect:
+      reply:                                         # KillCursorsResponseProxy.java toBsonDocument
+        ok: 1.0                                      # a double, KillCursorsCommand.java:40-41
+        cursorsKilled: [$$ref: cid]
+        cursorsNotFound: []
+        cursorsAlive: []
+        cursorsUnknown: []
+      # Killing it again still lists it as killed; the command never checks existence (KillCursorsCommand.java:38-46).
+  - client: {stream: a, method: search, send: {killCursors: movies, cursors: [$$ref: cid], $db: test}}
+    expect: {reply: {ok: 1.0, cursorsKilled: [$$ref: cid], cursorsNotFound: [], cursorsAlive: [], cursorsUnknown: []}}
+      # An empty list on a stream that owns a cursor passes containsAll and kills nothing.
+  - client: {stream: a, method: search, send: {killCursors: movies, cursors: [], $db: test}}
+    expect: {reply: {ok: 1.0, cursorsKilled: [], cursorsNotFound: [], cursorsAlive: [], cursorsUnknown: []}}
+      # getMore on the killed cursor passes the ownership check and fails in GetMoreCommand.
+  - client: {stream: a, method: search, send: {getMore: {$$ref: cid}, $db: test, collection: movies}}
+    expect:
+      reply: {ok: 0, errmsg: {$$regex: "^cursorId: [0-9]+$"}}           # MongotCursorNotFoundException, "cursorId: " + id
+
+- id: transport.stream.exhausted-search-still-owns
+  title: a search that returns cursor id 0 still marks the stream as having cursors
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  tags: [protocol, error]
+  setup: *movies
+  steps:
+      # SearchCommand adds the id to createdCursorIds before the batch is read (SearchCommand.java:503),
+      # and ServerCallHandler records it whenever the list is non-empty (lines 213-216).
+  - client:
+      stream: a
+      method: search
+      send:
+        search: movies
+        $db: test
+        collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}
+        query: {index: default, exists: {path: title}}
+        cursorOptions: {batchSize: 10}
+    expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {id: {$numberLong: "0"}}}}}}
+      # The stream is no longer "broken": an id it never saw gets the ownership error instead.
+      # Cursor ids start at a random point in [1, Long.MAX_VALUE) (CursorIdSupplier), so id 1
+      # colliding with the real one is negligible.
+  - client: {stream: a, method: search, send: {getMore: {$numberLong: "1"}, $db: test, collection: movies}}
+    expect: {reply: {ok: 0, errmsg: "getMore addresses a cursor that was not created by this gRPC stream"}}
+
+- id: transport.stream.second-search-replaces-owned-cursors
+  title: a second search on the same stream replaces the owned cursor list, orphaning the first cursor
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  tags: [protocol, error]
+  setup: *movies
+  steps:
+      # createdCursorIds is overwritten, not appended (ServerCallHandler.java:213-216, comment at 83-87).
+  - client: {stream: a, method: search, send: *search1}
+    expect: *openCursor
+    capture: {first: reply.cursor.id}
+  - client: {stream: a, method: search, send: *search1}
+    expect: *openCursor
+    capture: {second: reply.cursor.id}
+  - client: {stream: a, method: search, send: {getMore: {$$ref: first}, $db: test, collection: movies}}
+    expect: {reply: {ok: 0, errmsg: "getMore addresses a cursor that was not created by this gRPC stream"}}
+  - client: {stream: a, method: search, send: {getMore: {$$ref: second}, $db: test, collection: movies}}
+    expect: {reply: {$$partial: {ok: 1}}}
+      # Cancel kills only the cursors in the current list, so the first one stays tracked.
+  - client: {stream: a, cancel: true}
+  - wait:
+      until:
+        http: {get: /metrics, port: metrics}
+        expect: {status: 200, text: {$$regex: "(?m)^mongot_cursorManager_trackedCursors(\\{[^}]*\\})? 1\\.0$"}}
+      timeoutMs: 10000
+
+- id: transport.stream.unary-bypasses-ownership
+  title: getMore and killCursors on the unary method skip the per-stream ownership check
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ManageSearchIndexUnaryCallHandler.java
+  - src/main/java/com/xgen/mongot/server/command/search/GetMoreCommand.java
+  tags: [protocol]
+  setup: *movies
+    # Current behaviour, recorded so a port does not change it silently: the unary handler
+    # dispatches any registered command by first key (ManageSearchIndexUnaryCallHandler.java:66-89)
+    # and has no ownership check, unlike ServerCallHandler.java:192-204.
+  steps:
+  - client: {method: manage, send: {getMore: {$numberLong: "5"}, $db: test, collection: movies}}
+    expect: {grpcStatus: OK, reply: {ok: 0, errmsg: "cursorId: 5"}}
+  - client: {stream: a, method: search, send: *search1}
+    expect: *openCursor
+    capture: {cid: reply.cursor.id}
+  - client: {method: manage, send: {getMore: {$$ref: cid}, $db: test, collection: movies}}
+    expect: {grpcStatus: OK, reply: {$$partial: {ok: 1}}}
+  - client: {method: manage, send: {killCursors: movies, cursors: [$$ref: cid], $db: test}}
+    expect: {reply: {ok: 1.0, cursorsKilled: [$$ref: cid], cursorsNotFound: [], cursorsAlive: [], cursorsUnknown: []}}
+
+- id: transport.stream.errors-keep-stream-open
+  title: in-band errors do not end the stream
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  - src/main/java/com/xgen/mongot/server/grpc/CommandManager.java
+  tags: [protocol, error]
+  steps:
+      # Every non-retryable failure goes through onCommandComplete with an error body (ServerCallHandler.java:141-149).
+  - client: {stream: s1, method: command, send: {nope: 1, $db: admin}}
+    expect: {reply: {ok: 0, code: 59, codeName: CommandNotFound, errmsg: "no command registered for nope"}}
+  - client: {stream: s1, method: command, send: {getMore: {$numberLong: "1"}, $db: test, collection: movies}}
+    expect: {reply: {ok: 0, errmsg: "gRPC stream is broken"}}
+  - client: {stream: s1, method: command, send: {ping: 1, $db: admin}}
+    expect: {reply: {ok: 1}}
+  - client: {stream: s1, halfClose: true}
+  - client: {stream: s1, expectClosed: {grpcStatus: OK}}
+
+- id: transport.stream.half-close
+  title: client half-close gets every pending reply and then a clean close with status OK
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/CommandManager.java
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  tags: [protocol]
+  setup: *movies
+  steps:
+      # The reply to the search is sent before the server half-closes (CommandManager.java:123-127, 156-171).
+  - client: {stream: a, method: search, send: *search1}
+    expect: *openCursor
+  - client: {stream: b, method: command, send: {ping: 1, $db: admin}}
+    expect: {reply: {ok: 1}}
+  - client: {stream: b, halfClose: true}
+  - client: {stream: b, expectClosed: {grpcStatus: OK}}
+  - client: {stream: a, halfClose: true}
+  - client: {stream: a, expectClosed: {grpcStatus: OK}}
+
+- id: transport.stream.half-close-keeps-cursors
+  title: half-close does not kill the stream's cursors, cancel does
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  - src/main/java/com/xgen/mongot/server/grpc/CommandManager.java
+  - src/main/java/com/xgen/mongot/cursor/MongotCursorManagerImpl.java
+  tags: [protocol]
+  setup: *movies
+    # Observed through the gauge cursorManager.trackedCursors (MongotCursorManagerImpl.java:90),
+    # exported as mongot_cursorManager_trackedCursors (PrometheusServer.java:310 adds the prefix).
+  steps:
+  - client: {stream: a, method: search, send: *search1}
+    expect: *openCursor
+  - client: {stream: b, method: search, send: *search1}
+    expect: *openCursor
+  - wait:
+      until:
+        http: {get: /metrics, port: metrics}
+        expect: {status: 200, text: {$$regex: "(?m)^mongot_cursorManager_trackedCursors(\\{[^}]*\\})? 2\\.0$"}}
+      timeoutMs: 10000
+      # Cancel runs onError, whose cleanup kills the stream's cursors (ServerCallHandler.java:225-229,
+      # CommandManager.java:133-145).
+  - client: {stream: b, cancel: true}
+  - wait:
+      until:
+        http: {get: /metrics, port: metrics}
+        expect: {status: 200, text: {$$regex: "(?m)^mongot_cursorManager_trackedCursors(\\{[^}]*\\})? 1\\.0$"}}
+      timeoutMs: 10000
+      # Half-close only completes the stream; its cleanup callback is the default no-op
+      # (CommandManager.java:72-75, 123-127), so cursor a stays until the idle reaper (two hours by default).
+  - client: {stream: a, halfClose: true}
+  - client: {stream: a, expectClosed: {grpcStatus: OK}}
+  - http: {get: /metrics, port: metrics}
+    expect: {status: 200, text: {$$regex: "(?m)^mongot_cursorManager_trackedCursors(\\{[^}]*\\})? 1\\.0$"}}
+
+- id: transport.stream.cancel-ops-msg-stream
+  title: cancelling an OP_MSG stream kills the cursors it created
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  - src/main/java/com/xgen/mongot/server/grpc/WireMessageCallHandler.java
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client: {stream: s1, method: command, send: *search1}
+    expect: *openCursor
+  - wait:
+      until:
+        http: {get: /metrics, port: metrics}
+        expect: {status: 200, text: {$$regex: "(?m)^mongot_cursorManager_trackedCursors(\\{[^}]*\\})? 1\\.0$"}}
+      timeoutMs: 10000
+  - client: {stream: s1, cancel: true}
+  - wait:
+      until:
+        http: {get: /metrics, port: metrics}
+        expect: {status: 200, text: {$$regex: "(?m)^mongot_cursorManager_trackedCursors(\\{[^}]*\\})? 0\\.0$"}}
+      timeoutMs: 10000
+
+  # ---------------------------------------------------------------------------------------------
+  # Envoy headers: shadow authority, attempt counts. SearchEnvoyMetadataInterceptor.java.
+  # ---------------------------------------------------------------------------------------------
+
+- id: transport.envoy.shadow-kills-cursors
+  title: on a -shadow authority the search reply is normal but its cursors are killed right after
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/SearchEnvoyMetadataInterceptor.java
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  tags: [protocol]
+  setup: *movies
+  steps:
+  - client:
+      stream: sh
+      method: search
+      headers: {":authority": "mongot-0-shadow:27028"}          # SearchEnvoyMetadataInterceptor.java:55-66
+      send: *search1
+    expect: *openCursor
+                                        # the id is still in the reply; envoy discards it
+    capture: {cid: reply.cursor.id}
+      # killCreatedCursors runs after the reply (ServerCallHandler.java:165-168). The id is still in
+      # this stream's list, so getMore passes the ownership check and finds no cursor.
+  - client: {stream: sh, method: search, send: {getMore: {$$ref: cid}, $db: test, collection: movies}}
+    expect: {reply: {ok: 0, errmsg: {$$regex: "^cursorId: [0-9]+$"}}}
+  - http: {get: /metrics, port: metrics}
+    expect: {status: 200, text: {$$regex: "(?m)^mongot_cursorManager_trackedCursors(\\{[^}]*\\})? 0\\.0$"}}
+
+- id: transport.envoy.shadow-authority-parsing
+  title: only a host part ending in -shadow, after stripping a numeric port, marks a shadow stream
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/SearchEnvoyMetadataInterceptor.java
+  tags: [protocol]
+  setup: *movies
+  steps:
+      # No port: host "mongot-shadow" ends with -shadow, so the cursor is killed.
+  - client: {stream: s1, method: search, headers: {":authority": "mongot-shadow"}, send: *search1}
+    expect: *openCursor
+    capture: {c1: reply.cursor.id}
+  - client: {stream: s1, method: search, send: {getMore: {$$ref: c1}, $db: test, collection: movies}}
+    expect: {reply: {ok: 0, errmsg: {$$regex: "^cursorId: [0-9]+$"}}}
+      # "-shadowx" is not the suffix: normal stream, cursor survives.
+  - client: {stream: s2, method: search, headers: {":authority": "mongot-shadowx:27028"}, send: *search1}
+    expect: *openCursor
+    capture: {c2: reply.cursor.id}
+  - client: {stream: s2, method: search, send: {getMore: {$$ref: c2}, $db: test, collection: movies}}
+    expect: {reply: {$$partial: {ok: 1}}}
+      # A non-numeric "port" is not stripped (lines 59-64), so the host is "mongot-shadow:abc".
+  - client: {stream: s3, method: search, headers: {":authority": "mongot-shadow:abc"}, send: *search1}
+    expect: *openCursor
+    capture: {c3: reply.cursor.id}
+  - client: {stream: s3, method: search, send: {getMore: {$$ref: c3}, $db: test, collection: movies}}
+    expect: {reply: {$$partial: {ok: 1}}}
+
+- id: transport.envoy.headers-do-not-change-normal-replies
+  title: envoy attempt headers, valid or malformed, do not change successful or in-band error replies
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/SearchEnvoyMetadataInterceptor.java
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  tags: [protocol, error]
+  steps:
+      # shouldRetryViaEnvoy only considers QuarantinedIndexException, IndexUnavailableException and
+      # LoadSheddingRejectedException (ServerCallHandler.java:290-306); everything else is in-band.
+  - client:
+      stream: s1
+      method: command
+      headers: {x-envoy-attempt-count: "1", x-envoy-max-attempt-count: "5"}
+      send: {nope: 1, $db: admin}
+    expect: {grpcStatus: OK, reply: {ok: 0, code: 59, codeName: CommandNotFound, errmsg: "no command registered for nope"}}
+  - client:
+      stream: s2
+      method: search
+      headers: {x-envoy-attempt-count: "garbage", x-envoy-max-attempt-count: "-3"}         # both fall back to 1, lines 78-109
+      send: {getMore: {$numberLong: "1"}}
+    expect: {grpcStatus: OK, reply: {ok: 0, errmsg: "gRPC stream is broken"}}
+  - client:
+      stream: s3
+      method: search
+      headers: {x-envoy-attempt-count: "2", x-envoy-max-attempt-count: "3", x-mongodb-materialized: "1"}
+      send: {ping: 1}
+    expect: {grpcStatus: OK, reply: {ok: 1}}
+
+- id: transport.envoy.quarantined-index-retry
+  title: a query on a quarantined index gets UNAVAILABLE while envoy can retry, else the in-band error
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  - src/main/java/com/xgen/mongot/index/QuarantinedIndexException.java
+  - src/main/java/com/xgen/mongot/config/manager/IncompatibleIndexes.java
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java
+  tags: [protocol, error, restart, needs-hook]
+  setup: *movies
+    # The live index's journal entry is made unparseable while mongot is stopped, so it starts
+    # quarantined (ConfigJournalV1 "quarantining unparseable config journal entry",
+    # IncompatibleIndexes.java:120-137). The catalog entry in mongod is broken the same way:
+    # with a readable desired definition the config updater drops the quarantined index and
+    # builds it again (DesiredConfigStateUpdater "it is no longer desired in an unreadable form").
+    #
+    # SearchCommand.java:293 rethrows the quarantine whenever handleSearchEnvoyMetadata was called,
+    # which the gRPC path always does (ServerCallHandler.java:205), so the decision is made only in
+    # shouldRetryViaEnvoy (ServerCallHandler.java:294-296): retry when the x-envoy-attempt-count
+    # header is present and attempt < max.
+  steps:
+  - mongot: stop
+  - files: {patchJson: {path: "<dataDir>/configJournal.json", set: {"indexes.0.index.mappings": "not a document"}}}
+  - mongod: {update: {ns: __mdb_internal_search.indexCatalog, filter: {_id.indexName: default}, update: {$set: {definition.mappings: "not a document"}}}}
+  - mongot: start
+  - client:
+      stream: r1
+      method: search
+      headers: {x-envoy-attempt-count: "1", x-envoy-max-attempt-count: "3"}
+      send: *search1
+    expect:
+      grpcStatus: UNAVAILABLE
+      grpcMessage: "Index is quarantined on this node"          # ServerCallHandler.java:315-317
+  - client: {stream: r1, expectClosed: {grpcStatus: UNAVAILABLE}}
+      # Last attempt: in-band error with the parse error text (IncompatibleIndexes.java:133-136).
+  - client:
+      stream: r2
+      method: search
+      headers: {x-envoy-attempt-count: "3", x-envoy-max-attempt-count: "3"}
+      send: *search1
+    expect:
+      grpcStatus: OK
+      reply: {ok: 0, errmsg: {$$regex: "^Index 'default' is unavailable: its definition cannot be parsed \\(.*\\)\\.$"}}
+      # No attempt header means envoy is not in the path: in-band, even with a budget.
+  - client:
+      stream: r3
+      method: search
+      headers: {x-envoy-max-attempt-count: "3"}
+      send: *search1
+    expect:
+      grpcStatus: OK
+      reply: {ok: 0, errmsg: {$$regex: "^Index 'default' is unavailable: its definition cannot be parsed \\(.*\\)\\.$"}}
+      # /ready holds at not ready while a live index is quarantined (CommunityReadinessChecker.java:98-100, 178-197).
+  - http: {get: /ready, port: healthCheck}
+    expect: {status: 503, json: {status: NOT_SERVING}}
+  - http: {get: "/ready?allowQuarantinedIndexes=true", port: healthCheck}
+    expect: {status: 200, json: {status: SERVING}}
+
+- id: transport.envoy.index-unavailable-retry-flag-off
+  title: in community, an unavailable index never produces a retry status because INDEX_UNAVAILABLE_RETRY is off
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java
+  - src/main/java/com/xgen/mongot/featureflag/dynamic/DynamicFeatureFlags.java
+  - src/main/java/com/xgen/mongot/featureflag/dynamic/DynamicFeatureFlagRegistry.java
+  tags: [protocol, error, replication, fault]
+  setup:
+    mongod:
+      topology: replicaSet
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "The Godfather"}]
+    # INDEX_UNAVAILABLE_RETRY defaults to false (DynamicFeatureFlags.java:183) and
+    # communityDefault() does not enable it (DynamicFeatureFlagRegistry.java:156-167), so
+    # SearchCommand.java:295-302 never rethrows and the error is a BSON body even with envoy
+    # headers. The index is held in initial sync by delaying its collection scan.
+  steps:
+  - mongod: {fault: {match: {command: find, ns: test.movies}, times: always, delayMs: 120000}}
+  - mongod: {fault: {match: {command: aggregate, ns: test.movies}, times: always, delayMs: 120000}}
+  - client:
+      method: manage
+      send:
+        manageSearchIndex: movies
+        $db: test
+        collectionUUID: "c0ffee00-0000-4000-8000-000000000001"
+        userCommand: {createSearchIndexes: movies, indexes: [{name: default, type: search, definition: {mappings: {dynamic: true}}}]}
+    expect: {reply: {$$partial: {ok: 1}}}
+  # Without --internalListAllIndexesForTesting the status refreshes every 30 s
+  # (OnPremMongotBootstrapper.java:944-945), so BUILDING can take just over 30 s to show.
+  - wait: {index: {ns: test.movies, name: default, status: BUILDING}, timeoutMs: 60000}
+  - client:
+      stream: r1
+      method: search
+      headers: {x-envoy-attempt-count: "1", x-envoy-max-attempt-count: "3"}
+      send:
+        search: movies
+        $db: test
+        collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}
+        query: {index: default, exists: {path: title}}
+    expect:
+      grpcStatus: OK
+          # LuceneSearchIndex.java:294-297; the index definition's toString sits in the middle.
+      reply: {ok: 0, errmsg: {$$regex: "^cannot query search index .* while in state INITIAL_SYNC$"}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Load shedding. With threadPoolSizeMultiplier and queueCapacityMultiplier set to 0.0001 the
+  # regular pool has 1 thread and a queue of 1 on any machine with fewer than 10,000 CPUs
+  # (RegularBlockingRequestSettings.java:77-91, max(ceil(m * cpus), 1)). The third concurrent
+  # sheddable query is rejected by the handler at BulkheadCommandExecutor.java:175-185.
+  #
+  # Missing hook for every scenario in this group: a way to keep the single worker busy for a
+  # known time. Proposed `embedding.fault.delayMs`: a vectorSearch with a text `query` against an
+  # auto-embedding index calls the embedding provider on the worker thread. Without it, firing many
+  # concurrent searches rejects "at least one" only probabilistically.
+  # ---------------------------------------------------------------------------------------------
+
+- id: transport.loadshed.in-band-without-envoy
+  title: a rejected query without envoy headers gets code 489 with SystemOverloadedError and RetryableError
+  source:
+  - src/main/java/com/xgen/mongot/server/executors/BulkheadCommandExecutor.java
+  - src/main/java/com/xgen/mongot/server/executors/LoadSheddingRejectedException.java
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  - src/main/java/com/xgen/mongot/server/message/MessageUtils.java
+  - src/main/java/com/xgen/mongot/util/mongodb/Errors.java
+  - src/main/java/com/xgen/mongot/config/provider/community/SearchQueryAdmissionControlConfig.java
+  tags: [protocol, error, fault, needs-hook]
+  setup: &loadshedSetup
+      # An autoEmbed field needs modality and the provider key files
+      # (VectorAutoEmbedFieldSpecification, as in 09-vector-autoembed.yaml).
+    files: &loadshedFiles
+    - {path: "<secretsDir>/query.key", content: "test-query-key", mode: "0600"}
+    - {path: "<secretsDir>/indexing.key", content: "test-indexing-key", mode: "0600"}
+    mongot:
+      config:
+        embedding: &loadshedEmbeddingConfig
+          providerEndpoint: "<embeddingUrl>"
+          queryKeyFile: "<secretsDir>/query.key"
+          indexingKeyFile: "<secretsDir>/indexing.key"
+          isAutoEmbeddingViewWriter: true
+        advancedConfigs:
+          searchQueryAdmissionControl:
+            threadPoolSizeMultiplier: 0.0001
+            queueCapacityMultiplier: 0.0001
+    mongod: &loadshedMongod
+      topology: replicaSet
+      collections:
+      - ns: test.docs
+        uuid: "c0ffee00-0000-4000-8000-000000000002"
+        docs: [{_id: 1, text: "a red bicycle"}]
+    indexes: &loadshedIndexes
+    - ns: test.docs
+      name: vec
+      type: vectorSearch
+      definition: {fields: [{type: autoEmbed, path: text, model: voyage-4, modality: text, numDimensions: 256, similarity: euclidean}]}
+    embedding: {model: voyage-4, dimensions: 256, vector: hash}
+  steps:
+  - embedding: {fault: {times: 2, delayMs: 5000}}
+      # Two queries occupy the thread and the queue slot; the runner sends them without waiting.
+  - client:
+      async: true
+      stream: q1
+      method: vectorSearch
+      send: &vq
+        vectorSearch: docs
+        $db: test
+        collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000002"}
+        index: vec
+        path: text
+        query: {text: "bicycle"}
+        limit: 1
+        numCandidates: 10
+  - &loadshedBusy
+      # q1 holds the only worker thread (BulkheadCommandExecutor.java:108-124: pool 1, queue 1).
+    wait:
+      until: {http: {get: /metrics, port: metrics}, expect: {status: 200, text: {$$regex: "(?m)^mongot_blocking_server_worker_executor_active_threads\\{[^}]*\\} 1\\.0$"}}}
+      timeoutMs: 15000
+  - client: {async: true, stream: q2, method: vectorSearch, send: *vq}
+  - &loadshedQueued
+      # q2 holds the only queue slot, so the next query is shed.
+    wait:
+      until: {http: {get: /metrics, port: metrics}, expect: {status: 200, text: {$$regex: "(?m)^mongot_blocking_server_worker_executor_queued_tasks\\{[^}]*\\} 1\\.0$"}}}
+      timeoutMs: 15000
+  - client: {stream: q3, method: vectorSearch, send: *vq}
+    expect:
+      grpcStatus: OK
+          # ServerCallHandler.java:250-256, MessageUtils.java:112-124 (field order ok, code, codeName, errmsg, errorLabels)
+      reply:
+        ok: 0
+        code: 489                                          # Errors.java:64-65
+        codeName: SearchRequestRejectedDueToOverload
+        errmsg: "Query rejected: search server is currently at capacity. Please try again later."       # LoadSheddingRejectedException.java:15-16
+        errorLabels: [SystemOverloadedError, RetryableError]         # ServerCallHandler.java:44-45
+      # The stream survives an in-band rejection.
+  - client: {stream: q3, method: vectorSearch, send: {ping: 1}}
+    expect: {reply: {ok: 1}}
+
+- id: transport.loadshed.resource-exhausted-with-budget
+  title: with retry budget left a rejected query ends the stream with RESOURCE_EXHAUSTED
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  - src/main/java/com/xgen/mongot/server/grpc/CommandManager.java
+  - src/main/java/com/xgen/mongot/config/provider/community/SearchQueryAdmissionControlConfigMapper.java
+  tags: [protocol, error, fault, needs-hook]
+  setup: *loadshedSetup
+    # shouldRetryViaLoadBalancer defaults to true (SearchQueryAdmissionControlConfig.java:46-51).
+    # For load shedding the presence of x-envoy-attempt-count is not required: only attempt < max
+    # (ServerCallHandler.java:291-293, 302-304), and a missing attempt header counts as 1.
+  steps:
+  - embedding: {fault: {times: 2, delayMs: 5000}}
+  - client: {async: true, stream: q1, method: vectorSearch, send: *vq}
+  - *loadshedBusy
+  - client: {async: true, stream: q2, method: vectorSearch, send: *vq}
+  - *loadshedQueued
+  - client:
+      stream: q3
+      method: vectorSearch
+      headers: {x-envoy-max-attempt-count: "3"}
+      send: *vq
+    expect:
+      grpcStatus: RESOURCE_EXHAUSTED
+      grpcMessage: "Search server at capacity"            # ServerCallHandler.java:321
+      reply: {$$absent: true}
+  - client: {stream: q3, expectClosed: {grpcStatus: RESOURCE_EXHAUSTED}}           # onError, no onCompleted after it (CommandManager.java:106-121, 162-168)
+
+- id: transport.loadshed.last-attempt-in-band
+  title: on the last attempt, or with retry via load balancer off, the rejection is in-band
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  - src/main/java/com/xgen/mongot/server/grpc/SearchEnvoyMetadataInterceptor.java
+  tags: [protocol, error, fault, needs-hook]
+  setup: *loadshedSetup
+  steps:
+  - embedding: {fault: {times: 2, delayMs: 5000}}
+  - client: {async: true, stream: q1, method: vectorSearch, send: *vq}
+  - *loadshedBusy
+  - client: {async: true, stream: q2, method: vectorSearch, send: *vq}
+  - *loadshedQueued
+      # attempt 3 of 3: no budget left (ServerCallHandler.java:291-293).
+  - client: {stream: q3, method: vectorSearch, headers: {x-envoy-attempt-count: "3", x-envoy-max-attempt-count: "3"}, send: *vq}
+    expect: &shed489
+      grpcStatus: OK
+      reply:
+        ok: 0
+        code: 489
+        codeName: SearchRequestRejectedDueToOverload
+        errmsg: "Query rejected: search server is currently at capacity. Please try again later."
+        errorLabels: [SystemOverloadedError, RetryableError]
+      # Attempt above max, and a max below 1 which falls back to 1 (SearchEnvoyMetadataInterceptor.java:106-108).
+  - client: {stream: q4, method: vectorSearch, headers: {x-envoy-attempt-count: "7", x-envoy-max-attempt-count: "3"}, send: *vq}
+    expect: *shed489
+  - client: {stream: q5, method: vectorSearch, headers: {x-envoy-max-attempt-count: "0"}, send: *vq}
+    expect: *shed489
+  - client: {stream: q6, method: vectorSearch, headers: {x-envoy-max-attempt-count: "many"}, send: *vq}
+    expect: *shed489
+
+- id: transport.loadshed.retry-off-by-config
+  title: shouldRetryViaLoadBalancer false keeps load shedding in-band whatever the budget
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/ServerCallHandler.java
+  - src/main/java/com/xgen/mongot/config/provider/community/SearchQueryAdmissionControlConfigMapper.java
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  tags: [protocol, error, fault, needs-hook]
+  setup:
+    files: *loadshedFiles
+    mongot:
+      config:
+        embedding: *loadshedEmbeddingConfig
+        advancedConfigs:
+          searchQueryAdmissionControl:
+            threadPoolSizeMultiplier: 0.0001
+            queueCapacityMultiplier: 0.0001
+            shouldRetryViaLoadBalancer: false       # OnPremMongotBootstrapper.java:1114-1116
+    mongod: *loadshedMongod
+    indexes: *loadshedIndexes
+    embedding: {model: voyage-4, dimensions: 256, vector: hash}
+  steps:
+  - embedding: {fault: {times: 2, delayMs: 5000}}
+  - client: {async: true, stream: q1, method: vectorSearch, send: *vq}
+  - *loadshedBusy
+  - client: {async: true, stream: q2, method: vectorSearch, send: *vq}
+  - *loadshedQueued
+  - client: {stream: q3, method: vectorSearch, headers: {x-envoy-attempt-count: "1", x-envoy-max-attempt-count: "3"}, send: *vq}
+    expect: *shed489
+
+- id: transport.loadshed.never-shed-commands
+  title: built-ins, getMore, killCursors and manageSearchIndex still run while the query pool is full
+  source:
+  - src/main/java/com/xgen/mongot/server/executors/BulkheadCommandExecutor.java
+  - src/main/java/com/xgen/mongot/server/command/search/GetMoreCommand.java
+  - src/main/java/com/xgen/mongot/server/command/search/KillCursorsCommand.java
+  tags: [protocol, fault, needs-hook]
+  setup: *loadshedSetup
+    # SYNC commands run on the caller thread (BulkheadCommandExecutor.java:266-272); commands with
+    # maybeLoadShed() false run on the unbounded guaranteed pool (lines 241-246; GetMoreCommand.java:128-130,
+    # KillCursorsCommand.java:65-68).
+  steps:
+  - embedding: {fault: {times: 2, delayMs: 5000}}
+  - client: {async: true, stream: q1, method: vectorSearch, send: *vq}
+  - *loadshedBusy
+  - client: {async: true, stream: q2, method: vectorSearch, send: *vq}
+  - *loadshedQueued
+  - client: {stream: s1, method: command, send: {ping: 1, $db: admin}}
+    expect: {reply: {ok: 1}}
+  - client: {stream: s1, method: command, send: {hello: 1, $db: admin}}
+    expect: {reply: {$$partial: {ok: 1}}}
+  - client: {stream: s2, method: search, send: {getMore: {$numberLong: "1"}}}
+    expect: {reply: {ok: 0, errmsg: "gRPC stream is broken"}}
+  - client:
+      method: manage
+      send: {manageSearchIndex: docs, $db: test, collectionUUID: "c0ffee00-0000-4000-8000-000000000002", userCommand: {$listSearchIndexes: {}}}
+    expect: {reply: {$$partial: {ok: 1}}}
+
+- id: transport.loadshed.cancelled-stream-skipped
+  title: a queued query whose stream was cancelled is skipped at dequeue and counted
+  source:
+  - src/main/java/com/xgen/mongot/server/executors/BulkheadCommandExecutor.java
+  - src/main/java/com/xgen/mongot/server/grpc/CommandManager.java
+  tags: [protocol, fault, needs-hook]
+  setup: *loadshedSetup
+    # The queued task checks isStreamCancelled before running (BulkheadCommandExecutor.java:252-261)
+    # and increments loadShedding.skippedDueToCancelledStream (lines 160-162), exported as
+    # mongot_loadShedding_skippedDueToCancelledStream_total with the tag executor=blocking-server-worker.
+  steps:
+  - embedding: {fault: {times: 1, delayMs: 5000}}
+  - client: {async: true, stream: q1, method: vectorSearch, send: *vq}
+  - *loadshedBusy
+  - client: {async: true, stream: q2, method: vectorSearch, send: *vq}
+    note: do not wait for the reply; this one is queued
+  - *loadshedQueued
+  - client: {stream: q2, cancel: true}
+  - wait:
+      until:
+        http: {get: /metrics, port: metrics}
+        expect: {status: 200, text: {$$regex: "(?m)^mongot_loadShedding_skippedDueToCancelledStream_total\\{[^}]*executor=\"blocking-server-worker\"[^}]*\\} 1\\.0$"}}
+      timeoutMs: 15000
+    # One call embedded the indexed document and one q1's query; the skipped q2 never embedded.
+  - embedding: {expectReceived: {count: 2, last: {$$partial: {input_type: query}}}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Health and unhealthy refusal.
+  # ---------------------------------------------------------------------------------------------
+
+- id: transport.health.grpc-serving
+  title: grpc.health.v1 reports SERVING for the empty service name once replication is initialized
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/HealthManager.java
+  - src/main/java/com/xgen/mongot/server/grpc/MongoDbGrpcProtocolInterceptor.java
+  tags: [protocol, needs-hook]
+    # Missing hook: `method: health` for grpc.health.v1.Health/Check. Only the "" service name is
+    # ever set (HealthManager.java:29, 61). The health service is not mongodb.CommandService, so no
+    # wire version header is needed (MongoDbGrpcProtocolInterceptor.java:34-39). For a name that was
+    # never set, the standard health service answers NOT_FOUND; that text comes from the library.
+  steps:
+  - wait:
+      until:
+        client: {method: health, headers: {mongodb-wireversion: null}, send: {service: ""}}
+        expect: {grpcStatus: OK, reply: {status: SERVING}}
+      timeoutMs: 30000
+  - client: {method: health, send: {service: "mongodb.CommandService"}}
+    expect: {grpcStatus: NOT_FOUND}
+
+- id: transport.health.http
+  title: GET /health returns 200 SERVING once healthy and 400 for any query parameter or non-GET method
+  source:
+  - src/main/java/com/xgen/mongot/server/http/HealthCheckRequestHandler.java
+  - src/main/java/com/xgen/mongot/server/http/HttpRequestHelper.java
+  - src/main/java/com/xgen/mongot/server/http/HealthCheckServer.java
+  tags: [protocol, error]
+  steps:
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}              # HttpRequestHelper.java:22-23
+      timeoutMs: 30000
+      # An empty query string parses to no parameters (HttpRequestHelper.java:39-46).
+  - http: {get: "/health?", port: healthCheck}
+    expect: {status: 200, json: {status: SERVING}}
+  - http: {get: "/health?verbose=true", port: healthCheck}          # HealthCheckRequestHandler.java:58
+    expect: {status: 400, json: {error: BAD_REQUEST}}               # HttpRequestHelper.java:26-27, note the key is "error"
+  - http: {post: /health, port: healthCheck}                        # HealthCheckRequestHandler.java:46-48
+    expect: {status: 400, json: {error: BAD_REQUEST}}
+      # Unregistered paths are answered by the JDK HTTP server itself, not by mongot code.
+  - http: {get: /nope, port: healthCheck}
+    expect: {status: 404}
+
+- id: transport.health.unhealthy-refusal
+  title: while replication is not initialized, new streams and unary calls get UNAVAILABLE and probes report NOT_SERVING
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/GrpcStreamingServer.java
+  - src/main/java/com/xgen/mongot/server/grpc/ManageSearchIndexUnaryCallHandler.java
+  - src/main/java/com/xgen/mongot/server/grpc/HealthManager.java
+  - src/main/java/com/xgen/mongot/config/manager/DefaultConfigManager.java
+  - src/main/java/com/xgen/mongot/server/http/HealthCheckRequestHandler.java
+  tags: [protocol, error, restart, needs-hook]
+  setup:
+    mongod:
+      topology: replicaSet
+      collections:
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, title: "a"}]}
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+      # HealthManager turns healthy once no live index has status UNKNOWN
+      # (DefaultConfigManager.java:601-613). A restart with an existing index while every member
+      # is down keeps that index UNKNOWN until InitialSyncHostProvider gives up on topology
+      # discovery after 10 s (InitialSyncHostProvider.java:306-319) and replication starts with a
+      # partial view. The checks below take about 3 s, the 2 s /ready topology probe last.
+  - mongod: {stopMember: all}
+  - mongot: restart
+  - client: {method: health, send: {service: ""}}
+    expect: {grpcStatus: OK, reply: {status: NOT_SERVING}}                   # HealthManager.java:29
+  - client: {stream: s1, method: command, send: {ping: 1, $db: admin}}
+    expect:
+      grpcStatus: UNAVAILABLE               # StatusRuntimeException(Status.UNAVAILABLE), GrpcStreamingServer.java:232-234
+      grpcMessage: {$$absent: true}         # no description is set
+  - client: {stream: b1, method: search, send: {ping: 1}}
+    expect: {grpcStatus: UNAVAILABLE}        # GrpcStreamingServer.java:257-259
+  - client: {method: manage, send: {ping: 1}}
+    expect: {grpcStatus: UNAVAILABLE, grpcMessage: {$$absent: true}}           # ManageSearchIndexUnaryCallHandler.java:56-58
+  - http: {get: /health, port: healthCheck}
+    expect: {status: 503, json: {status: NOT_SERVING}}                       # HttpRequestHelper.java:24-25
+  - http: {get: /ready, port: healthCheck}
+    expect: {status: 503, json: {status: NOT_SERVING}}                       # CommunityReadinessChecker.java:93-96
+  - mongod: {startMember: all}
+  - wait:
+      until: {http: {get: /health, port: healthCheck}, expect: {status: 200, json: {status: SERVING}}}
+      timeoutMs: 90000
+
+- id: transport.health.shutdown-refusal
+  title: during graceful shutdown new streams are refused with UNAVAILABLE
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/GrpcStreamingServer.java
+  - src/main/java/com/xgen/mongot/server/grpc/HealthManager.java
+  tags: [protocol, error, restart, needs-hook]
+    # Missing hook: `mongot: { stopAsync: true }` to send SIGTERM and keep going while the 60 s
+    # drain (GrpcStreamingServer.java:410-420) is in progress. close() calls enterTerminalState first,
+    # so the health flag is false before the listener stops. After server.shutdown() the gRPC
+    # library also refuses new streams with UNAVAILABLE, so both paths give the same status.
+  steps:
+  - client: {stream: s1, method: command, send: {ping: 1, $db: admin}}
+    expect: {reply: {ok: 1}}
+  - mongot: {stopAsync: true}
+  - client: {stream: s2, method: command, send: {ping: 1, $db: admin}}
+    expect: {grpcStatus: UNAVAILABLE}
+
+  # ---------------------------------------------------------------------------------------------
+  # Readiness. ReadinessCheckRequestHandler.java validates parameters, CommunityReadinessChecker.java
+  # decides. Readiness is cached for the life of the process once true (lines 83-85).
+  # ---------------------------------------------------------------------------------------------
+
+- id: transport.ready.no-indexes
+  title: with no indexes /ready turns SERVING and persists ready true in serverState
+  source:
+  - src/main/java/com/xgen/mongot/server/http/ReadinessCheckRequestHandler.java
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityReadinessChecker.java
+  - src/main/java/com/xgen/mongot/catalogservice/schema/ServerStateEntry.java
+  - src/main/java/com/xgen/mongot/catalogservice/DefaultServerState.java
+  tags: [protocol]
+  steps:
+  - wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+      # markReady (CommunityReadinessChecker.java:164-170) updates this server's entry.
+      # Heartbeats also update this collection, so the ready update is matched, not taken as last.
+  - mongod:
+      expectReceived:
+        match:
+          command: update
+          ns: __mdb_internal_search.serverState
+          updates: [$$partial: {q: {_id: {$$type: objectId}}, u: {$set: {ready: true}}}]
+        count: {$$gte: 1}
+
+- id: transport.ready.parameters
+  title: /ready accepts only allowFailedIndexes and allowQuarantinedIndexes with true or false in any case
+  source:
+  - src/main/java/com/xgen/mongot/server/http/ReadinessCheckRequestHandler.java
+  - src/main/java/com/xgen/mongot/server/http/HttpRequestHelper.java
+  tags: [protocol, error]
+  steps:
+  - wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - http: {get: "/ready?allowFailedIndexes=true", port: healthCheck}
+    expect: {status: 200, json: {status: SERVING}}
+  - http: {get: "/ready?allowFailedIndexes=FALSE&allowQuarantinedIndexes=True", port: healthCheck}         # equalsIgnoreCase, lines 92-97
+    expect: {status: 200, json: {status: SERVING}}
+  - http: {get: "/ready?allowFailedIndexes=yes", port: healthCheck}          # line 98
+    expect: {status: 400, json: {error: BAD_REQUEST}}
+  - http: {get: "/ready?allowFailedIndexes", port: healthCheck}              # a parameter without a value is not true or false
+    expect: {status: 400, json: {error: BAD_REQUEST}}
+  - http: {get: "/ready?verbose=true", port: healthCheck}                    # lines 68-70
+    expect: {status: 400, json: {error: BAD_REQUEST}}
+  - http: {get: "/ready?allowFailedIndexes=true&allowFailedIndexes=false", port: healthCheck}         # duplicate key, HttpRequestHelper.java:47-49
+    expect: {status: 400, json: {error: BAD_REQUEST}}
+  - http: {post: /ready, port: healthCheck}                                  # lines 57-59
+    expect: {status: 400, json: {error: BAD_REQUEST}}
+
+- id: transport.ready.index-building
+  title: /ready is NOT_SERVING while an index is in initial sync, even with allowFailedIndexes
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityReadinessChecker.java
+  tags: [protocol, replication, fault]
+  setup:
+    mongod:
+      topology: replicaSet
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, title: "The Godfather"}]
+    # The scan of test.movies is held for two minutes so the index stays in INITIAL_SYNC, which is
+    # not one of the ready states at CommunityReadinessChecker.java:277-281.
+  steps:
+  - mongod: {fault: {match: {command: find, ns: test.movies}, times: always, delayMs: 120000}}
+  - mongod: {fault: {match: {command: aggregate, ns: test.movies}, times: always, delayMs: 120000}}
+  - client:
+      method: manage
+      send:
+        manageSearchIndex: movies
+        $db: test
+        collectionUUID: "c0ffee00-0000-4000-8000-000000000001"
+        userCommand: {createSearchIndexes: movies, indexes: [{name: default, type: search, definition: {mappings: {dynamic: true}}}]}
+    expect: {reply: {$$partial: {ok: 1}}}
+  - wait: {index: {ns: test.movies, name: default, status: BUILDING}, timeoutMs: 30000}
+  - http: {get: /ready, port: healthCheck}
+    expect: {status: 503, json: {status: NOT_SERVING}}
+  - http: {get: "/ready?allowFailedIndexes=true", port: healthCheck}
+    expect: {status: 503, json: {status: NOT_SERVING}}
+      # /health only tracks replication initialization, not index readiness.
+  - http: {get: /health, port: healthCheck}
+    expect: {status: 200, json: {status: SERVING}}
+
+- id: transport.ready.metadata-read-failure
+  title: a failing serverState read before the first ready answer gives 500 INTERNAL_ERROR
+  source:
+  - src/main/java/com/xgen/mongot/server/http/ReadinessCheckRequestHandler.java
+  - src/main/java/com/xgen/mongot/server/http/HttpRequestHelper.java
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityReadinessChecker.java
+  - src/main/java/com/xgen/mongot/catalogservice/DefaultServerState.java
+  tags: [protocol, error, fault]
+    # Readiness is only computed when /ready is called, so it is still false here. The serverState
+    # lookup (CommunityReadinessChecker.java:115-116, DefaultServerState.java:75-78) throws a
+    # MetadataServiceException out of isReady, which the handler maps to 500 (ReadinessCheckRequestHandler.java:50-53).
+  steps:
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 30000
+  - mongod:
+      fault:
+        match: {command: find, ns: __mdb_internal_search.serverState}
+        times: always
+        reply: {ok: 0, code: 8000, codeName: AtlasError, errmsg: "injected"}
+  - http: {get: /ready, port: healthCheck}
+    expect: {status: 500, json: {status: INTERNAL_ERROR}}           # HttpRequestHelper.java:28-30
+
+- id: transport.ready.sticky
+  title: once /ready has answered SERVING it stays SERVING even if mongod reads start failing
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityReadinessChecker.java
+  tags: [protocol, fault]
+  steps:
+  - wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - mongod:
+      fault:
+        match: {command: find, ns: __mdb_internal_search.serverState}
+        times: always
+        reply: {ok: 0, code: 8000, codeName: AtlasError, errmsg: "injected"}
+  - http: {get: /ready, port: healthCheck}             # CommunityReadinessChecker.java:83-85
+    expect: {status: 200, json: {status: SERVING}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Process-level interaction with mongod that the transport scenarios depend on.
+  # ---------------------------------------------------------------------------------------------
+
+- id: transport.startup.mongod-handshake
+  title: at startup mongot reads buildInfo, replSetGetConfig and getCmdLineOpts from admin
+  source:
+  - src/main/java/com/xgen/mongot/util/mongodb/MongoDbDatabase.java
+  - src/main/java/com/xgen/mongot/util/mongodb/MongoDbMetadataClient.java
+  - src/main/java/com/xgen/mongot/catalogservice/MongodTopologyMonitor.java
+  tags: [protocol]
+  steps:
+  - wait:
+      until:
+        http: {get: /health, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 30000
+  - mongod:
+      expectReceived:
+        match: {command: buildInfo, ns: admin}                # MongoDbDatabase.java:53-58, value is boolean true
+        count: {$$gte: 1}
+        last: {$$partial: {buildInfo: true}}
+  - mongod:
+      expectReceived:
+        match: {command: replSetGetConfig, ns: admin}         # MongoDbDatabase.java:78-85
+        count: {$$gte: 1}
+        last: {$$partial: {replSetGetConfig: 1}}
+  - mongod:
+      expectReceived:
+        match: {command: getCmdLineOpts, ns: admin}           # MongodTopologyMonitor.java:200-203
+        count: {$$gte: 1}
+        last: {$$partial: {getCmdLineOpts: 1}}
+
+- id: transport.shutdown.marks-server-state
+  title: a graceful stop marks this server's serverState entry as shutdown, and restart clears it
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityMetadataUpdater.java
+  - src/main/java/com/xgen/mongot/catalogservice/schema/ServerStateEntry.java
+  - src/main/java/com/xgen/mongot/catalogservice/DefaultServerState.java
+  tags: [protocol, restart]
+  steps:
+  - wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+  - mongot: restart
+      # attemptToMarkServerAsShutdown (CommunityMetadataUpdater.java:636-641) during stop().
+  - mongod:
+      expectReceived:
+        match: {command: update, ns: __mdb_internal_search.serverState, updates: [$$partial: {u: {$set: {shutdown: true}}}]}
+        count: {$$gte: 1}
+      # initializeServerStateEntry (CommunityMetadataUpdater.java:194-206) replaces the entry with
+      # upsert and shutdown false, keeping ready while the previous heartbeat is under 15 minutes old.
+  - wait:
+      until:
+        http: {get: /ready, port: healthCheck}
+        expect: {status: 200, json: {status: SERVING}}
+      timeoutMs: 60000
+      # The upsert is a replaceOne, so `u` is the whole ServerStateEntry (ServerStateEntry.java:34-48,
+      # DefaultServerState.java:34-36); the update command carries upsert true.
+  - mongod:
+      expectReceived:
+        match:
+          command: update
+          ns: __mdb_internal_search.serverState
+          updates:
+          - $$partial:
+              q: {_id: {$$type: objectId}}
+              u: {_id: {$$type: objectId}, serverName: {$$type: string}, lastHeartbeatTs: {$$type: date}, ready: true, shutdown: false}
+              upsert: true
+        count: {$$gte: 1}
+
+- id: transport.bson.raw-document-too-short
+  title: a BSON-service message shorter than a minimal document fails the gRPC call
+  source:
+  - src/main/java/com/xgen/mongot/server/grpc/RawBsonMarshaller.java
+  - src/main/java/com/xgen/mongot/server/grpc/CommandStreamMethods.java
+  tags: [protocol, error, needs-hook]
+    # Missing hook: `sendRaw`. The search and vectorSearch methods use RawBsonMarshaller
+    # (CommandStreamMethods.java:33-39). new RawBsonDocument(bytes) rejects fewer than 5 bytes, and
+    # parse rethrows that as Status.INTERNAL "cannot decode RawBsonDocument"
+    # (RawBsonMarshaller.java:27-35). As for OP_MSG decode failures, grpc-java either keeps that
+    # status or closes with UNKNOWN "Application error processing RPC", so the match allows both.
+  steps:
+  - client: {stream: b1, method: search, sendRaw: {hex: "0500"}}
+    expect:
+      grpcStatus: {$$regex: "^(INTERNAL|UNKNOWN)$"}
+      grpcMessage: {$$regex: "^(cannot decode RawBsonDocument|Application error processing RPC)$"}
+  - client: {stream: b2, method: vectorSearch, sendRaw: {hex: ""}}
+    expect:
+      grpcStatus: {$$regex: "^(INTERNAL|UNKNOWN)$"}
+      grpcMessage: {$$regex: "^(cannot decode RawBsonDocument|Application error processing RPC)$"}

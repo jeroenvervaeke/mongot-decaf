@@ -1,0 +1,27 @@
+# Fixture for cursors.search.quarantined-index and cursors.search.quarantined-index-envoy-retry.
+# The journal entry of index "default" on test.movies has mappings that are not a document, so it
+# cannot be parsed and is quarantined (QUARANTINE_UNPARSEABLE_INDEX is on in community,
+# FeatureFlags.java:306). The setup matches the scenarios' *movies setup.
+producedBy: "mongodb/mongodb-community-search@sha256:4eab2db5e2516124ca1a0d7cd28cc7061ac331e05f352a9e99f943c0baba8812"          # written by `runner fixture`: image name and digest
+setup:
+  mongod:
+    topology: replicaSet
+    collections:
+    - ns: test.movies
+      uuid: "c0ffee00-0000-4000-8000-000000000001"
+      docs:
+      - {_id: 1, title: "The Godfather", year: 1972, g: 1, genre: crime}
+      - {_id: 2, title: "The Godfather Part II", year: 1974, g: 1, genre: crime}
+      - {_id: 3, title: "Heat", year: 1995, g: 2, genre: crime}
+      - {_id: 4, title: "Toy Story", year: 1995, g: 2, genre: animation}
+      - {_id: 5, title: "Up", year: 2009, g: 3, genre: animation}
+  indexes:
+  - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true, fields: {genre: {type: token}}}}}
+steps:
+- mongot: stop
+- files: {patchJson: {path: "<dataDir>/configJournal.json", set: {"indexes.0.index.mappings": "unparseable"}}}
+  # The authoritative catalog entry is unparseable too, as it is when a newer mongot wrote both.
+  # Otherwise the metadata updater adds the index again from the catalog and it is no longer
+  # missing from the index catalog, which is when a query reports the quarantine
+  # (SearchCommand.java:659-663).
+- mongod: {update: {ns: __mdb_internal_search.indexCatalog, filter: {_id.indexName: default}, update: {$set: {definition.mappings: "unparseable"}}}}

@@ -1,0 +1,32 @@
+{
+  "steps": {
+    "0": {
+      "reply.explain.query": {
+        "type": "ConstantScoreQuery",
+        "args": {
+          "query": {
+            "type": "IndexOrDocValuesQuery",
+            "args": {
+              "query": [
+                {
+                  "type": "PointRangeQuery",
+                  "args": {
+                    "path": "n",
+                    "representation": "double",
+                    "lte": {
+                      "$numberDouble": "3.0"
+                    }
+                  }
+                },
+                {
+                  "type": "SortedNumericDocValuesRangeQuery",
+                  "args": {}
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

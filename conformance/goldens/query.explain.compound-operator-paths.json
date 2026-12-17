@@ -1,0 +1,44 @@
+{
+  "steps": {
+    "0": {
+      "reply.explain.query": {
+        "type": "BooleanQuery",
+        "args": {
+          "must": [
+            {
+              "path": "compound.must[0]",
+              "type": "TermQuery",
+              "args": {
+                "path": "title",
+                "value": "apple"
+              }
+            },
+            {
+              "path": "compound.must[1]",
+              "type": "TermQuery",
+              "args": {
+                "path": "f",
+                "value": "apple"
+              }
+            }
+          ],
+          "mustNot": [
+            {
+              "path": "compound.mustNot",
+              "type": "TermQuery",
+              "args": {
+                "path": "title",
+                "value": "pear"
+              }
+            }
+          ],
+          "should": [],
+          "filter": [],
+          "minimumShouldMatch": {
+            "$numberInt": "0"
+          }
+        }
+      }
+    }
+  }
+}

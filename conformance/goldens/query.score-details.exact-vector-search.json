@@ -1,0 +1,42 @@
+{
+  "steps": {
+    "0": {
+      "reply.cursor.nextBatch.0.$searchScore": {
+        "$numberDouble": "1.0"
+      },
+      "reply.cursor.nextBatch.0.$searchScoreDetails": {
+        "value": {
+          "$numberDouble": "1.0"
+        },
+        "description": "ExactVectorSearchQuery:$type:knnVector/vv[1.0, 0.0,...]",
+        "details": [
+          {
+            "value": {
+              "$numberDouble": "1.0"
+            },
+            "description": "*:*",
+            "details": []
+          }
+        ]
+      },
+      "reply.cursor.nextBatch.1.$searchScore": {
+        "$numberDouble": "0.5"
+      },
+      "reply.cursor.nextBatch.1.$searchScoreDetails": {
+        "value": {
+          "$numberDouble": "0.5"
+        },
+        "description": "ExactVectorSearchQuery:$type:knnVector/vv[1.0, 0.0,...]",
+        "details": [
+          {
+            "value": {
+              "$numberDouble": "1.0"
+            },
+            "description": "*:*",
+            "details": []
+          }
+        ]
+      }
+    }
+  }
+}

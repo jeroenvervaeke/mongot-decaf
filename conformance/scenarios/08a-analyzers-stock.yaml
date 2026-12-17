@@ -1,0 +1,1718 @@
+# Stock analyzers. Each scenario indexes field f with one stock analyzer and checks which documents
+# match. There is no analyze endpoint, so token output is observed through search:
+#   text      any query token equals an indexed token (matchCriteria any, the default)
+#   phrase    the query tokens occur at adjacent positions (slop 0)
+#   wildcard  and regex match the indexed terms after Analyzer.normalize of the pattern
+# The comment after each document lists the tokens Lucene 10.4.0 produces for it, as term@position.
+# The comment after each query lists the query tokens. Both were produced by running the same Lucene
+# classes that LuceneAnalyzerProviders.java builds, so the expected _id sets follow from them.
+# Scores and the order of score-ordered results are not checked: nextBatch uses $$unordered and
+# $searchScore is only type-checked.
+# Collections get a fixed uuid in setup so that search commands can name it in collectionUUID.
+# Operators that take no argument are written as a map, for example { $$golden: true }.
+# Source paths are relative to the repository root.
+area: analyzers
+description: "The 48 stock lucene.* analyzers, observed through text, phrase, wildcard and regex queries."
+scenarios:
+  - id: analyzers.stock.standard.behaviour
+    title: "lucene.standard: UAX#29 words, lowercase, no stop words by default"
+    # StandardAnalyzer() is built without arguments, so its stop set is CharArraySet.EMPTY_SET (Lucene 10).
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:161.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StandardAnalyzerProvider.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "The QUICK brown-fox"}   # f: the@0 quick@1 brown@2 fox@3
+              - {_id: 2, f: "e-mail foo@example.com"}   # f: e@0 mail@1 foo@2 example.com@3
+              - {_id: 3, f: "O'Neil's café"}   # f: o'neil's@0 café@1
+              - {_id: 4, f: "v2.0 3.14 2024-01-01"}   # f: v2.0@0 3.14@1 2024@2 01@3 01@4
+              - {_id: 5, f: "I.B.M. WiFi"}   # f: i.b.m@0 wifi@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.standard"}}}}
+    steps:
+      - note: "lucene.standard has an empty stop set, so \"the\" is indexed"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "the", path: "f"}}}}   # query tokens: the@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "quick", path: "f"}}}}   # query tokens: quick@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "fox", path: "f"}}}}   # query tokens: fox@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "mail", path: "f"}}}}   # query tokens: mail@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "example.com", path: "f"}}}}   # query tokens: example.com@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "foo", path: "f"}}}}   # query tokens: foo@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "o'neil's", path: "f"}}}}   # query tokens: o'neil's@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "oneil", path: "f"}}}}   # query tokens: oneil@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "v2.0", path: "f"}}}}   # query tokens: v2.0@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "2024", path: "f"}}}}   # query tokens: 2024@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "i.b.m", path: "f"}}}}   # query tokens: i.b.m@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 5, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "ibm", path: "f"}}}}   # query tokens: ibm@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {phrase: {query: "brown fox", path: "f", slop: 0}}}}   # query tokens: brown@0 fox@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {phrase: {query: "e mail", path: "f", slop: 0}}}}   # query tokens: e@0 mail@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {phrase: {query: "fox brown", path: "f", slop: 0}}}}   # query tokens: fox@0 brown@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.simple.behaviour
+    title: "lucene.simple: letters only (Character.isLetter), lowercased; digits and underscores split tokens"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:163.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/SimpleAnalyzerProvider.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "Hello World42"}   # f: hello@0 world@1; f#std: hello@0 world42@1
+              - {_id: 2, f: "foo_bar"}   # f: foo@0 bar@1; f#std: foo_bar@0
+              - {_id: 3, f: "café"}   # f: café@0; f#std: café@0
+              - {_id: 4, f: "R2D2"}   # f: r@0 d@1; f#std: r2d2@0
+              - {_id: 5, f: "ABC"}   # f: abc@0; f#std: abc@0
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.simple", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "world", path: "f"}}}}   # query tokens: world@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "world42", path: "f"}}}}   # query tokens: world@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "42", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "foo", path: "f"}}}}   # query tokens: foo@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "bar", path: "f"}}}}   # query tokens: bar@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "café", path: "f"}}}}   # query tokens: café@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "r", path: "f"}}}}   # query tokens: r@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "d", path: "f"}}}}   # query tokens: d@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "abc", path: "f"}}}}   # query tokens: abc@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 5, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {phrase: {query: "foo bar", path: "f", slop: 0}}}}   # query tokens: foo@0 bar@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.stock.whitespace.behaviour
+    title: "lucene.whitespace: splits on Character.isWhitespace only, keeps case and punctuation"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:164.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/WhitespaceAnalyzerProvider.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "Hello, World!"}   # f: Hello,@0 World!@1; f#std: hello@0 world@1
+              - {_id: 2, f: "foo-bar baz"}   # f: foo-bar@0 baz@1; f#std: foo@0 bar@1 baz@2
+              - {_id: 3, f: "UPPER lower"}   # f: UPPER@0 lower@1; f#std: upper@0 lower@1
+              - {_id: 4, f: "a\u00a0b"}   # f: a\u00a0b@0; f#std: a@0 b@1
+              - {_id: 5, f: "tab\tsep"}   # f: tab@0 sep@1; f#std: tab@0 sep@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.whitespace", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "hello", path: "f"}}}}   # query tokens: hello@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "Hello,", path: "f"}}}}   # query tokens: Hello,@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "World!", path: "f"}}}}   # query tokens: World!@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "foo-bar", path: "f"}}}}   # query tokens: foo-bar@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "foo", path: "f"}}}}   # query tokens: foo@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "UPPER", path: "f"}}}}   # query tokens: UPPER@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "upper", path: "f"}}}}   # query tokens: upper@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - note: "U+00A0 is not Character.isWhitespace, so \"a<NBSP>b\" is one token"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "a\u00a0b", path: "f"}}}}   # query tokens: a\u00a0b@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "a", path: "f"}}}}   # query tokens: a@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "sep", path: "f"}}}}   # query tokens: sep@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 5, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "tab", path: "f"}}}}   # query tokens: tab@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 5, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.stock.keyword.behaviour
+    title: "lucene.keyword: the whole value is one exact, case-sensitive term"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:165.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/KeywordAnalyzerProvider.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/TermLevelQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/analyzer/AnalyzerMeta.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "Hello World"}   # f: Hello World@0; f#std: hello@0 world@1
+              - {_id: 2, f: "hello world"}   # f: hello world@0; f#std: hello@0 world@1
+              - {_id: 3, f: "Hello"}   # f: Hello@0; f#std: hello@0
+              - {_id: 4, f: "Hello World "}   # f: Hello World @0; f#std: hello@0 world@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.keyword", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "Hello World", path: "f"}}}}   # query tokens: Hello World@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "hello world", path: "f"}}}}   # query tokens: hello world@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "Hello", path: "f"}}}}   # query tokens: Hello@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "World", path: "f"}}}}   # query tokens: World@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {phrase: {query: "Hello World", path: "f", slop: 0}}}}   # query tokens: Hello World@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - note: "lucene.keyword is derived from keyword, so allowAnalyzedField is not needed"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {wildcard: {query: "Hello*", path: "f", allowAnalyzedField: false}}}}   # normalized query term: 'Hello*'
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 3, $searchScore: {$$type: "double"}}, {_id: 4, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "3"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {wildcard: {query: "hello*", path: "f", allowAnalyzedField: false}}}}   # normalized query term: 'hello*'
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {wildcard: {query: "Hello?World", path: "f", allowAnalyzedField: false}}}}   # normalized query term: 'Hello?World'
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {regex: {query: "Hello.*", path: "f", allowAnalyzedField: false}}}}   # normalized query term: 'Hello.*'
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 3, $searchScore: {$$type: "double"}}, {_id: 4, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "3"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {regex: {query: "[Hh]ello world", path: "f", allowAnalyzedField: false}}}}   # normalized query term: '[Hh]ello world'
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.stock.cjk.behaviour
+    title: "lucene.cjk is CJKAnalyzer: overlapping bigrams, width folding, lowercase, English stop words"
+    # lucene.cjk maps to CJKAnalyzer, not to a dictionary-based analyzer.
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:166.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/CjkAnalyzerProvider.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "我爱北京天安门"}   # f: 我爱@0 爱北@1 北京@2 京天@3 天安@4 安门@5; f#std: 我@0 爱@1 北@2 京@3 天@4 安@5 门@6
+              - {_id: 2, f: "東京タワー"}   # f: 東京@0 京タ@1 タワ@2 ワー@3; f#std: 東@0 京@1 タワー@2
+              - {_id: 3, f: "대한민국 서울"}   # f: 대한@0 한민@1 민국@2 서울@3; f#std: 대한민국@0 서울@1
+              - {_id: 4, f: "中 English Text"}   # f: 中@0 english@1 text@2; f#std: 中@0 english@1 text@2
+              - {_id: 5, f: "ｈｅｌｌｏ ｶﾀｶﾅ"}   # f: hello@0 カタ@1 タカ@2 カナ@3; f#std: ｈｅｌｌｏ@0 ｶﾀｶﾅ@1
+              - {_id: 6, f: "the and"}   # f: (no tokens); f#std: the@0 and@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.cjk", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "北京", path: "f"}}}}   # query tokens: 北京@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "北", path: "f"}}}}   # query tokens: 北@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "京天", path: "f"}}}}   # query tokens: 京天@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "東京", path: "f"}}}}   # query tokens: 東京@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "タワ", path: "f"}}}}   # query tokens: タワ@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "민국", path: "f"}}}}   # query tokens: 민국@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "대한민국", path: "f"}}}}   # query tokens: 대한@0 한민@1 민국@2
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "中", path: "f"}}}}   # query tokens: 中@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "english", path: "f"}}}}   # query tokens: english@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "hello", path: "f"}}}}   # query tokens: hello@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 5, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "カタカナ", path: "f"}}}}   # query tokens: カタ@0 タカ@1 カナ@2
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 5, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "the", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {phrase: {query: "天安门", path: "f", slop: 0}}}}   # query tokens: 天安@0 安门@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {phrase: {query: "安门天", path: "f", slop: 0}}}}   # query tokens: 安门@0 门天@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - note: "The lucene.standard multi of the same field, for contrast"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "北京", path: {value: "f", multi: "std"}}}}}   # query tokens: 北@0 京@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+
+  - id: analyzers.stock.chinese.behaviour
+    title: "lucene.chinese is CJKAnalyzer: overlapping bigrams, width folding, lowercase, English stop words"
+    # lucene.chinese maps to CJKAnalyzer, not to a dictionary-based analyzer.
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:167.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/CjkAnalyzerProvider.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "我爱北京天安门"}   # f: 我爱@0 爱北@1 北京@2 京天@3 天安@4 安门@5; f#std: 我@0 爱@1 北@2 京@3 天@4 安@5 门@6
+              - {_id: 2, f: "東京タワー"}   # f: 東京@0 京タ@1 タワ@2 ワー@3; f#std: 東@0 京@1 タワー@2
+              - {_id: 3, f: "대한민국 서울"}   # f: 대한@0 한민@1 민국@2 서울@3; f#std: 대한민국@0 서울@1
+              - {_id: 4, f: "中 English Text"}   # f: 中@0 english@1 text@2; f#std: 中@0 english@1 text@2
+              - {_id: 5, f: "ｈｅｌｌｏ ｶﾀｶﾅ"}   # f: hello@0 カタ@1 タカ@2 カナ@3; f#std: ｈｅｌｌｏ@0 ｶﾀｶﾅ@1
+              - {_id: 6, f: "the and"}   # f: (no tokens); f#std: the@0 and@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.chinese", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "北京", path: "f"}}}}   # query tokens: 北京@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "北", path: "f"}}}}   # query tokens: 北@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "京天", path: "f"}}}}   # query tokens: 京天@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "東京", path: "f"}}}}   # query tokens: 東京@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "タワ", path: "f"}}}}   # query tokens: タワ@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "민국", path: "f"}}}}   # query tokens: 민국@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "대한민국", path: "f"}}}}   # query tokens: 대한@0 한민@1 민국@2
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "中", path: "f"}}}}   # query tokens: 中@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "english", path: "f"}}}}   # query tokens: english@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "hello", path: "f"}}}}   # query tokens: hello@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 5, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "カタカナ", path: "f"}}}}   # query tokens: カタ@0 タカ@1 カナ@2
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 5, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "the", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {phrase: {query: "天安门", path: "f", slop: 0}}}}   # query tokens: 天安@0 安门@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {phrase: {query: "安门天", path: "f", slop: 0}}}}   # query tokens: 安门@0 门天@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - note: "The lucene.standard multi of the same field, for contrast"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "北", path: {value: "f", multi: "std"}}}}}   # query tokens: 北@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.stock.japanese.behaviour
+    title: "lucene.japanese is CJKAnalyzer: overlapping bigrams, width folding, lowercase, English stop words"
+    # lucene.japanese maps to CJKAnalyzer, not to a dictionary-based analyzer.
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:168.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/CjkAnalyzerProvider.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "我爱北京天安门"}   # f: 我爱@0 爱北@1 北京@2 京天@3 天安@4 安门@5; f#std: 我@0 爱@1 北@2 京@3 天@4 安@5 门@6
+              - {_id: 2, f: "東京タワー"}   # f: 東京@0 京タ@1 タワ@2 ワー@3; f#std: 東@0 京@1 タワー@2
+              - {_id: 3, f: "대한민국 서울"}   # f: 대한@0 한민@1 민국@2 서울@3; f#std: 대한민국@0 서울@1
+              - {_id: 4, f: "中 English Text"}   # f: 中@0 english@1 text@2; f#std: 中@0 english@1 text@2
+              - {_id: 5, f: "ｈｅｌｌｏ ｶﾀｶﾅ"}   # f: hello@0 カタ@1 タカ@2 カナ@3; f#std: ｈｅｌｌｏ@0 ｶﾀｶﾅ@1
+              - {_id: 6, f: "the and"}   # f: (no tokens); f#std: the@0 and@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.japanese", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "北京", path: "f"}}}}   # query tokens: 北京@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "北", path: "f"}}}}   # query tokens: 北@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "京天", path: "f"}}}}   # query tokens: 京天@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "東京", path: "f"}}}}   # query tokens: 東京@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "タワ", path: "f"}}}}   # query tokens: タワ@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "민국", path: "f"}}}}   # query tokens: 민국@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "대한민국", path: "f"}}}}   # query tokens: 대한@0 한민@1 민국@2
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "中", path: "f"}}}}   # query tokens: 中@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "english", path: "f"}}}}   # query tokens: english@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "hello", path: "f"}}}}   # query tokens: hello@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 5, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "カタカナ", path: "f"}}}}   # query tokens: カタ@0 タカ@1 カナ@2
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 5, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "the", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {phrase: {query: "天安门", path: "f", slop: 0}}}}   # query tokens: 天安@0 安门@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {phrase: {query: "安门天", path: "f", slop: 0}}}}   # query tokens: 安门@0 门天@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - note: "The lucene.standard multi of the same field, for contrast"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "東京", path: {value: "f", multi: "std"}}}}}   # query tokens: 東@0 京@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+
+  - id: analyzers.stock.korean.behaviour
+    title: "lucene.korean is CJKAnalyzer: overlapping bigrams, width folding, lowercase, English stop words"
+    # lucene.korean maps to CJKAnalyzer, not to a dictionary-based analyzer.
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:169.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/CjkAnalyzerProvider.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "我爱北京天安门"}   # f: 我爱@0 爱北@1 北京@2 京天@3 天安@4 安门@5; f#std: 我@0 爱@1 北@2 京@3 天@4 安@5 门@6
+              - {_id: 2, f: "東京タワー"}   # f: 東京@0 京タ@1 タワ@2 ワー@3; f#std: 東@0 京@1 タワー@2
+              - {_id: 3, f: "대한민국 서울"}   # f: 대한@0 한민@1 민국@2 서울@3; f#std: 대한민국@0 서울@1
+              - {_id: 4, f: "中 English Text"}   # f: 中@0 english@1 text@2; f#std: 中@0 english@1 text@2
+              - {_id: 5, f: "ｈｅｌｌｏ ｶﾀｶﾅ"}   # f: hello@0 カタ@1 タカ@2 カナ@3; f#std: ｈｅｌｌｏ@0 ｶﾀｶﾅ@1
+              - {_id: 6, f: "the and"}   # f: (no tokens); f#std: the@0 and@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.korean", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "北京", path: "f"}}}}   # query tokens: 北京@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "北", path: "f"}}}}   # query tokens: 北@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "京天", path: "f"}}}}   # query tokens: 京天@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "東京", path: "f"}}}}   # query tokens: 東京@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "タワ", path: "f"}}}}   # query tokens: タワ@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "민국", path: "f"}}}}   # query tokens: 민국@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "대한민국", path: "f"}}}}   # query tokens: 대한@0 한민@1 민국@2
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "中", path: "f"}}}}   # query tokens: 中@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "english", path: "f"}}}}   # query tokens: english@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "hello", path: "f"}}}}   # query tokens: hello@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 5, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "カタカナ", path: "f"}}}}   # query tokens: カタ@0 タカ@1 カナ@2
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 5, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "the", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {phrase: {query: "天安门", path: "f", slop: 0}}}}   # query tokens: 天安@0 安门@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {phrase: {query: "安门天", path: "f", slop: 0}}}}   # query tokens: 安门@0 门天@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - note: "The lucene.standard multi of the same field, for contrast"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "민국", path: {value: "f", multi: "std"}}}}}   # query tokens: 민국@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.smartcn.behaviour
+    title: "lucene.smartcn: HMM word segmentation, Porter stemming of Latin words, punctuation-only stop set"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:170.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/SmartCnAnalyzerProvider.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "我爱北京天安门"}   # f: 我@0 爱@1 北京@2 天安门@3; f#std: 我@0 爱@1 北@2 京@3 天@4 安@5 门@6
+              - {_id: 2, f: "我们 喜欢 北京"}   # f: 我们@0 喜欢@1 北京@2; f#std: 我@0 们@1 喜@2 欢@3 北@4 京@5
+              - {_id: 3, f: "the running man"}   # f: the@0 run@1 man@2; f#std: the@0 running@1 man@2
+              - {_id: 4, f: "北京大学"}   # f: 北京大学@0; f#std: 北@0 京@1 大@2 学@3
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.smartcn", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "北京", path: "f"}}}}   # query tokens: 北京@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "天安门", path: "f"}}}}   # query tokens: 天安门@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "天安", path: "f"}}}}   # query tokens: 天安@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "我们", path: "f"}}}}   # query tokens: 我们@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "the", path: "f"}}}}   # query tokens: the@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "run", path: "f"}}}}   # query tokens: run@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "爱北", path: "f"}}}}   # query tokens: 爱@0 北@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.stock.kuromoji.behaviour
+    title: "lucene.kuromoji: JapaneseAnalyzer (search mode, base forms, POS stop tags, full-width folding)"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:171.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/KuromojiAnalyzerProvider.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "寿司が食べたい"}   # f: 寿司@0 食べる@2; f#std: 寿@0 司@1 が@2 食@3 べ@4 た@5 い@6
+              - {_id: 2, f: "東京都に住んでいます"}   # f: 東京@0 都@1 住む@3; f#std: 東@0 京@1 都@2 に@3 住@4 ん@5 で@6 い@7 ま@8 す@9
+              - {_id: 3, f: "ＡＢＣ"}   # f: abc@0; f#std: ａｂｃ@0
+              - {_id: 4, f: "学校で"}   # f: 学校@0; f#std: 学@0 校@1 で@2
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.kuromoji", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "寿司", path: "f"}}}}   # query tokens: 寿司@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "食べる", path: "f"}}}}   # query tokens: 食べる@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "食べた", path: "f"}}}}   # query tokens: 食べる@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "が", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "住む", path: "f"}}}}   # query tokens: 住む@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "abc", path: "f"}}}}   # query tokens: abc@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "学校", path: "f"}}}}   # query tokens: 学校@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "東京", path: "f"}}}}   # query tokens: 東京@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.stock.nori.behaviour
+    title: "lucene.nori: KoreanAnalyzer with decompound mode DISCARD and POS stop tags"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:172.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/NoriAnalyzerProvider.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "대한민국 서울에서 먹었다"}   # f: 대한@0 민국@1 서울@2 먹@4; f#std: 대한민국@0 서울에서@1 먹었다@2
+              - {_id: 2, f: "학교에서"}   # f: 학교@0; f#std: 학교에서@0
+              - {_id: 3, f: "먹다"}   # f: 먹@0; f#std: 먹다@0
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.nori", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "대한", path: "f"}}}}   # query tokens: 대하@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "민국", path: "f"}}}}   # query tokens: 민국@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "대한민국", path: "f"}}}}   # query tokens: 대한@0 민국@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "서울", path: "f"}}}}   # query tokens: 서울@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "에서", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "먹", path: "f"}}}}   # query tokens: 먹@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 3, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "먹었다", path: "f"}}}}   # query tokens: 먹@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 3, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "학교", path: "f"}}}}   # query tokens: 학교@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.stock.thai.behaviour
+    title: "lucene.thai: ThaiTokenizer (JDK BreakIterator), decimal digit folding, Thai stop words"
+    # Only space-separated dictionary words are used: segmentation inside a run of Thai text depends on the JDK break iterator data.
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:175.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/ThaiAnalyzerProvider.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "แมว หมา"}   # f: แมว@0 หมา@1; f#std: แมว@0 หมา@1
+              - {_id: 2, f: "๑๒๓"}   # f: 123@0; f#std: ๑๒๓@0
+              - {_id: 3, f: "แมว"}   # f: แมว@0; f#std: แมว@0
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.thai", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "แมว", path: "f"}}}}   # query tokens: แมว@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 3, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "หมา", path: "f"}}}}   # query tokens: หมา@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "123", path: "f"}}}}   # query tokens: 123@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "๑๒๓", path: "f"}}}}   # query tokens: 123@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "dog", path: "f"}}}}   # query tokens: dog@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.greek.behaviour
+    title: "lucene.greek: GreekLowerCaseFilter strips tonos and folds final sigma, Greek stemmer"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:173.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/GreekAnalyzerProvider.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "ΆΝΘΡΩΠΟΣ"}   # f: ανθρωπ@0; f#std: άνθρωποσ@0
+              - {_id: 2, f: "άνθρωποι"}   # f: ανθρωπ@0; f#std: άνθρωποι@0
+              - {_id: 3, f: "Μία ΚΑΛΗ Ημέρα"}   # f: μια@0 καλ@1 ημερ@2; f#std: μία@0 καλη@1 ημέρα@2
+              - {_id: 4, f: "και"}   # f: (no tokens); f#std: και@0
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.greek", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "ανθρωπος", path: "f"}}}}   # query tokens: ανθρωπ@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "ΑΝΘΡΩΠΟΙ", path: "f"}}}}   # query tokens: ανθρωπ@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "ημερα", path: "f"}}}}   # query tokens: ημερ@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "καλη", path: "f"}}}}   # query tokens: καλ@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "και", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "μια", path: "f"}}}}   # query tokens: μια@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.stock.persian.behaviour
+    title: "lucene.persian: Persian char filter (ZWNJ), Arabic and Persian normalization, decimal digits"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:174.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/PersianAnalyzerProvider.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "کتاب"}   # f: كتاب@0; f#std: کتاب@0
+              - {_id: 2, f: "كتاب"}   # f: كتاب@0; f#std: كتاب@0
+              - {_id: 3, f: "می\u200cروند"}   # f: روند@1; f#std: می\u200cروند@0
+              - {_id: 4, f: "۱۲۳"}   # f: 123@0; f#std: ۱۲۳@0
+              - {_id: 5, f: "کتابها"}   # f: كتاب@0; f#std: کتابها@0
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.persian", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "کتاب", path: "f"}}}}   # query tokens: كتاب@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}, {_id: 5, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "3"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "كتاب", path: "f"}}}}   # query tokens: كتاب@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}, {_id: 5, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "3"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "روند", path: "f"}}}}   # query tokens: روند@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "123", path: "f"}}}}   # query tokens: 123@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "می", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "کتابها", path: "f"}}}}   # query tokens: كتاب@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}, {_id: 5, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "3"}}}}}}
+
+  - id: analyzers.stock.morfologik.behaviour
+    title: "lucene.morfologik: Polish dictionary lemmas, several lemmas stacked at one position, no lowercasing in normalize"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:176.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/MorfologikAnalyzerProvider.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "Wszystkie psy biegały szybko"}   # f: wszystek@0 pies@1 biegać@2 szybko@3 szybka@3 szybki@3; f#std: wszystkie@0 psy@1 biegały@2 szybko@3
+              - {_id: 2, f: "kotami"}   # f: kota@0 kot@0; f#std: kotami@0
+              - {_id: 3, f: "Kot"}   # f: Kot@0; f#std: kot@0
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.morfologik", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "pies", path: "f"}}}}   # query tokens: pies@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "psy", path: "f"}}}}   # query tokens: pies@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "biegać", path: "f"}}}}   # query tokens: biegać@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "kot", path: "f"}}}}   # query tokens: kot@0 kota@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "kota", path: "f"}}}}   # query tokens: kota@0 kot@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "szybki", path: "f"}}}}   # query tokens: szybki@0 szybka@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "Kot", path: "f"}}}}   # query tokens: Kot@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {phrase: {query: "pies biegać", path: "f", slop: 0}}}}   # query tokens: pies@0 biegać@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.stock.ukrainian.behaviour
+    title: "lucene.ukrainian: Ukrainian morfologik dictionary, stop words, stacked lemmas"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:178.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/UkrainianMorfologikAnalyzerProvider.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "Київ столиця України"}   # f: кий@0 Київ@0 столиця@1 Україна@2; f#std: київ@0 столиця@1 україни@2
+              - {_id: 2, f: "книгами"}   # f: книга@0; f#std: книгами@0
+              - {_id: 3, f: "котами"}   # f: кіт@0 Коти@0; f#std: котами@0
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.ukrainian", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "книга", path: "f"}}}}   # query tokens: книга@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "Україна", path: "f"}}}}   # query tokens: Україна@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "україна", path: "f"}}}}   # query tokens: Україна@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "кіт", path: "f"}}}}   # query tokens: кіт@0 Кіт@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "столиця", path: "f"}}}}   # query tokens: столиця@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "київ", path: "f"}}}}   # query tokens: кий@0 Київ@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.stock.arabic.behaviour
+    title: "lucene.arabic: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:118.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "والكتاب"}   # f: كتاب@0; f#std: والكتاب@0
+              - {_id: 2, f: "الكتب"}   # f: كتب@0; f#std: الكتب@0
+              - {_id: 3, f: "المكتبة"}   # f: مكتب@0; f#std: المكتبة@0
+              - {_id: 4, f: "مكتبات"}   # f: مكتب@0; f#std: مكتبات@0
+              - {_id: 5, f: "أحمد"}   # f: احمد@0; f#std: أحمد@0
+              - {_id: 6, f: "في البيت"}   # f: بيت@1; f#std: في@0 البيت@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.arabic", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "كتاب", path: "f"}}}}   # query tokens: كتاب@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "مكتبة", path: "f"}}}}   # query tokens: مكتب@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 3, $searchScore: {$$type: "double"}}, {_id: 4, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "احمد", path: "f"}}}}   # query tokens: احمد@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 5, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "في", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "البيت", path: "f"}}}}   # query tokens: بيت@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 6, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.stock.armenian.behaviour
+    title: "lucene.armenian: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:119.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "գրքեր"}   # f: գրքեր@0; f#std: գրքեր@0
+              - {_id: 2, f: "գիրք"}   # f: գիր@0; f#std: գիրք@0
+              - {_id: 3, f: "և"}   # f: (no tokens); f#std: և@0
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.armenian", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "գրքեր", path: "f"}}}}   # query tokens: գրքեր@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "գիրք", path: "f"}}}}   # query tokens: գիր@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "և", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.basque.behaviour
+    title: "lucene.basque: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:120.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "etxeak"}   # f: etxe@0; f#std: etxeak@0
+              - {_id: 2, f: "etxeetan"}   # f: etxe@0; f#std: etxeetan@0
+              - {_id: 3, f: "eta"}   # f: (no tokens); f#std: eta@0
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.basque", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "etxe", path: "f"}}}}   # query tokens: etxe@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "eta", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.bengali.behaviour
+    title: "lucene.bengali: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:121.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "বইগ\u09c1লো"}   # f: বই@0; f#std: বইগ\u09c1লো@0
+              - {_id: 2, f: "বইটি"}   # f: বই@0; f#std: বইটি@0
+              - {_id: 3, f: "এবং"}   # f: এবং@0; f#std: এবং@0
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.bengali", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "বই", path: "f"}}}}   # query tokens: বই@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "এবং", path: "f"}}}}   # query tokens: এবং@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.stock.brazilian.behaviour
+    title: "lucene.brazilian: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:123.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "livros"}   # f: livr@0; f#std: livros@0
+              - {_id: 2, f: "casas"}   # f: cas@0; f#std: casas@0
+              - {_id: 3, f: "de que"}   # f: (no tokens); f#std: de@0 que@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.brazilian", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "livro", path: "f"}}}}   # query tokens: livr@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "casa", path: "f"}}}}   # query tokens: cas@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "de", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.bulgarian.behaviour
+    title: "lucene.bulgarian: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:125.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "котките"}   # f: котк@0; f#std: котките@0
+              - {_id: 2, f: "котки"}   # f: котк@0; f#std: котки@0
+              - {_id: 3, f: "и на"}   # f: (no tokens); f#std: и@0 на@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.bulgarian", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "котка", path: "f"}}}}   # query tokens: котк@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "и", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.catalan.behaviour
+    title: "lucene.catalan: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:126.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "l'home"}   # f: hom@0; f#std: l'home@0
+              - {_id: 2, f: "cases"}   # f: case@0; f#std: cases@0
+              - {_id: 3, f: "casa"}   # f: cas@0; f#std: casa@0
+              - {_id: 4, f: "i el"}   # f: (no tokens); f#std: i@0 el@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.catalan", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "home", path: "f"}}}}   # query tokens: hom@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "casa", path: "f"}}}}   # query tokens: cas@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "cases", path: "f"}}}}   # query tokens: case@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "el", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.czech.behaviour
+    title: "lucene.czech: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:127.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "hradů"}   # f: hrad@0; f#std: hradů@0
+              - {_id: 2, f: "hrady"}   # f: hrad@0; f#std: hrady@0
+              - {_id: 3, f: "a je"}   # f: (no tokens); f#std: a@0 je@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.czech", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "hrad", path: "f"}}}}   # query tokens: hrad@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "je", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.danish.behaviour
+    title: "lucene.danish: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:128.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "bilerne"}   # f: bil@0; f#std: bilerne@0
+              - {_id: 2, f: "biler"}   # f: bil@0; f#std: biler@0
+              - {_id: 3, f: "og i"}   # f: (no tokens); f#std: og@0 i@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.danish", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "bil", path: "f"}}}}   # query tokens: bil@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "og", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.dutch.behaviour
+    title: "lucene.dutch: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:129.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "huizen"}   # f: huiz@0; f#std: huizen@0
+              - {_id: 2, f: "fietsen"}   # f: fiets@0; f#std: fietsen@0
+              - {_id: 3, f: "de het"}   # f: (no tokens); f#std: de@0 het@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.dutch", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "huis", path: "f"}}}}   # query tokens: huis@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "fiets", path: "f"}}}}   # query tokens: fiets@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "het", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.english.behaviour
+    title: "lucene.english: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:130.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "The runners are running"}   # f: runner@1 run@3; f#std: the@0 runners@1 are@2 running@3
+              - {_id: 2, f: "a run in the park"}   # f: run@1 park@4; f#std: a@0 run@1 in@2 the@3 park@4
+              - {_id: 3, f: "the dog's toys"}   # f: dog@1 toi@2; f#std: the@0 dog's@1 toys@2
+              - {_id: 4, f: "happiness"}   # f: happi@0; f#std: happiness@0
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.english", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "run", path: "f"}}}}   # query tokens: run@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "the", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "dog", path: "f"}}}}   # query tokens: dog@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "happy", path: "f"}}}}   # query tokens: happi@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "runner", path: "f"}}}}   # query tokens: runner@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {phrase: {query: "dog toys", path: "f", slop: 0}}}}   # query tokens: dog@0 toi@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {phrase: {query: "run park", path: "f", slop: 0}}}}   # query tokens: run@0 park@1
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - note: "The lucene.standard multi of the same field, for contrast"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "running", path: {value: "f", multi: "std"}}}}}   # query tokens: running@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.stock.finnish.behaviour
+    title: "lucene.finnish: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:131.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "kirjoissa"}   # f: kirj@0; f#std: kirjoissa@0
+              - {_id: 2, f: "kirjat"}   # f: kirj@0; f#std: kirjat@0
+              - {_id: 3, f: "ja on"}   # f: (no tokens); f#std: ja@0 on@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.finnish", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "kirja", path: "f"}}}}   # query tokens: kirj@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "ja", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.french.behaviour
+    title: "lucene.french: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:132.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "l'avion"}   # f: avion@0; f#std: l'avion@0
+              - {_id: 2, f: "avions"}   # f: avion@0; f#std: avions@0
+              - {_id: 3, f: "chevaux"}   # f: cheval@0; f#std: chevaux@0
+              - {_id: 4, f: "ECOLE"}   # f: ecol@0; f#std: ecole@0
+              - {_id: 5, f: "le la"}   # f: (no tokens); f#std: le@0 la@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.french", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "avion", path: "f"}}}}   # query tokens: avion@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "cheval", path: "f"}}}}   # query tokens: cheval@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "école", path: "f"}}}}   # query tokens: ecol@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "le", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {wildcard: {query: "L'AVI*", path: "f", allowAnalyzedField: true}}}}   # normalized query term: 'avi*'
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - note: "The lucene.standard multi of the same field, for contrast"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "chevaux", path: {value: "f", multi: "std"}}}}}   # query tokens: chevaux@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.stock.galician.behaviour
+    title: "lucene.galician: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:133.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "libros"}   # f: libro@0; f#std: libros@0
+              - {_id: 2, f: "casas"}   # f: cas@0; f#std: casas@0
+              - {_id: 3, f: "e o"}   # f: (no tokens); f#std: e@0 o@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.galician", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "libro", path: "f"}}}}   # query tokens: libro@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "casa", path: "f"}}}}   # query tokens: cas@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "o", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.german.behaviour
+    title: "lucene.german: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:134.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "Häuser"}   # f: haus@0; f#std: häuser@0
+              - {_id: 2, f: "Straße"}   # f: strass@0; f#std: straße@0
+              - {_id: 3, f: "über"}   # f: (no tokens); f#std: über@0
+              - {_id: 4, f: "und der"}   # f: (no tokens); f#std: und@0 der@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.german", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "haus", path: "f"}}}}   # query tokens: haus@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "strasse", path: "f"}}}}   # query tokens: strass@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "ueber", path: "f"}}}}   # query tokens: uber@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "uber", path: "f"}}}}   # query tokens: uber@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "und", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - note: "The lucene.standard multi of the same field, for contrast"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "häuser", path: {value: "f", multi: "std"}}}}}   # query tokens: häuser@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.stock.hindi.behaviour
+    title: "lucene.hindi: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:135.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "किताब\u0947\u0902"}   # f: किताब@0; f#std: किताब\u0947\u0902@0
+              - {_id: 2, f: "लड\u093cक\u0947"}   # f: लडक@0; f#std: लड\u093cक\u0947@0
+              - {_id: 3, f: "और का"}   # f: (no tokens); f#std: और@0 का@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.hindi", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "किताब", path: "f"}}}}   # query tokens: किताब@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "लड\u093cका", path: "f"}}}}   # query tokens: लडक@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "और", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.hungarian.behaviour
+    title: "lucene.hungarian: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:137.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "házakban"}   # f: ház@0; f#std: házakban@0
+              - {_id: 2, f: "házak"}   # f: ház@0; f#std: házak@0
+              - {_id: 3, f: "és a"}   # f: (no tokens); f#std: és@0 a@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.hungarian", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "ház", path: "f"}}}}   # query tokens: ház@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "és", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.indonesian.behaviour
+    title: "lucene.indonesian: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:139.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "membaca"}   # f: baca@0; f#std: membaca@0
+              - {_id: 2, f: "dibaca"}   # f: baca@0; f#std: dibaca@0
+              - {_id: 3, f: "dan yang"}   # f: (no tokens); f#std: dan@0 yang@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.indonesian", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "baca", path: "f"}}}}   # query tokens: baca@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "dan", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.irish.behaviour
+    title: "lucene.irish: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:140.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "an tAthair"}   # f: athair@1; f#std: an@0 tathair@1
+              - {_id: 2, f: "nAthair"}   # f: athair@0; f#std: nathair@0
+              - {_id: 3, f: "t-athair"}   # f: athair@1; f#std: t@0 athair@1
+              - {_id: 4, f: "Éire"}   # f: éire@0; f#std: éire@0
+              - {_id: 5, f: "agus"}   # f: (no tokens); f#std: agus@0
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.irish", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "athair", path: "f"}}}}   # query tokens: athair@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}, {_id: 3, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "3"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "éire", path: "f"}}}}   # query tokens: éire@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 4, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "an", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "agus", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.italian.behaviour
+    title: "lucene.italian: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:141.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "l'amico"}   # f: amico@0; f#std: l'amico@0
+              - {_id: 2, f: "amici"}   # f: amici@0; f#std: amici@0
+              - {_id: 3, f: "amiche"}   # f: amic@0; f#std: amiche@0
+              - {_id: 4, f: "e il"}   # f: (no tokens); f#std: e@0 il@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.italian", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "amico", path: "f"}}}}   # query tokens: amico@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "amica", path: "f"}}}}   # query tokens: amica@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "il", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.latvian.behaviour
+    title: "lucene.latvian: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:142.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "mājas"}   # f: māj@0; f#std: mājas@0
+              - {_id: 2, f: "mājās"}   # f: māj@0; f#std: mājās@0
+              - {_id: 3, f: "un ir"}   # f: (no tokens); f#std: un@0 ir@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.latvian", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "māja", path: "f"}}}}   # query tokens: māj@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "un", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.lithuanian.behaviour
+    title: "lucene.lithuanian: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:144.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "namai"}   # f: nam@0; f#std: namai@0
+              - {_id: 2, f: "namuose"}   # f: nam@0; f#std: namuose@0
+              - {_id: 3, f: "ir yra"}   # f: (no tokens); f#std: ir@0 yra@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.lithuanian", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "namas", path: "f"}}}}   # query tokens: nam@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "ir", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.norwegian.behaviour
+    title: "lucene.norwegian: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:146.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "bilene"}   # f: bil@0; f#std: bilene@0
+              - {_id: 2, f: "biler"}   # f: bil@0; f#std: biler@0
+              - {_id: 3, f: "og i"}   # f: (no tokens); f#std: og@0 i@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.norwegian", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "bil", path: "f"}}}}   # query tokens: bil@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "og", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.polish.behaviour
+    title: "lucene.polish: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:147.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "książki"}   # f: książek@0; f#std: książki@0
+              - {_id: 2, f: "kotami"}   # f: kotami@0; f#std: kotami@0
+              - {_id: 3, f: "i w"}   # f: (no tokens); f#std: i@0 w@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.polish", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "książka", path: "f"}}}}   # query tokens: książek@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "kot", path: "f"}}}}   # query tokens: kot@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "w", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.portuguese.behaviour
+    title: "lucene.portuguese: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:149.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "livros"}   # f: livr@0; f#std: livros@0
+              - {_id: 2, f: "casas"}   # f: casa@0; f#std: casas@0
+              - {_id: 3, f: "de que"}   # f: (no tokens); f#std: de@0 que@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.portuguese", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "livro", path: "f"}}}}   # query tokens: livr@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "casa", path: "f"}}}}   # query tokens: casa@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "que", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.romanian.behaviour
+    title: "lucene.romanian: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:150.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "copiii"}   # f: copii@0; f#std: copiii@0
+              - {_id: 2, f: "copilul"}   # f: copil@0; f#std: copilul@0
+              - {_id: 3, f: "și în"}   # f: (no tokens); f#std: și@0 în@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.romanian", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "copil", path: "f"}}}}   # query tokens: copil@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "copii", path: "f"}}}}   # query tokens: cop@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "în", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.russian.behaviour
+    title: "lucene.russian: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:151.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "котами"}   # f: кот@0; f#std: котами@0
+              - {_id: 2, f: "коты"}   # f: кот@0; f#std: коты@0
+              - {_id: 3, f: "и в"}   # f: (no tokens); f#std: и@0 в@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.russian", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "кот", path: "f"}}}}   # query tokens: кот@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "в", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - note: "The lucene.standard multi of the same field, for contrast"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "кот", path: {value: "f", multi: "std"}}}}}   # query tokens: кот@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.sorani.behaviour
+    title: "lucene.sorani: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:152.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "کوردی"}   # f: کورد@0; f#std: کوردی@0
+              - {_id: 2, f: "كوردی"}   # f: کورد@0; f#std: كوردی@0
+              - {_id: 3, f: "و لە"}   # f: (no tokens); f#std: و@0 لە@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.sorani", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "کورد", path: "f"}}}}   # query tokens: کورد@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "و", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.spanish.behaviour
+    title: "lucene.spanish: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:153.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "gatos"}   # f: gat@0; f#std: gatos@0
+              - {_id: 2, f: "casas"}   # f: cas@0; f#std: casas@0
+              - {_id: 3, f: "casa"}   # f: casa@0; f#std: casa@0
+              - {_id: 4, f: "de que"}   # f: (no tokens); f#std: de@0 que@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.spanish", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "gato", path: "f"}}}}   # query tokens: gato@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "casa", path: "f"}}}}   # query tokens: casa@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "gatos", path: "f"}}}}   # query tokens: gat@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "que", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - note: "The lucene.standard multi of the same field, for contrast"
+        client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "casas", path: {value: "f", multi: "std"}}}}}   # query tokens: casas@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+
+  - id: analyzers.stock.swedish.behaviour
+    title: "lucene.swedish: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:154.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "bilarna"}   # f: bil@0; f#std: bilarna@0
+              - {_id: 2, f: "bilar"}   # f: bil@0; f#std: bilar@0
+              - {_id: 3, f: "och i"}   # f: (no tokens); f#std: och@0 i@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.swedish", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "bil", path: "f"}}}}   # query tokens: bil@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: "double"}}, {_id: 2, $searchScore: {$$type: "double"}}]}}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "2"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "och", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+
+  - id: analyzers.stock.turkish.behaviour
+    title: "lucene.turkish: stop words, stemming and normalization observed through text matches"
+    # Registered at src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java:155.
+    source:
+      - src/main/java/com/xgen/mongot/index/analyzer/LuceneAnalyzerProviders.java
+      - src/main/java/com/xgen/mongot/index/analyzer/definition/StockAnalyzerNames.java
+      - src/main/java/com/xgen/mongot/index/analyzer/StopWordBasedAnalyzerProviderFactory.java
+    tags: ["analysis"]
+    setup:
+      mongod:
+        collections:
+          - ns: test.t
+            uuid: "c0ffee08-0000-4000-8000-000000000001"
+            docs:
+              - {_id: 1, f: "İstanbul"}   # f: istanbul@0; f#std: istanbul@0
+              - {_id: 2, f: "ISPARTA"}   # f: ıspar@0; f#std: isparta@0
+              - {_id: 3, f: "kitaplar"}   # f: kitap@0; f#std: kitaplar@0
+              - {_id: 4, f: "ve bir"}   # f: (no tokens); f#std: ve@0 bir@1
+      indexes:
+        - ns: test.t
+          name: default
+          type: search
+          definition: {mappings: {dynamic: false, fields: {f: {type: "string", analyzer: "lucene.turkish", multi: {std: {type: "string", analyzer: "lucene.standard"}}}}}}
+    steps:
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "istanbul", path: "f"}}}}   # query tokens: istanbul@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 1, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "ısparta", path: "f"}}}}   # query tokens: ıspar@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 2, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "isparta", path: "f"}}}}   # query tokens: ispar@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "kitap", path: "f"}}}}   # query tokens: kitap@0
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: [{_id: 3, $searchScore: {$$type: "double"}}]}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1"}}}}}}
+      - client: {stream: "s", method: "search", send: {search: "t", $db: "test", collectionUUID: {$uuid: "c0ffee08-0000-4000-8000-000000000001"}, query: {text: {query: "ve", path: "f"}}}}   # query tokens: (no tokens)
+        expect: {reply: {ok: 1, cursor: {id: {$numberLong: "0"}, ns: "test.t", nextBatch: []}, vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "0"}}}}}}

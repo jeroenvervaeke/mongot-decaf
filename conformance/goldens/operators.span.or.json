@@ -1,0 +1,15 @@
+{
+  "steps": {
+    "0": {
+      "reply.cursor.nextBatch[_id=3].$searchScore": {
+        "$numberDouble": "1.9204332828521729"
+      },
+      "reply.cursor.nextBatch[_id=7].$searchScore": {
+        "$numberDouble": "1.3966786861419678"
+      },
+      "reply.cursor.nextBatch[_id=8].$searchScore": {
+        "$numberDouble": "1.7558248043060303"
+      }
+    }
+  }
+}

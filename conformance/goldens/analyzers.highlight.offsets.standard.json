@@ -1,0 +1,94 @@
+{
+  "steps": {
+    "0": {
+      "reply.cursor.nextBatch[_id=1].$searchHighlights": [
+        {
+          "score": {
+            "$numberDouble": "1.3554810285568237"
+          },
+          "path": "f",
+          "texts": [
+            {
+              "value": "The ",
+              "type": "text"
+            },
+            {
+              "value": "quick",
+              "type": "hit"
+            },
+            {
+              "value": " brown fox jumps",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "reply.cursor.nextBatch[_id=3].$searchHighlights": [
+        {
+          "score": {
+            "$numberDouble": "1.3955247402191162"
+          },
+          "path": "f",
+          "texts": [
+            {
+              "value": "😀 ",
+              "type": "text"
+            },
+            {
+              "value": "quick",
+              "type": "hit"
+            },
+            {
+              "value": " été",
+              "type": "text"
+            }
+          ]
+        }
+      ]
+    },
+    "1": {
+      "reply.cursor.nextBatch.0.$searchHighlights": [
+        {
+          "score": {
+            "$numberDouble": "1.3466932773590088"
+          },
+          "path": "f",
+          "texts": [
+            {
+              "value": "e-",
+              "type": "text"
+            },
+            {
+              "value": "mail",
+              "type": "hit"
+            },
+            {
+              "value": " me at foo@example.com",
+              "type": "text"
+            }
+          ]
+        }
+      ]
+    },
+    "2": {
+      "reply.cursor.nextBatch.0.$searchHighlights": [
+        {
+          "score": {
+            "$numberDouble": "1.3955247402191162"
+          },
+          "path": "f",
+          "texts": [
+            {
+              "value": "😀 quick ",
+              "type": "text"
+            },
+            {
+              "value": "été",
+              "type": "hit"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

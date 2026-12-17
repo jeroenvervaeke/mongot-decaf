@@ -1,0 +1,15 @@
+{
+  "steps": {
+    "0": {
+      "reply.explain.query.args.queries": [
+        {
+          "type": "WildcardQuery",
+          "args": {
+            "path": "title",
+            "value": "app*"
+          }
+        }
+      ]
+    }
+  }
+}

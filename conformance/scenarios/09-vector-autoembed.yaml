@@ -1,0 +1,1804 @@
+# Vector search with auto-embedding (type: autoEmbed) in the community build.
+# Split from 09-vector.yaml; the same conventions apply (see its header).
+#
+# Embedding setup used throughout:
+# - The fake embedding provider stands in for Voyage AI. mongot sends to the URL in
+#   embedding.providerEndpoint, which is used as the full request URI
+#   (embedding/providers/clients/VoyageClient.java:743).
+# - Auto-embedding is enabled only when both key files are configured and readable
+#   (config/provider/community/OnPremMongotBootstrapper.java, util/SecretsParser.java). Key files
+#   must be regular files with owner-only permissions (0600). The keys below are dummy test values.
+# - isAutoEmbeddingViewWriter: true makes this mongot the static leader that writes the
+#   materialized view (MV) collection and the lease document
+#   (embedding/mongodb/leasing/StaticLeaderLeaseManager.java, config/provider/CommonUtils.java).
+# - Model voyage-4 at numDimensions 256 (its smallest supported size,
+#   src/main/resources/config/community/embedding-service-configs.yml) with euclidean similarity.
+#   setup.embedding.vectors pins three texts to 256-dimension vectors:
+#     "a red bicycle" = e0 = one-hot at index 0
+#     "a blue car"    = e1 = one-hot at index 1
+#     "a green boat"  = e2 = 1.0 at index 0 and 1
+#   so euclidean scores are exact: same text 1.0, e0 vs e2 0.5 (d^2 = 1), e0 vs e1 1/3 (d^2 = 2).
+# - MV collection name: <indexId hex>-<first 16 bytes of sha256 hex>-1-0, where the hash input is
+#   "description;voyage-4;text;256;FLOAT" (embedding/mongodb/MaterializedViewCollectionResolver.java:517)
+#   = 5eb1c7716802069b19eb3fcd56e82386.
+#
+# Hooks this file needs beyond scenario-format.md (every use is tagged needs-hook):
+# - setup.files: write files before mongot starts, with a mode, under the runner placeholder
+#   <secretsDir>. Needed for the embedding key files.
+# - <embeddingUrl>: runner placeholder for the fake provider's URL, like <proxySeedList>.
+# - mongod.find: run a real find on the replica set and match the documents (expect.docs, in
+#   _id order). Needed to read back MV documents and lease documents.
+# - embedding.expectReceived.lastHeaders: match the HTTP headers of the last provider request.
+# - embedding.fault.body: the response body of an injected provider fault.
+# - capture on mongod.expectReceived (path `last.<field>`) and embedding.expectReceived (path
+#   `count`), so later steps can compare against them with $$ref.
+# - wait.until wrapping a mongod or embedding step, not only a client step.
+# - setup.mongod.collections[].collation: create the source collection with a collation.
+area: vector
+description: Auto-embedding vector indexes, the fake embedding provider, MV collections and leases.
+scenarios:
+
+  # ---------------------------------------------------------------------------------------------
+  # Configuration
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.autoembed.config.disabled-without-keys
+  title: Without embedding key files, an autoEmbed index that needs the model config fails to parse
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java # both key files required, else the catalog stays empty
+  - src/main/java/com/xgen/mongot/config/provider/community/embedding/AutoEmbeddingIndexValidator.java:195
+  - src/main/java/com/xgen/mongot/index/definition/VectorAutoEmbedFieldSpecification.java:277-290
+  - src/main/java/com/xgen/mongot/server/command/management/AbstractManageSearchIndexCommandFactory.java:34-35
+  tags: [error]
+  setup:
+    mongod: &aeMongod
+      collections:
+      - ns: test.products
+        uuid: &uProd "09000000-0000-4000-8000-0000000000a1"
+        docs:
+        - {_id: 1, description: "a red bicycle", category: bike, price: 100}
+        - {_id: 2, description: "a blue car", category: car, price: 20000}
+        - {_id: 3, description: "a green boat", category: boat, price: 5000}
+      - ns: test.plain
+        uuid: &uPlain "09000000-0000-4000-8000-0000000000a2"
+        docs:
+        - {_id: 1, v: [1.0, 0.0]}
+  steps:
+  - client: &createAe
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: products
+        collectionUUID: {$uuid: *uProd}
+        $db: test
+        userCommand:
+          createSearchIndexes: products
+          indexes:
+          - name: ae
+            type: vectorSearch
+            definition: &aeDef
+              fields:
+              - {type: autoEmbed, path: description, model: voyage-4, modality: text, numDimensions: 256, similarity: euclidean}
+              - {type: filter, path: category}
+              - {type: filter, path: price}
+    # The definition omits quantization, so parsing looks the model up in the empty catalog
+    # (VectorAutoEmbedFieldSpecification.java:277-290, EmbeddingModelCatalog.java:62-68) before the
+    # validator runs. The parse error becomes an IllegalArgumentException
+    # (AbstractManageSearchIndexCommandFactory.java:34-35), which carries no code.
+    expect:
+      reply:
+        ok: 0
+        errmsg: "CanonicalModel: voyage-4 not registered yet, supported models are: []"
+
+- id: vector.autoembed.config.only-query-key
+  title: A query key file alone does not enable auto-embedding
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java
+  tags: [error, needs-hook]
+  setup:
+    files:     # needs-hook: setup.files
+    - {path: "<secretsDir>/query.key", content: "test-query-key", mode: "0600"}
+    mongot:
+      config:
+        embedding:
+          providerEndpoint: "<embeddingUrl>"     # needs-hook: <embeddingUrl> placeholder
+          queryKeyFile: "<secretsDir>/query.key"
+          isAutoEmbeddingViewWriter: true
+    mongod: *aeMongod
+  steps:
+  - client: *createAe
+    # With auto-embedding off the catalog is empty, and the parse looks the model up before the
+    # validator runs (see vector.autoembed.config.disabled-without-keys); the error carries no code.
+    expect:
+      reply:
+        ok: 0
+        errmsg: "CanonicalModel: voyage-4 not registered yet, supported models are: []"
+
+- id: vector.autoembed.config.key-file-not-owner-only
+  title: A key file readable by group or others is refused, which disables auto-embedding
+  source:
+  - src/main/java/com/xgen/mongot/util/SecretsParser.java # readSecretFile requires owner-only permissions
+  tags: [error, needs-hook]
+  setup:
+    files:     # needs-hook: setup.files
+    - {path: "<secretsDir>/query.key", content: "test-query-key", mode: "0644"}
+    - {path: "<secretsDir>/indexing.key", content: "test-indexing-key", mode: "0600"}
+    mongot:
+      config:
+        embedding:
+          providerEndpoint: "<embeddingUrl>"     # needs-hook: <embeddingUrl> placeholder
+          queryKeyFile: "<secretsDir>/query.key"
+          indexingKeyFile: "<secretsDir>/indexing.key"
+          isAutoEmbeddingViewWriter: true
+    mongod: *aeMongod
+  steps:
+  - client: *createAe
+    # With auto-embedding off the catalog is empty, and the parse looks the model up before the
+    # validator runs (see vector.autoembed.config.disabled-without-keys); the error carries no code.
+    expect:
+      reply:
+        ok: 0
+        errmsg: "CanonicalModel: voyage-4 not registered yet, supported models are: []"
+
+- id: vector.autoembed.config.key-file-missing
+  title: A missing key file disables auto-embedding but mongot still serves plain vector indexes
+  source:
+  - src/main/java/com/xgen/mongot/util/SecretsParser.java # file must exist and be a regular file
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java # failure disables auto-embedding, startup continues
+  tags: [error, needs-hook]
+  setup:
+    files:     # needs-hook: setup.files
+    - {path: "<secretsDir>/query.key", content: "test-query-key", mode: "0600"}
+    mongot:
+      config:
+        embedding:
+          providerEndpoint: "<embeddingUrl>"     # needs-hook: <embeddingUrl> placeholder
+          queryKeyFile: "<secretsDir>/query.key"
+          indexingKeyFile: "<secretsDir>/does-not-exist.key"
+          isAutoEmbeddingViewWriter: true
+    mongod: *aeMongod
+    indexes:
+    - ns: test.plain
+      name: v
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean}]}
+  steps:
+  - client: *createAe
+    # With auto-embedding off the catalog is empty, and the parse looks the model up before the
+    # validator runs (see vector.autoembed.config.disabled-without-keys); the error carries no code.
+    expect:
+      reply:
+        ok: 0
+        errmsg: "CanonicalModel: voyage-4 not registered yet, supported models are: []"
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: plain, $db: test, collectionUUID: {$uuid: *uPlain}, index: v, path: v, queryVector: [1.0, 0.0], limit: 1, exact: true}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 1, $vectorSearchScore: 1.0}]
+          ns: test.plain
+        ok: 1
+
+- id: vector.autoembed.config.cli-flags
+  title: The embedding settings can be given as command-line flags instead of config keys
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/embedding/EmbeddingConfig.java:62 # --embeddingProviderEndpoint, --embeddingQueryKeyFile, --embeddingIndexingKeyFile, --isAutoEmbeddingViewWriter
+  tags: [protocol, replication, needs-hook]
+  setup:
+    files: &aeFiles
+                        # needs-hook: setup.files
+    - {path: "<secretsDir>/query.key", content: "test-query-key", mode: "0600"}
+    - {path: "<secretsDir>/indexing.key", content: "test-indexing-key", mode: "0600"}
+    mongot:
+      flags:
+      - "--embeddingProviderEndpoint=<embeddingUrl>"       # needs-hook: <embeddingUrl> placeholder
+      - "--embeddingQueryKeyFile=<secretsDir>/query.key"
+      - "--embeddingIndexingKeyFile=<secretsDir>/indexing.key"
+      - "--isAutoEmbeddingViewWriter=true"
+    embedding: &aeEmbedding
+      model: voyage-4
+      dimensions: 256
+      vector: hash
+      vectors:
+        "a red bicycle": &e0 [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        "a blue car": &e1 [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        "a green boat": [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    mongod: *aeMongod
+  steps:
+  - client: *createAe
+    expect:
+      reply: {ok: 1, indexesCreated: [{id: {$$regex: "^[0-9a-f]{24}$"}, name: ae}]}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
+  - embedding: {expectReceived: {count: {$$gte: 1}}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Index creation and validation
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.autoembed.create.success
+  title: An autoEmbed index is created, reaches STEADY and embeds every source document
+  source:
+  - src/main/java/com/xgen/mongot/server/command/management/aic/AicCreateSearchIndexesCommand.java
+  - src/main/java/com/xgen/mongot/index/definition/VectorAutoEmbedFieldSpecification.java
+  tags: [protocol, replication, needs-hook]
+  setup: &aeNoIndexSetup
+    files: *aeFiles
+                        # needs-hook: setup.files
+    mongot: &aeMongot
+      config:
+        embedding:
+          providerEndpoint: "<embeddingUrl>"     # needs-hook: <embeddingUrl> placeholder
+          queryKeyFile: "<secretsDir>/query.key"
+          indexingKeyFile: "<secretsDir>/indexing.key"
+          isAutoEmbeddingViewWriter: true
+    embedding: *aeEmbedding
+    mongod: *aeMongod
+  steps:
+  - client: *createAe
+    expect:
+      reply: {ok: 1, indexesCreated: [{id: {$$regex: "^[0-9a-f]{24}$"}, name: ae}]}
+    capture: {aeId: reply.indexesCreated.0.id}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
+  - embedding:
+      expectReceived:
+        count: {$$gte: 1}
+        last:
+          input_type: document
+          model: voyage-4
+          input: {$$unordered: ["a red bicycle", "a blue car", "a green boat"]}           # one initial-sync batch of three
+          encoding_format: base64
+          truncation: true
+          output_dimension: 256
+          output_dtype: float
+
+- id: vector.autoembed.create.model-case-insensitive
+  title: The model name is lowercased, so Voyage-4 is accepted
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorAutoEmbedFieldSpecification.java:170 # modelName.toLowerCase(Locale.ROOT)
+  tags: [protocol, needs-hook]
+  setup: *aeNoIndexSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: products
+        collectionUUID: {$uuid: *uProd}
+        $db: test
+        userCommand:
+          createSearchIndexes: products
+          indexes:
+          - name: ae
+            type: vectorSearch
+            definition:
+              fields: [{type: autoEmbed, path: description, model: Voyage-4, modality: TEXT, numDimensions: 256, similarity: euclidean}]
+    expect:
+      reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
+
+- id: vector.autoembed.create.defaults-from-model
+  title: Omitted numDimensions, quantization and similarity come from the model config
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorAutoEmbedFieldSpecification.java # outputDimensions 1024, quantization float, float -> dotProduct
+  - src/main/resources/config/community/embedding-service-configs.yml
+  - src/main/java/com/xgen/mongot/embedding/mongodb/MaterializedViewCollectionResolver.java:517
+  tags: [protocol, replication, needs-hook]
+  setup:
+    files: *aeFiles
+                        # needs-hook: setup.files
+    mongot: *aeMongot
+    embedding: {model: voyage-4, dimensions: 1024, vector: hash}
+    mongod:
+      collections:
+      - ns: test.products
+        uuid: *uProd
+        docs: [{_id: 1, description: "a red bicycle"}]
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: products
+        collectionUUID: {$uuid: *uProd}
+        $db: test
+        userCommand:
+          createSearchIndexes: products
+          indexes:
+          - name: ae
+            type: vectorSearch
+            definition: {fields: [{type: autoEmbed, path: description, model: voyage-4, modality: text}]}
+    expect:
+      reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
+  - embedding:
+      expectReceived:
+        count: 1
+        last: {input_type: document, model: voyage-4, input: ["a red bicycle"], encoding_format: base64, truncation: true, output_dimension: 1024, output_dtype: float}
+  - mongod:
+      expectReceived:
+        match: {command: create}
+        count: 1
+            # sha256("description;voyage-4;text;1024;FLOAT")[:16] = 88f8d1d48c2cccef55e9848d8ce6f1e1
+        last: {$$partial: {create: {$$regex: "^[0-9a-f]{24}-88f8d1d48c2cccef55e9848d8ce6f1e1-1-0$"}, $db: __mdb_internal_search}}
+
+- id: vector.autoembed.error.model-unsupported
+  title: An unknown model is rejected and the supported models are listed
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/embedding/AutoEmbeddingIndexValidator.java:199
+  tags: [error, needs-hook]
+  setup: *aeNoIndexSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: products
+        collectionUUID: {$uuid: *uProd}
+        $db: test
+        userCommand:
+          createSearchIndexes: products
+          indexes:
+          - name: ae
+            type: vectorSearch
+            definition:
+                    # numDimensions, quantization and similarity are all given, so parsing does not
+                    # look the model up and the validator reports it.
+              fields: [{type: autoEmbed, path: description, model: voyage-9, modality: text, numDimensions: 256, quantization: float, similarity: euclidean}]
+    expect:
+      reply:
+        ok: 0
+        code: 2
+        codeName: BadValue
+            # The supported list is the registered model set joined with ", "; its order is a set order.
+        errmsg: {$$regex: "^The following embedding model\\(s\\) are not supported: voyage-9\\. Supported models: (voyage-4|voyage-4-large|voyage-4-lite|voyage-code-3)(, (voyage-4|voyage-4-large|voyage-4-lite|voyage-code-3)){3}\\.$"}
+
+- id: vector.autoembed.error.dimensions-unsupported-by-model
+  title: numDimensions must be one of the model's supported sizes
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/embedding/AutoEmbeddingIndexValidator.java:159
+  tags: [error, needs-hook]
+  setup: *aeNoIndexSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: products
+        collectionUUID: {$uuid: *uProd}
+        $db: test
+        userCommand:
+          createSearchIndexes: products
+          indexes: [{name: ae, type: vectorSearch, definition: {fields: [{type: autoEmbed, path: description, model: voyage-4, modality: text, numDimensions: 300}]}}]
+    expect:
+      reply:
+        ok: 0
+        code: 2
+        codeName: BadValue
+        errmsg: "numDimensions 300 for autoEmbed path \"description\" is not supported by model voyage-4. Supported values: [256, 512, 1024, 2048]."
+
+- id: vector.autoembed.error.dimensions-out-of-bounds
+  title: autoEmbed numDimensions has the same 1..8192 bound as vector fields
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorAutoEmbedFieldSpecification.java:54
+  tags: [error, needs-hook]
+  setup: *aeNoIndexSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: products
+        collectionUUID: {$uuid: *uProd}
+        $db: test
+        userCommand:
+          createSearchIndexes: products
+          indexes: [{name: ae, type: vectorSearch, definition: {fields: [{type: autoEmbed, path: description, model: voyage-4, modality: text, numDimensions: 9000}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields[0].numDimensions\" must be within bounds [1..8192]"}
+
+- id: vector.autoembed.error.modality-not-text
+  title: modality must be text
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorAutoEmbedFieldSpecification.java:49
+  tags: [error, needs-hook]
+  setup: *aeNoIndexSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: products
+        collectionUUID: {$uuid: *uProd}
+        $db: test
+        userCommand:
+          createSearchIndexes: products
+          indexes: [{name: ae, type: vectorSearch, definition: {fields: [{type: autoEmbed, path: description, model: voyage-4, modality: image, numDimensions: 256}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields[0].modality\" must be 'text'"}
+
+- id: vector.autoembed.error.modality-missing
+  title: modality is required
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorAutoEmbedFieldSpecification.java:42
+  tags: [error, needs-hook]
+  setup: *aeNoIndexSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: products
+        collectionUUID: {$uuid: *uProd}
+        $db: test
+        userCommand:
+          createSearchIndexes: products
+          indexes: [{name: ae, type: vectorSearch, definition: {fields: [{type: autoEmbed, path: description, model: voyage-4, numDimensions: 256}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields[0].modality\" is required"}
+
+- id: vector.autoembed.error.model-missing
+  title: model is required
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorAutoEmbedFieldSpecification.java:41
+  tags: [error, needs-hook]
+  setup: *aeNoIndexSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: products
+        collectionUUID: {$uuid: *uProd}
+        $db: test
+        userCommand:
+          createSearchIndexes: products
+          indexes: [{name: ae, type: vectorSearch, definition: {fields: [{type: autoEmbed, path: description, modality: text, numDimensions: 256}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields[0].model\" is required"}
+
+- id: vector.autoembed.error.quantization-unknown
+  title: autoEmbed quantization accepts float, scalar, binary and binaryNoRescore
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/quantization/VectorAutoEmbedQuantization.java
+  tags: [error, needs-hook]
+  setup: *aeNoIndexSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: products
+        collectionUUID: {$uuid: *uProd}
+        $db: test
+        userCommand:
+          createSearchIndexes: products
+          indexes: [{name: ae, type: vectorSearch, definition: {fields: [{type: autoEmbed, path: description, model: voyage-4, modality: text, quantization: int4}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "\"userCommand.indexes[0].fields[0].quantization\" must be one of [binary, binaryNoRescore, float, scalar]"}
+
+- id: vector.autoembed.error.binary-no-rescore-similarity
+  title: binaryNoRescore only works with euclidean similarity
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorAutoEmbedFieldSpecification.java:375 # BsonParseException without a path
+  tags: [error, needs-hook]
+  setup: *aeNoIndexSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: products
+        collectionUUID: {$uuid: *uProd}
+        $db: test
+        userCommand:
+          createSearchIndexes: products
+          indexes: [{name: ae, type: vectorSearch, definition: {fields: [{type: autoEmbed, path: description, model: voyage-4, modality: text, numDimensions: 256, quantization: binaryNoRescore, similarity: dotProduct}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "quantization 'binaryNoRescore' only supports 'euclidean' similarity, got 'dotProduct'"}
+
+- id: vector.autoembed.error.binary-dimensions-multiple-of-8
+  title: Binary auto-embed quantization requires numDimensions to be a multiple of 8
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorAutoEmbedFieldSpecification.java:340 # enum name in the message
+  tags: [error, needs-hook]
+  setup: *aeNoIndexSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: products
+        collectionUUID: {$uuid: *uProd}
+        $db: test
+        userCommand:
+          createSearchIndexes: products
+          indexes: [{name: ae, type: vectorSearch, definition: {fields: [{type: autoEmbed, path: description, model: voyage-4, modality: text, numDimensions: 12, quantization: binary, similarity: euclidean}]}}]
+    expect:
+      reply: {ok: 0, errmsg: "numDimensions must be a multiple of 8 for quantization type BINARY; but got 12"}
+
+- id: vector.autoembed.error.unknown-key
+  title: An unknown key in an autoEmbed field lists the keys it accepts
+  source:
+  - src/main/java/com/xgen/mongot/index/definition/VectorAutoEmbedFieldSpecification.java
+  - src/main/java/com/xgen/mongot/util/bson/parser/BsonParseContext.java:80
+  tags: [error, needs-hook]
+  setup: *aeNoIndexSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: products
+        collectionUUID: {$uuid: *uProd}
+        $db: test
+        userCommand:
+          createSearchIndexes: products
+          indexes: [{name: ae, type: vectorSearch, definition: {fields: [{type: autoEmbed, path: description, model: voyage-4, modality: text, numDimensions: 256, dims: 256}]}}]
+    expect:
+      reply:
+        ok: 0
+        errmsg: "\"userCommand.indexes[0].fields[0]\" unrecognized field \"dims\". Expected fields are: hnswOptions, indexingMethod, modality, model, numDimensions, path, quantization, similarity, type"
+
+- id: vector.autoembed.error.mixed-with-vector
+  title: An index cannot mix autoEmbed fields with pre-computed vector fields
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/embedding/AutoEmbeddingIndexValidator.java:335
+  tags: [error, needs-hook]
+  setup: *aeNoIndexSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: products
+        collectionUUID: {$uuid: *uProd}
+        $db: test
+        userCommand:
+          createSearchIndexes: products
+          indexes:
+          - name: ae
+            type: vectorSearch
+            definition:
+              fields:
+              - {type: autoEmbed, path: description, model: voyage-4, modality: text, numDimensions: 256}
+              - {type: vector, path: v, numDimensions: 2, similarity: euclidean}
+    expect:
+      reply:
+        ok: 0
+        code: 2
+        codeName: BadValue
+        errmsg: "Index cannot mix regular vector fields with auto-embedding fields. Please use either pre-computed embeddings or auto-embedding, but not both in the same index."
+
+- id: vector.autoembed.error.reserved-filter-path
+  title: Filter paths under _autoEmbed are reserved
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/embedding/AutoEmbeddingIndexValidator.java:122
+  tags: [error, needs-hook]
+  setup: *aeNoIndexSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: products
+        collectionUUID: {$uuid: *uProd}
+        $db: test
+        userCommand:
+          createSearchIndexes: products
+          indexes:
+          - name: ae
+            type: vectorSearch
+            definition:
+              fields:
+              - {type: autoEmbed, path: description, model: voyage-4, modality: text, numDimensions: 256}
+              - {type: filter, path: _autoEmbed.category}
+    expect:
+      reply:
+        ok: 0
+        code: 2
+        codeName: BadValue
+        errmsg: "Vector auto-embedding filter path(s) [_autoEmbed.category] are invalid because \"_autoEmbed\" is reserved for internal auto-embedding materialized-view fields"
+
+- id: vector.autoembed.update.to-vector-rejected
+  title: An autoEmbed index cannot be updated into a plain vector index
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/embedding/AutoEmbeddingIndexValidator.java:223
+  - src/main/java/com/xgen/mongot/server/command/management/aic/AicUpdateSearchIndexCommand.java:241
+  tags: [error, needs-hook]
+  setup: &aeSetup
+    files: *aeFiles
+                        # needs-hook: setup.files
+    mongot: *aeMongot
+    embedding: *aeEmbedding
+    mongod: *aeMongod
+    indexes:
+    - {ns: test.products, name: ae, type: vectorSearch, definition: *aeDef}
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: products
+        collectionUUID: {$uuid: *uProd}
+        $db: test
+        userCommand:
+          updateSearchIndex: products
+          name: ae
+          definition: {fields: [{type: vector, path: description, numDimensions: 256, similarity: euclidean}]}
+    expect:
+      reply:
+        ok: 0
+        code: 2
+        codeName: BadValue
+        errmsg: "For a vector search index definition, you cannot convert a type:autoEmbed to a type:vector"
+
+- id: vector.autoembed.update.dimensions-change-new-mv
+  title: Changing numDimensions creates a new MV collection with a new hash
+  source:
+  - src/main/java/com/xgen/mongot/server/command/management/aic/AicUpdateSearchIndexCommand.java
+  - src/main/java/com/xgen/mongot/embedding/mongodb/MaterializedViewCollectionResolver.java:290
+  tags: [protocol, replication, needs-hook]
+  note: The definition version suffix after an update is matched loosely; it is derived from the catalog.
+  setup: *aeSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: products
+        collectionUUID: {$uuid: *uProd}
+        $db: test
+        userCommand:
+          updateSearchIndex: products
+          name: ae
+          definition:
+            fields:
+            - {type: autoEmbed, path: description, model: voyage-4, modality: text, numDimensions: 512, similarity: euclidean}
+            - {type: filter, path: category}
+            - {type: filter, path: price}
+    expect:
+      reply: {ok: 1}
+  - wait:
+      until:
+        mongod:
+          expectReceived:
+            match: {command: create}
+                # sha256("description;voyage-4;text;512;FLOAT")[:16] = 24f7e37beb0dafd61792de2af0e7eda7
+            last: {$$partial: {create: {$$regex: "^[0-9a-f]{24}-24f7e37beb0dafd61792de2af0e7eda7-1-[0-9]+$"}, $db: __mdb_internal_search}}
+      timeoutMs: 60000
+  - wait:
+      until:
+        embedding: {expectReceived: {last: {input_type: document, model: voyage-4, input: {$$unordered: ["a red bicycle", "a blue car", "a green boat"]}, encoding_format: base64, truncation: true, output_dimension: 512, output_dtype: float}}}
+      timeoutMs: 60000
+
+  # ---------------------------------------------------------------------------------------------
+  # Fake provider: request shape
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.autoembed.provider.indexing-headers
+  title: Indexing requests carry the indexing key, the model and the document tier
+  source:
+  - src/main/java/com/xgen/mongot/embedding/providers/clients/VoyageClient.java:740 # buildRequest
+  - src/main/java/com/xgen/mongot/embedding/providers/clients/EmbeddingClientFactory.java # no mongot metadata in community -> UNKNOWN user agent
+  tags: [protocol, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - embedding:
+      expectReceived:
+        count: {$$gte: 1}
+        lastHeaders:       # needs-hook: embedding.expectReceived.lastHeaders
+          $$partial:       # transport headers (Host, Content-Length, ...) are out of scope
+            authorization: "Bearer test-indexing-key"
+            user-agent: "mongot/UNKNOWN (UNKNOWN)"
+            x-voyage-model: voyage-4
+            x-voyage-tier: document
+
+- id: vector.autoembed.provider.http-method
+  title: Requests are HTTP POSTs to the configured endpoint
+  source:
+  - src/main/java/com/xgen/mongot/embedding/providers/clients/VoyageClient.java:776 # requestBuilder.POST(...)
+  tags: [protocol, replication, needs-hook]
+  note: The fake provider only listens on the path of <embeddingUrl>; any request it receives proves the URI.
+  setup: *aeSetup
+  steps:
+  - embedding: {expectReceived: {count: {$$gte: 1}}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Materialized view collection and documents
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.autoembed.mv.collection-created
+  title: The MV collection is created in __mdb_internal_search with the hashed name
+  source:
+  - src/main/java/com/xgen/mongot/embedding/mongodb/MaterializedViewCollectionResolver.java:290
+  - src/main/java/com/xgen/mongot/embedding/mongodb/MaterializedViewCollectionResolver.java:396
+  tags: [protocol, replication, needs-hook]
+  setup: *aeNoIndexSetup
+  steps:
+  - client: *createAe
+    expect:
+      reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
+    capture: {aeId: reply.indexesCreated.0.id}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
+  - mongod:
+      expectReceived:
+        match: {command: listCollections, ns: __mdb_internal_search}
+        count: {$$gte: 2}         # existence check before create, then collection info after
+  - mongod:
+      expectReceived:
+        match: {command: listCollections, ns: test}
+        count: {$$gte: 1}         # source collation lookup
+  - mongod:
+      expectReceived:
+        match: {command: create}
+        count: 1
+        last:
+          $$partial:       # driver session fields are out of scope
+            create: {$$regex: "^[0-9a-f]{24}-5eb1c7716802069b19eb3fcd56e82386-1-0$"}
+            $db: __mdb_internal_search
+            collation: {$$absent: true}         # the source collection has the simple collation
+    capture: {mvName: last.create}
+
+- id: vector.autoembed.mv.collection-collation
+  title: The MV collection copies a non-simple collation from the source collection
+  source:
+  - src/main/java/com/xgen/mongot/embedding/mongodb/MaterializedViewCollectionResolver.java:409 # CreateCollectionOptions.collation only when non-simple
+  tags: [protocol, replication, needs-hook, golden]
+  note: The setup creates the source collection with a collation; mongod.collections has no collation key yet, so the runner issues it through a hook.
+  setup:
+    files: *aeFiles
+                        # needs-hook: setup.files
+    mongot: *aeMongot
+    embedding: *aeEmbedding
+    mongod:
+      collections:
+      - ns: test.products
+        uuid: *uProd
+        collation: {locale: en, strength: 2}         # needs-hook: setup.mongod.collections[].collation
+        docs: [{_id: 1, description: "a red bicycle", category: bike, price: 100}]
+  steps:
+  - client: *createAe
+    expect:
+      reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
+  # Auto-embedding indexes can take extra 30 s status refreshes to report READY (see
+  # vector.autoembed.indexing.provider-429-retried).
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
+  - mongod:
+      expectReceived:
+        match: {command: create}
+        count: 1
+        last:
+          $$partial:
+            create: {$$regex: "^[0-9a-f]{24}-5eb1c7716802069b19eb3fcd56e82386-1-0$"}
+            $db: __mdb_internal_search
+            collation: {$$golden: true}         # the driver's rendering of the copied collation options
+
+- id: vector.autoembed.mv.documents
+  title: MV documents hold the filter fields, the embedding as a float32 BSON vector and the text hash
+  source:
+  - src/main/java/com/xgen/mongot/embedding/utils/AutoEmbeddingDocumentUtils.java:196 # buildMaterializedViewDocumentEvent, _id stripped
+  - src/main/java/com/xgen/mongot/embedding/utils/AutoEmbeddingDocumentUtils.java:1473 # computeTextHash: sha256 hex
+  - src/main/java/com/xgen/mongot/embedding/utils/AutoEmbedFieldMappingCreator.java:357 # _autoEmbed._hash.<path>
+  - src/main/java/com/xgen/mongot/index/mongodb/MaterializedViewWriter.java:710 # static leader: no _autoEmbed._leaseVersion
+  tags: [protocol, replication, needs-hook]
+  note: >
+    The community leader is static and owns lease version Long.MAX_VALUE, so the writer skips
+    fencing and does not write _autoEmbed._leaseVersion into MV documents.
+  setup: *aeSetup
+  steps:
+  - mongod: {expectReceived: {match: {command: create}, count: 1}}
+    capture: {mvName: last.create}
+  - mongod: {find: {db: __mdb_internal_search, collection: {$$ref: mvName}, filter: {}}}             # needs-hook: mongod.find
+    expect:
+      docs:
+      - _id: 1
+        category: bike
+        price: 100
+        _autoEmbed:
+          description: {$binary: {base64: "JwAAAIA/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", subType: "09"}}             # e0 as float32
+          _hash: {description: "1191409152a26c2e3a7b6e7e0fc0f0dbc04a0c2aef096f8e20239abd84a7c3c6"}
+      - _id: 2
+        category: car
+        price: 20000
+        _autoEmbed:
+          description: {$binary: {base64: "JwAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", subType: "09"}}             # e1
+          _hash: {description: "c26902d16f2915316ba0687c7d532b3699b4a7293c3edf0e0bb573316e102410"}
+      - _id: 3
+        category: boat
+        price: 5000
+        _autoEmbed:
+          description: {$binary: {base64: "JwAAAIA/AACAPwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", subType: "09"}}             # e2
+          _hash: {description: "e2fa063e443a45eb8ec55987d8e5fec462d2a4f3f1e2f3258b89c0e3bb72be47"}
+
+- id: vector.autoembed.mv.write-shape
+  title: MV writes are unordered, majority-acknowledged upserts keyed by _id
+  source:
+  - src/main/java/com/xgen/mongot/index/mongodb/MaterializedViewWriter.java:94 # ordered(false)
+  - src/main/java/com/xgen/mongot/index/mongodb/MaterializedViewWriter.java:535 # WriteConcern.MAJORITY
+  - src/main/java/com/xgen/mongot/index/mongodb/MaterializedViewWriter.java:193 # ReplaceOneModel({_id}, doc, upsert)
+  tags: [protocol, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - mongod: {expectReceived: {match: {command: create}, count: 1}}
+    capture: {mvName: last.create}
+  - mongod:
+      expectReceived:
+        match: {command: update, update: {$$ref: mvName}}           # the command body names the MV collection
+        count: {$$gte: 1}
+        last:
+          $$partial:
+            ordered: false
+            writeConcern: {w: majority}
+            # The statement order differs between runs, as the writes are unordered. The vector
+            # values are checked by vector.autoembed.mv.documents.
+            updates:
+              $$unordered:
+              - {q: {_id: 1}, u: {category: bike, price: 100, _autoEmbed: {description: {$$type: binData}, _hash: {description: "1191409152a26c2e3a7b6e7e0fc0f0dbc04a0c2aef096f8e20239abd84a7c3c6"}}}, upsert: true}
+              - {q: {_id: 2}, u: {category: car, price: 20000, _autoEmbed: {description: {$$type: binData}, _hash: {description: "c26902d16f2915316ba0687c7d532b3699b4a7293c3edf0e0bb573316e102410"}}}, upsert: true}
+              - {q: {_id: 3}, u: {category: boat, price: 5000, _autoEmbed: {description: {$$type: binData}, _hash: {description: "e2fa063e443a45eb8ec55987d8e5fec462d2a4f3f1e2f3258b89c0e3bb72be47"}}}, upsert: true}
+
+- id: vector.autoembed.mv.empty-string-not-embedded
+  title: An empty string is not sent to the provider and the document has no embedding
+  source:
+  - src/main/java/com/xgen/mongot/embedding/providers/clients/VoyageClient.java # empty inputs filtered out of the request
+  - src/main/java/com/xgen/mongot/embedding/providers/EmbeddingProviderManager.java:375
+  tags: [protocol, replication, needs-hook]
+  setup:
+    files: *aeFiles
+                        # needs-hook: setup.files
+    mongot: *aeMongot
+    embedding: *aeEmbedding
+    mongod:
+      collections:
+      - ns: test.products
+        uuid: *uProd
+        docs:
+        - {_id: 1, description: "a red bicycle", category: bike, price: 100}
+        - {_id: 2, description: "", category: car, price: 1}
+    indexes:
+    - {ns: test.products, name: ae, type: vectorSearch, definition: *aeDef}
+  steps:
+  - embedding:
+      expectReceived:
+        count: 1
+        last: {input_type: document, model: voyage-4, input: ["a red bicycle"], encoding_format: base64, truncation: true, output_dimension: 256, output_dtype: float}
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, queryVector: *e1, limit: 10, exact: true}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 1, $vectorSearchScore: 0.3333333432674408}]
+          ns: test.products
+        ok: 1
+
+  # ---------------------------------------------------------------------------------------------
+  # Leases
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.autoembed.lease.document
+  title: The leader writes one lease document per MV collection in auto_embedding_leases
+  source:
+  - src/main/java/com/xgen/mongot/embedding/mongodb/leasing/StaticLeaderLeaseManager.java # first write replaceOne upsert, later fenced on leaseVersion
+  - src/main/java/com/xgen/mongot/embedding/mongodb/leasing/Lease.java
+  - src/main/java/com/xgen/mongot/embedding/config/MaterializedViewCollectionMetadata.java
+  tags: [protocol, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - mongod: {expectReceived: {match: {command: create}, count: 1}}
+    capture: {mvName: last.create}
+  - wait:
+      until:
+        mongod: {find: {db: __mdb_internal_search, collection: auto_embedding_leases, filter: {}}}           # needs-hook: mongod.find
+        expect:
+          docs:
+          - _id: {$$ref: mvName}
+            schemaVersion: {$numberLong: "1"}
+            collectionUuid: "09000000-0000-4000-8000-0000000000a1"
+            collectionName: products
+            leaseOwner: localhost
+            leaseExpiration: {$$type: date}
+            leaseVersion: {$$type: long}
+            commitInfo: {$$type: string}
+            latestIndexDefinitionVersion: {$$type: string}
+            indexDefinitionVersionStatusMap: {$$type: object}
+            materializedViewCollectionMetadata:
+              mvSchemaMetadata:
+                schemaFieldMapping: {description: _autoEmbed.description}
+                mvMetadataSchemaVersion: {$numberLong: "1"}
+              collectionUuid: {$$type: string}
+              collectionName: {$$ref: mvName}
+            steadyAsOfOplogPosition: {$$type: timestamp}           # written once the index is STEADY
+            cleanupState: NOT_ELIGIBLE
+            epoch: {$numberLong: "0"}
+      timeoutMs: 60000
+
+- id: vector.autoembed.lease.write-commands
+  title: Lease writes are replaceOne on auto_embedding_leases; the first one upserts
+  source:
+  - src/main/java/com/xgen/mongot/embedding/mongodb/leasing/StaticLeaderLeaseManager.java
+  tags: [protocol, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - mongod:
+      expectReceived:
+        match: {command: update, ns: __mdb_internal_search.auto_embedding_leases}
+        count: {$$gte: 1}
+        # Written by hand: the index id, resume token, expiry, MV collection and oplog position
+        # differ per run, and leaseVersion counts the writes so far. The fence matches the stored
+        # version, or the next one with the same commitInfo (StaticLeaderLeaseManager.java).
+        last:
+          $$partial:
+            updates:
+            - q:
+                $and:
+                - {_id: {$$regex: "^[0-9a-f]{24}-5eb1c7716802069b19eb3fcd56e82386-1-0$"}}
+                - $or:
+                  - {leaseVersion: {$$type: long}}
+                  - {$and: [{leaseVersion: {$$type: long}}, {commitInfo: {$$type: string}}]}
+              u:
+                _id: {$$regex: "^[0-9a-f]{24}-5eb1c7716802069b19eb3fcd56e82386-1-0$"}
+                schemaVersion: {$numberLong: "1"}
+                collectionUuid: "09000000-0000-4000-8000-0000000000a1"
+                collectionName: products
+                leaseOwner: localhost
+                leaseExpiration: {$$type: date}
+                leaseVersion: {$$type: long}
+                commitInfo: {$$regex: "^\\{\"changeStreamResumeInfo\": \\{\"namespace\": \"test\\.products\", \"resumeToken\": \\{\"_data\": \"[0-9A-F]+\"\\}\\}, \"backendIndexVersion\": \\{\"\\$numberInt\": \"6\"\\}\\}$"}
+                latestIndexDefinitionVersion: "0"
+                indexDefinitionVersionStatusMap: {"0": {isQueryable: true, indexStatusCode: STEADY}}
+                materializedViewCollectionMetadata:
+                  mvSchemaMetadata: {schemaFieldMapping: {description: _autoEmbed.description}, mvMetadataSchemaVersion: {$numberLong: "1"}}
+                  collectionUuid: {$$type: string}
+                  collectionName: {$$regex: "^[0-9a-f]{24}-5eb1c7716802069b19eb3fcd56e82386-1-0$"}
+                steadyAsOfOplogPosition: {$$type: timestamp}
+                cleanupState: NOT_ELIGIBLE
+                epoch: {$numberLong: "0"}
+  - mongod:
+      expectReceived:
+        match: {command: find, ns: __mdb_internal_search.auto_embedding_leases}
+        count: {$$gte: 1}         # syncLeasesFromMongod reads every lease at startup
+        last: {$$partial: {readConcern: {level: linearizable}}}             # StaticLeaderLeaseManager.java:143
+
+- id: vector.autoembed.lease.not-written-by-follower
+  title: A mongot that is not the view writer writes neither MV documents nor leases
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/CommonUtils.java # isLeader from isAutoEmbeddingViewWriter
+  - src/main/java/com/xgen/mongot/embedding/mongodb/leasing/StaticLeaderLeaseManager.java # writes are leader-only
+  tags: [protocol, replication, needs-hook]
+  setup:
+    files: *aeFiles
+                        # needs-hook: setup.files
+    mongot:
+      config:
+        embedding:
+          providerEndpoint: "<embeddingUrl>"     # needs-hook: <embeddingUrl> placeholder
+          queryKeyFile: "<secretsDir>/query.key"
+          indexingKeyFile: "<secretsDir>/indexing.key"
+          isAutoEmbeddingViewWriter: false
+    embedding: *aeEmbedding
+    mongod: *aeMongod
+  steps:
+  - client: *createAe
+    expect:
+      reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
+  - wait: {ms: 5000}         # crosses the commit interval a leader would have written in
+  - mongod: {expectReceived: {match: {command: update, ns: __mdb_internal_search.auto_embedding_leases}, count: 0}}
+  - embedding: {expectReceived: {count: 0}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Replication into the MV
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.autoembed.replication.insert
+  title: An inserted document is embedded and becomes searchable
+  source:
+  - src/main/java/com/xgen/mongot/index/mongodb/MaterializedViewWriter.java:191
+  tags: [replication, needs-hook]
+  note: >
+    "a yellow kite" is not in setup.embedding.vectors, so the fake provider returns its
+    SHA-256-derived vector for both the indexing and the query request; identical vectors score
+    1.0 under euclidean.
+  setup: *aeSetup
+  steps:
+  - mongod: {insert: {ns: test.products, docs: [{_id: 4, description: "a yellow kite", category: kite, price: 7}]}}
+  - wait:
+      until:
+        embedding:
+          expectReceived:
+            last: {input_type: document, model: voyage-4, input: ["a yellow kite"], encoding_format: base64, truncation: true, output_dimension: 256, output_dtype: float}
+      timeoutMs: 30000
+  - wait:
+      until:
+        client: {stream: q, method: vectorSearch, send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: "a yellow kite", limit: 10, exact: true, filter: {category: kite}}}
+        expect:
+          reply:
+            cursor:
+              id: {$numberLong: "0"}
+              nextBatch: [{_id: 4, $vectorSearchScore: 1.0}]
+              ns: test.products
+            ok: 1
+      timeoutMs: 30000
+  - mongod: {expectReceived: {match: {command: create}, count: 1}}
+    capture: {mvName: last.create}
+  - mongod: {find: {db: __mdb_internal_search, collection: {$$ref: mvName}, filter: {_id: 4}}}               # needs-hook: mongod.find
+    expect:
+      docs:
+      - _id: 4
+        category: kite
+        price: 7
+        _autoEmbed:
+          description: {$$type: binData}           # SHA-256-derived vector of the fake provider
+          _hash: {description: "5331155f159815b01681a3d9e762486a28a56ed71a2bed9de81ead3f24334a06"}
+
+- id: vector.autoembed.replication.filter-only-update
+  title: Changing only a filter field does not call the provider and updates the MV with $set
+  source:
+  - src/main/java/com/xgen/mongot/index/mongodb/MaterializedViewWriter.java:199 # filter-only update -> UpdateOneModel with $set
+  - src/main/java/com/xgen/mongot/embedding/utils/AutoEmbeddingDocumentUtils.java # unchanged text hash, no new embedding
+  tags: [replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - embedding: {expectReceived: {count: {$$gte: 1}}}
+    capture: {before: count}
+  - mongod: {update: {ns: test.products, filter: {_id: 1}, update: {$set: {category: tricycle}}}}
+  - wait:
+      until:
+        client: {stream: q, method: vectorSearch, send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, queryVector: *e0, limit: 10, exact: true, filter: {category: tricycle}}}
+        expect:
+          reply:
+            cursor:
+              id: {$numberLong: "0"}
+              nextBatch: [{_id: 1, $vectorSearchScore: 1.0}]
+              ns: test.products
+            ok: 1
+      timeoutMs: 30000
+  - embedding: {expectReceived: {count: {$$ref: before}}}
+  # The materialized view write sets every filter field of the document without re-embedding it.
+  # Lease and status updates also go out as `update`, so the match names the view collection,
+  # <indexId>-<hash>-1-0 in __mdb_internal_search.
+  - mongod:
+      expectReceived:
+        match: {command: update, ns: {$$regex: "^__mdb_internal_search\\.[0-9a-f]{24}-[0-9a-f]+-1-0$"}}
+        last: {$$partial: {updates: [{q: {_id: 1}, u: {$set: {category: tricycle, price: 100}}}]}}
+
+- id: vector.autoembed.replication.text-update
+  title: Changing the embedded text calls the provider again and replaces the MV document
+  source:
+  - src/main/java/com/xgen/mongot/index/mongodb/MaterializedViewWriter.java:205
+  tags: [replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - mongod: {update: {ns: test.products, filter: {_id: 1}, update: {$set: {description: "a blue car"}}}}
+  - wait:
+      until:
+        client: {stream: q, method: vectorSearch, send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, queryVector: *e1, limit: 10, exact: true, filter: {category: bike}}}
+        expect:
+          reply:
+            cursor:
+              id: {$numberLong: "0"}
+              nextBatch: [{_id: 1, $vectorSearchScore: 1.0}]
+              ns: test.products
+            ok: 1
+      timeoutMs: 30000
+  - embedding:
+      expectReceived:
+        last: {input_type: document, model: voyage-4, input: ["a blue car"], encoding_format: base64, truncation: true, output_dimension: 256, output_dtype: float}
+  - mongod: {expectReceived: {match: {command: create}, count: 1}}
+    capture: {mvName: last.create}
+  - mongod: {find: {db: __mdb_internal_search, collection: {$$ref: mvName}, filter: {_id: 1}}}               # needs-hook: mongod.find
+    expect:
+      docs:
+      - _id: 1
+        category: bike
+        price: 100
+        _autoEmbed:
+          description: {$binary: {base64: "JwAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", subType: "09"}}
+          _hash: {description: "c26902d16f2915316ba0687c7d532b3699b4a7293c3edf0e0bb573316e102410"}
+
+- id: vector.autoembed.replication.delete
+  title: Deleting a source document deletes its MV document and its results
+  source:
+  - src/main/java/com/xgen/mongot/index/mongodb/MaterializedViewWriter.java:213 # DeleteOneModel({_id})
+  tags: [replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - mongod: {delete: {ns: test.products, filter: {_id: 2}}}
+  - wait:
+      until:
+        client: {stream: q, method: vectorSearch, send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, queryVector: *e1, limit: 10, exact: true}}
+        expect:
+          reply:
+            cursor:
+              id: {$numberLong: "0"}
+              nextBatch:
+              - {_id: 3, $vectorSearchScore: 0.5}
+              - {_id: 1, $vectorSearchScore: 0.3333333432674408}
+              ns: test.products
+            ok: 1
+      timeoutMs: 30000
+  - mongod: {expectReceived: {match: {command: create}, count: 1}}
+    capture: {mvName: last.create}
+  - mongod: {find: {db: __mdb_internal_search, collection: {$$ref: mvName}, filter: {_id: 2}}}               # needs-hook: mongod.find
+    expect: {docs: []}
+
+  # ---------------------------------------------------------------------------------------------
+  # Query-time embedding
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.autoembed.query.text
+  title: A text query is embedded with the query tier and scored against the stored embeddings
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorQueryEmbedder.java:294 # embedQueryText
+  - src/main/java/com/xgen/mongot/index/query/operators/VectorSearchQueryInput.java # query as a string
+  tags: [protocol, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: "a red bicycle", numCandidates: 10, limit: 3}
+    expect:
+      reply: &aeRedAll
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 1, $vectorSearchScore: 1.0}                          # e0 vs e0
+          - {_id: 3, $vectorSearchScore: 0.5}                          # e0 vs e2, d^2 = 1
+          - {_id: 2, $vectorSearchScore: 0.3333333432674408}           # e0 vs e1, d^2 = 2
+          ns: test.products
+        ok: 1
+  - embedding:
+      expectReceived:
+        last: {input_type: query, model: voyage-4, input: ["a red bicycle"], encoding_format: base64, truncation: false, output_dimension: 256, output_dtype: float}
+
+- id: vector.autoembed.query.text-document-form
+  title: query may be a document with a text field
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/VectorSearchQueryInput.java # MultiModal.fromBson
+  tags: [protocol, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: {text: "a red bicycle"}, limit: 3, exact: true}
+    expect:
+      reply: *aeRedAll
+
+- id: vector.autoembed.query.headers
+  title: Query requests carry the query key and the query tier
+  source:
+  - src/main/java/com/xgen/mongot/embedding/providers/clients/VoyageClient.java:740
+  tags: [protocol, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: "a blue car", limit: 1, exact: true}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 2, $vectorSearchScore: 1.0}]
+          ns: test.products
+        ok: 1
+  - embedding:
+      expectReceived:
+        lastHeaders:       # needs-hook: embedding.expectReceived.lastHeaders
+          $$partial:
+            authorization: "Bearer test-query-key"
+            user-agent: "mongot/UNKNOWN (UNKNOWN)"
+            x-voyage-model: voyage-4
+            x-voyage-tier: query
+
+- id: vector.autoembed.query.text-with-filter
+  title: Text queries combine with filters on filter fields
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java:146
+  tags: [protocol, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: "a red bicycle", numCandidates: 10, limit: 3, filter: {price: {$gte: 5000}}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch:
+          - {_id: 3, $vectorSearchScore: 0.5}
+          - {_id: 2, $vectorSearchScore: 0.3333333432674408}
+          ns: test.products
+        ok: 1
+
+- id: vector.autoembed.query.query-vector
+  title: A pre-computed queryVector also works on an autoEmbed path and does not call the provider
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorQueryEmbedder.java:125 # queryVector on an auto-embedded path: no embedding request
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java:131 # AutoEmbedQueryVectorReconciler
+  tags: [protocol, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - embedding: {expectReceived: {count: {$$gte: 1}}}
+    capture: {before: count}
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, queryVector: *e0, limit: 3, exact: true}
+    expect:
+      reply: *aeRedAll
+  - embedding: {expectReceived: {count: {$$ref: before}}}
+
+- id: vector.autoembed.query.model-override-compatible
+  title: A compatible query model is used for the query embedding
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchAutoEmbeddingHelper.java:104 # resolveQueryModel
+  - src/main/resources/config/community/embedding-service-configs.yml       # voyage-4 family is mutually compatible
+  tags: [protocol, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: "a red bicycle", model: voyage-4-lite, limit: 3, exact: true}
+    expect:
+      reply: *aeRedAll
+  - embedding:
+      expectReceived:
+        last: {input_type: query, model: voyage-4-lite, input: ["a red bicycle"], encoding_format: base64, truncation: false, output_dimension: 256, output_dtype: float}
+
+- id: vector.autoembed.query.model-incompatible
+  title: A query model from another family is rejected
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchAutoEmbeddingHelper.java:124
+  tags: [error, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: "a red bicycle", model: voyage-code-3, limit: 3, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "query model 'voyage-code-3' is not compatible with the index model 'voyage-4'"}
+
+- id: vector.autoembed.query.model-not-allowed
+  title: An unknown query model lists the allowed models in sorted order
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchAutoEmbeddingHelper.java:113
+  - src/main/java/com/xgen/mongot/embedding/providers/configs/EmbeddingModelCatalog.java:196 # TreeSet, sorted
+  tags: [error, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: "a red bicycle", model: foo, limit: 3, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "model 'foo' is not allowed. Allowed models are: [voyage-4, voyage-4-large, voyage-4-lite, voyage-code-3]"}
+
+- id: vector.autoembed.query.model-with-query-vector
+  title: model may only be given together with query
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/VectorSearchQueryInput.java:129
+  tags: [error, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, queryVector: *e0, model: voyage-4, limit: 3, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "model can only be specified when using 'query' for auto-embedding, not with 'queryVector'"}
+
+- id: vector.autoembed.query.empty-text
+  title: An empty query text is rejected before the provider is called
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorQueryEmbedder.java:311
+  tags: [error, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - embedding: {expectReceived: {count: {$$gte: 1}}}
+    capture: {before: count}
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: "", limit: 3, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "'query' field cannot be empty when querying Automated Embedding index"}
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: {text: ""}, limit: 3, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "'query' field cannot be empty when querying Automated Embedding index"}
+  - embedding: {expectReceived: {count: {$$ref: before}}}
+
+- id: vector.autoembed.query.wrong-type
+  title: query must be a string or a document
+  source:
+  - src/main/java/com/xgen/mongot/index/query/operators/VectorSearchQueryInput.java:144
+  tags: [error, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: 5, limit: 3, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "query must be a string or document, but got INT32"}
+
+- id: vector.autoembed.query.path-not-auto-embedded
+  title: A text query on a path that is not an autoEmbed field of the index fails
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorQueryEmbedder.java:134
+  tags: [error, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: category, query: "a red bicycle", limit: 3, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "Path 'category' is not defined in Automated Embedding index 'ae'"}
+
+- id: vector.autoembed.query.text-on-plain-index
+  title: A text query against a plain vector index fails without calling the provider
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorQueryEmbedder.java:303
+  tags: [error, replication, needs-hook]
+  setup:
+    files: *aeFiles
+                        # needs-hook: setup.files
+    mongot: *aeMongot
+    embedding: *aeEmbedding
+    mongod: *aeMongod
+    indexes:
+    - ns: test.plain
+      name: v
+      type: vectorSearch
+      definition: {fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean}]}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: plain, $db: test, collectionUUID: {$uuid: *uPlain}, index: v, path: v, query: "a red bicycle", limit: 1, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "Path 'v' is not an auto-embed field; 'query' cannot be used as the vector input. Supply 'queryVector' for this field."}
+  - embedding: {expectReceived: {count: 0}}
+
+- id: vector.autoembed.query.filter-on-auto-embed-field
+  title: The source field of a text vector field cannot be used in a filter
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchFilterQueryFactory.java:188
+  tags: [error, replication, needs-hook]
+  # A text field keeps its type in the index over the materialized view
+  # (AutoEmbeddingIndexDefinitionUtils.java getDerivedVectorIndexFields remaps only autoEmbed and
+  # filter), so isAutoEmbedField holds (VectorQueryFactoryContext.java:108-111). The model's 1024
+  # dimensions apply, and the dimension check runs before the filter.
+  setup:
+    <<: *aeSetup
+    indexes:
+    - {ns: test.products, name: ae, type: vectorSearch, definition: {fields: [{type: text, path: description, model: voyage-4, similarity: euclidean, quantization: none}, {type: filter, path: category}]}}
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, queryVector: &e1024 [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], limit: 3, exact: true, filter: {description: "a red bicycle"}}
+    expect:
+      reply: {ok: 0, errmsg: "Field 'description' uses automated embeddings and cannot be used in filters. To filter on it, index the field you filter on with a non-autoEmbed type, such as a separate filter field."}
+
+- id: vector.autoembed.query.filter-on-auto-embed-field-materialized
+  title: A filter on the autoEmbed source field fails the filter mapping check
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchFilterQueryFactory.java:187
+  - src/main/java/com/xgen/mongot/embedding/utils/AutoEmbeddingIndexDefinitionUtils.java
+  tags: [error, replication, needs-hook]
+  # The index over the materialized view replaces the autoEmbed field with a vector field on the
+  # remapped path (AutoEmbeddingIndexDefinitionUtils.java getDerivedVectorIndexFields), so the
+  # autoEmbed check (VectorSearchFilterQueryFactory.java:187) does not match and the mapping check
+  # reports the missing filter field.
+  setup: *aeSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, queryVector: *e0, limit: 3, exact: true, filter: {description: "a red bicycle"}}
+    expect:
+      reply: {ok: 0, errmsg: "Path 'description' needs to be indexed as filter"}   # index/lucene/query/util/MappingCompatibilityValidator.java:27
+- id: vector.autoembed.query.dimension-mismatch
+  title: A queryVector with the wrong size for the autoEmbed field is rejected
+  source:
+  - src/main/java/com/xgen/mongot/index/query/VectorQueryTimeMappingChecks.java:35
+  tags: [error, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, queryVector: [1.0, 0.0], limit: 3, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "vector field is indexed with 256 dimensions but queried with 2"}
+
+  # ---------------------------------------------------------------------------------------------
+  # Provider errors
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.autoembed.query.provider-429
+  title: A rate-limited query embedding fails the query once, without retrying
+  source:
+  - src/main/java/com/xgen/mongot/embedding/providers/clients/VoyageClient.java:865 # 429 -> EmbeddingProviderRateLimitException
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchCommand.java:304 # generic handler, message passed through
+  tags: [error, fault, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - embedding: {expectReceived: {count: {$$gte: 1}}}
+    capture: {before: count}
+  - embedding: {fault: {times: 1, status: 429}}
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: "a red bicycle", limit: 3, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: {$$contains: "Embedding provider rate limit exceeded, retry later"}}
+  - embedding: {expectReceived: {count: {$$gt: {$$ref: before}}}}
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: "a red bicycle", limit: 3, exact: true}
+    expect:
+      reply: *aeRedAll
+
+- id: vector.autoembed.query.provider-5xx
+  title: A 5xx from the provider fails the query with the status code
+  source:
+  - src/main/java/com/xgen/mongot/embedding/providers/clients/VoyageClient.java:881
+  tags: [error, fault, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - embedding: {fault: {times: 1, status: 503}}
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: "a red bicycle", limit: 3, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: {$$contains: "Got non OK status from response, status code: 503"}}
+
+- id: vector.autoembed.query.provider-400
+  title: A 400 on the query tier becomes a per-input error and fails the query
+  source:
+  - src/main/java/com/xgen/mongot/embedding/providers/clients/VoyageClient.java:828 # QUERY tier swallows 400 into VectorOrError
+  - src/main/java/com/xgen/mongot/server/command/search/VectorQueryEmbedder.java:357 # Check.checkState -> IllegalStateException
+  tags: [error, fault, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - embedding: {fault: {times: 1, status: 400, body: {detail: "bad input"}}}
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: "a red bicycle", limit: 3, exact: true}
+    expect:
+      reply:
+        ok: 0
+        errmsg: "Got error when embedding query: Optional[Got invalid request, fail fast and give up retries. Response body: {\"detail\":\"bad input\"}.]"
+
+- id: vector.autoembed.indexing.provider-429-retried
+  title: Rate limiting during indexing is retried until the index is STEADY
+  source:
+  - src/main/java/com/xgen/mongot/embedding/providers/clients/VoyageClient.java:865
+  - src/main/resources/config/community/embedding-service-configs.yml       # maxRetries 50, initialRetryWaitMs 200
+  tags: [fault, replication, needs-hook]
+  setup: *aeNoIndexSetup
+  steps:
+  - embedding: {fault: {times: 2, status: 429}}
+  - client: *createAe
+    expect:
+      reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
+  # The view reaches STEADY_STATE within seconds, but the composite status still reports its
+  # INITIAL_SYNC for later status refresh cycles; READY came about 90 s after the create.
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
+  - embedding: {expectReceived: {count: {$$gte: 3}}}
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, queryVector: *e0, limit: 3, exact: true}
+    expect:
+      reply: *aeRedAll
+
+- id: vector.autoembed.indexing.provider-5xx-retried
+  title: Server errors during indexing are retried until the index is STEADY
+  source:
+  - src/main/java/com/xgen/mongot/embedding/providers/clients/VoyageClient.java:881 # transient HTTP_NON_OK_STATUS
+  tags: [fault, replication, needs-hook]
+  setup: *aeNoIndexSetup
+  steps:
+  - embedding: {fault: {times: 2, status: 500}}
+  - client: *createAe
+    expect:
+      reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
+  # The view reaches STEADY_STATE within seconds, but the composite status still reports its
+  # INITIAL_SYNC for later status refresh cycles; READY came about 90 s after the create.
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
+  - embedding: {expectReceived: {count: {$$gte: 3}}}
+
+- id: vector.autoembed.indexing.provider-400-blocks-then-recovers
+  title: A plain 400 during indexing blocks and retries at the checkpoint until it succeeds
+  source:
+  - src/main/java/com/xgen/mongot/embedding/providers/clients/VoyageClient.java:858 # indexing tiers throw a transient HTTP_INVALID_REQUEST
+  tags: [fault, replication, needs-hook, slow]
+  setup: *aeNoIndexSetup
+  steps:
+  - embedding: {fault: {times: 1, status: 400, body: {detail: "bad input"}}}
+  - client: *createAe
+    expect:
+      reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
+  - embedding: {expectReceived: {count: {$$gte: 2}}}
+
+- id: vector.autoembed.indexing.batch-too-large
+  title: A "lower the number of tokens" 400 makes mongot split the batch and retry
+  source:
+  - src/main/java/com/xgen/mongot/embedding/providers/clients/VoyageClient.java:819 # BATCH_SIZE_TOO_LARGE_ERROR_MESSAGE -> EmbeddingProviderBatchingException
+  tags: [fault, replication, needs-hook]
+  setup: *aeNoIndexSetup
+  steps:
+  - embedding:
+      fault:
+        times: 1
+        status: 400
+        body: {detail: "Please lower the number of tokens in the batch."}       # needs-hook: embedding.fault.body
+  - client: *createAe
+    expect:
+      reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
+  - embedding: {expectReceived: {count: {$$gte: 2}}}
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, queryVector: *e0, limit: 3, exact: true}
+    expect:
+      reply: *aeRedAll
+
+- id: vector.autoembed.indexing.mv-write-fault
+  title: A failed MV write is retried and the index still reaches STEADY
+  source:
+  - src/main/java/com/xgen/mongot/index/mongodb/MaterializedViewWriter.java:105 # MAX_SUB_RETRY_ATTEMPTS
+  tags: [fault, replication, needs-hook]
+  setup: *aeNoIndexSetup
+  steps:
+  - mongod:
+      fault:
+        match: {command: update}
+        times: 1
+        reply: {ok: 0, code: 91, codeName: ShutdownInProgress, errmsg: "injected"}
+  - client: *createAe
+    expect:
+      reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, queryVector: *e0, limit: 3, exact: true}
+    expect:
+      reply: *aeRedAll
+
+- id: vector.autoembed.restart.no-re-embedding
+  title: After a restart the MV is reused and documents are not embedded again
+  source:
+  - src/main/java/com/xgen/mongot/embedding/mongodb/MaterializedViewCollectionResolver.java:327 # "Reusing existing materialized view collection"
+  tags: [restart, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - embedding: {expectReceived: {count: {$$gte: 1}}}
+    capture: {before: count}
+  - mongot: restart
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
+  - mongod: {expectReceived: {match: {command: create}, count: 1}}             # no second create
+  - embedding: {expectReceived: {count: {$$ref: before}}}
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, queryVector: *e0, limit: 3, exact: true}
+    expect:
+      reply: *aeRedAll
+
+  # ---------------------------------------------------------------------------------------------
+  # Query vectors, router-materialized commands and search indexes with autoEmbed fields
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.autoembed.query.int8-vector-float-quantization
+  title: An int8 BSON queryVector cannot query an autoEmbed field indexed as float32
+  source:
+  - src/main/java/com/xgen/mongot/index/query/AutoEmbedQueryVectorReconciler.java:28
+  - src/main/java/com/xgen/mongot/index/lucene/query/VectorSearchQueryFactory.java:131 # reconcile against the field quantization
+  tags: [error, replication, needs-hook]
+  note: >
+    The queryVector is a BSON vector (binData subtype 9) with dtype int8 (header bytes 0x03 0x00)
+    and 256 elements, so it passes the dimension check. The ae field resolves to quantization
+    float, which indexes float32 embeddings (AutoEmbedQueryVectorReconciler.java:41-43).
+  setup: *aeSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, queryVector: {$binary: {base64: "AwABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", subType: "09"}}, limit: 3, exact: true}
+    expect:
+      reply:
+        ok: 0
+        errmsg: "queryVector of type int8 cannot be used with autoEmbed quantization 'float' on path 'description', which indexes float32 embeddings. Provide an array of numbers or a BSON vector of type float32, or use 'query' with text so the query embedding is generated automatically."
+
+- id: vector.autoembed.query.expected-model-mismatch-counted
+  title: On a router-materialized command, an expectedModel that differs from the index model is counted and the query still runs
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/definition/request/VectorSearchCommandDefinition.java:54 # expectedModel
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchCommand.java:644 # observeExpectedModelMismatch
+  - src/main/java/com/xgen/mongot/server/grpc/SearchEnvoyMetadataInterceptor.java:32 # x-mongodb-materialized
+  tags: [protocol, replication, needs-hook]
+  note: >
+    The check runs only when the gRPC request carries the x-mongodb-materialized header. The index
+    model is voyage-4; "not-a-model" is not an allowed query model, so
+    SearchAutoEmbeddingHelper.resolveQueryModel rejects it and the stamp counts as a mismatch
+    (VectorSearchCommand.java:682). The check is observe-only: the query returns its normal
+    results and the counter vectorSearchCommandExpectedModelMismatches goes up by one. The metric
+    namespace prefix is not pinned here, so the regex allows any prefix after mongot_.
+  setup: *aeSetup
+  steps:
+  - client:
+      stream: mq
+      method: vectorSearch
+      headers: {x-mongodb-materialized: "true"}
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: "a red bicycle", numCandidates: 10, limit: 3, expectedModel: not-a-model}
+    expect:
+      reply: *aeRedAll
+  - http: {get: /metrics, port: metrics}
+    expect: {status: 200, text: {$$regex: "(?m)^mongot_\\w*vectorSearchCommandExpectedModelMismatches_total(\\{[^}]*\\})? 1\\.0$"}}
+
+- id: vector.autoembed.search.text-on-auto-embed-path
+  title: In a search index, a type:autoEmbed path can only be queried with the vectorSearch operator
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/AutoEmbedQueryPathValidator.java:131
+  - src/main/java/com/xgen/mongot/index/definition/SearchAutoEmbedFieldDefinition.java
+  tags: [error, replication, needs-hook]
+  setup: &seSetup
+    files: *aeFiles
+                        # needs-hook: setup.files
+    mongot: *aeMongot
+    embedding: *aeEmbedding
+    mongod: *aeMongod
+    indexes:
+    - ns: test.products
+      name: se
+      type: search
+      definition:
+        mappings:
+          dynamic: false
+          fields:
+            description: {type: autoEmbed, model: voyage-4, modality: text, numDimensions: 256, similarity: euclidean, quantization: float}
+            category: {type: token}
+            price: {type: number}
+            meta:
+              type: document
+              dynamic: false
+              fields:
+                note: {type: autoEmbed, model: voyage-4, modality: text, numDimensions: 256, similarity: euclidean, quantization: float}
+  steps:
+  - client:
+      stream: s
+      method: search
+      send: {search: products, $db: test, collectionUUID: {$uuid: *uProd}, query: {index: se, text: {path: description, query: bicycle}}}
+    expect:
+      reply:
+        ok: 0
+        errmsg: "Path 'description' is a type:autoEmbed field and can only be queried with the vectorSearch operator. To use it in other operators, filters, sort, highlight, or facets, also index it with another type, such as string."
+
+- id: vector.autoembed.search.reserved-path
+  title: Paths under the internal _autoEmbed namespace cannot be queried
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/AutoEmbedQueryPathValidator.java:152
+  tags: [error, replication, needs-hook]
+  setup: *seSetup
+  steps:
+  - client:
+      stream: s
+      method: search
+      send: {search: products, $db: test, collectionUUID: {$uuid: *uProd}, query: {index: se, exists: {path: _autoEmbed.description}}}
+    expect:
+      reply: {ok: 0, errmsg: "Path '_autoEmbed.description' is reserved for internal automated embeddings fields. Query the field by its source path instead."}
+
+- id: vector.autoembed.search.document-with-only-auto-embed-fields
+  title: A static document whose only fields are type:autoEmbed cannot be queried by its path
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/AutoEmbedQueryPathValidator.java:139
+  tags: [error, replication, needs-hook]
+  note: >
+    meta is a static document with dynamic false whose only field, note, is type:autoEmbed. The
+    materialized view does not copy such a document, so it has no field-name data
+    (AutoEmbedQueryPathValidator.java emptiedDocumentPaths).
+  setup: *seSetup
+  steps:
+  - client:
+      stream: s
+      method: search
+      send: {search: products, $db: test, collectionUUID: {$uuid: *uProd}, query: {index: se, exists: {path: meta}}}
+    expect:
+      reply:
+        ok: 0
+        errmsg: "Path 'meta' only contains type:autoEmbed fields, which can only be queried with the vectorSearch operator. To query it, also index one of its fields with another type, such as string."
+
+- id: vector.autoembed.search.vector-search-stage-on-auto-embed-path
+  title: The $vectorSearch command cannot query a type:autoEmbed field of a search index
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchStageAutoEmbedValidator.java:93
+  - src/main/java/com/xgen/mongot/server/command/search/DeprecatedVectorSearchCommand.java:174 # search index route
+  tags: [error, replication, needs-hook]
+  setup: *seSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: se, path: description, queryVector: [1.0, 0.0], limit: 3, exact: true}
+    expect:
+      reply: {ok: 0, errmsg: "$vectorSearch cannot query type:autoEmbed fields in search index 'se'. Use the vectorSearch operator in $search instead."}
+
+- id: vector.autoembed.search.vector-search-stage-filter-on-auto-embed-path
+  title: A $vectorSearch filter over a search index cannot read a type:autoEmbed field
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/VectorSearchStageAutoEmbedValidator.java:104
+  tags: [error, replication, needs-hook]
+  note: >
+    The queried path price is not an autoEmbed path, so the stage check passes; the filter path
+    description is embedded only, which fails the per-filter check. The check runs before the
+    query is executed, so price need not be a vector field.
+  setup: *seSetup
+  steps:
+  - client:
+      stream: q
+      method: vectorSearch
+      send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: se, path: price, queryVector: [1.0, 0.0], limit: 3, exact: true, filter: {description: "a red bicycle"}}
+    expect:
+      reply:
+        ok: 0
+        errmsg: "Path 'description' is a type:autoEmbed field and can only be queried with the vectorSearch operator. To use it in other operators, filters, sort, highlight, or facets, also index it with another type, such as string."
+
+- id: vector.autoembed.search.operator-text-on-path-without-model
+  title: A vectorSearch operator with query text on a path that is not autoEmbed fails
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchAutoEmbeddingHelper.java:162
+  - src/main/java/com/xgen/mongot/server/command/search/SearchCommand.java:393 # maybeEmbedSearchQuery
+  tags: [error, replication, needs-hook]
+  setup: *seSetup
+  steps:
+  - embedding: {expectReceived: {count: {$$gte: 1}}}
+    capture: {before: count}
+  - client:
+      stream: s
+      method: search
+      send: {search: products, $db: test, collectionUUID: {$uuid: *uProd}, query: {index: se, vectorSearch: {path: category, query: "a red bicycle", limit: 3, exact: true}}}
+    expect:
+      reply: {ok: 0, errmsg: "No auto-embedding model configured for field path 'category'"}
+  - embedding: {expectReceived: {count: {$$ref: before}}}
+
+- id: vector.autoembed.search.operator-provider-400
+  title: A 400 from the provider while embedding $search query text fails the query with the provider message
+  source:
+  - src/main/java/com/xgen/mongot/server/command/search/SearchAutoEmbeddingHelper.java:193
+  - src/main/java/com/xgen/mongot/embedding/providers/clients/VoyageClient.java:828 # QUERY tier turns a 400 into a per-input error
+  tags: [error, fault, replication, needs-hook]
+  setup: *seSetup
+  steps:
+  - embedding: {fault: {times: 1, status: 400, body: {detail: "bad input"}}}
+  - client:
+      stream: s
+      method: search
+      send: {search: products, $db: test, collectionUUID: {$uuid: *uProd}, query: {index: se, vectorSearch: {path: description, query: "a red bicycle", limit: 3, exact: true}}}
+    expect:
+      reply:
+        ok: 0
+        errmsg: |-
+          Failed to embed query text: Got invalid request, fail fast and give up retries. Response body: {"detail":"bad input"}.

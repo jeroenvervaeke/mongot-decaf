@@ -1,0 +1,72 @@
+{
+  "steps": {
+    "0": {
+      "reply.explain": {
+        "query": {
+          "type": "ConstantScoreQuery",
+          "args": {
+            "query": {
+              "type": "IndexOrDocValuesQuery",
+              "args": {
+                "query": [
+                  {
+                    "type": "PointRangeQuery",
+                    "args": {
+                      "path": "g",
+                      "representation": "double",
+                      "gte": {
+                        "$numberDouble": "1.0"
+                      },
+                      "lte": {
+                        "$numberDouble": "1.0"
+                      }
+                    }
+                  },
+                  {
+                    "type": "SortedNumericDocValuesRangeQuery",
+                    "args": {}
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "metadata": {
+          "mongotVersion": "1.80.0",
+          "mongotHostName": "mongot-community",
+          "indexName": "default",
+          "lucene": {
+            "totalSegments": {
+              "$numberInt": "5"
+            },
+            "totalDocs": {
+              "$numberInt": "5"
+            }
+          }
+        },
+        "featureFlags": [
+          {
+            "featureFlag": "mongot.featureFlag.enableSearchQueryTimeout",
+            "evaluationResult": false,
+            "decisiveField": "Fallback"
+          },
+          {
+            "featureFlag": "mongot.featureFlag.queryOptimizer",
+            "evaluationResult": false,
+            "decisiveField": "Fallback"
+          },
+          {
+            "featureFlag": "mongot.featureFlag.numericV2Semantics",
+            "evaluationResult": false,
+            "decisiveField": "Fallback"
+          },
+          {
+            "featureFlag": "mongot.featureFlag.numericV2Semantics",
+            "evaluationResult": false,
+            "decisiveField": "Fallback"
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "steps": {
+    "0": {
+      "reply.explain.aggregation.query.nodeCountsByType": {
+        "terms": {
+          "$numberLong": "1"
+        },
+        "metric": {
+          "$numberLong": "1"
+        }
+      },
+      "reply.explain.aggregation.query.observedBuckets": {
+        "$numberLong": "3"
+      },
+      "reply.explain.aggregation.query.treeDepth": {
+        "$numberInt": "3"
+      },
+      "reply.explain.aggregation.tree.children.0.children.0.collectInvocations": {
+        "$numberLong": "7"
+      },
+      "reply.explain.aggregation.tree.children.0.children.0.observedBuckets": {
+        "$numberLong": "0"
+      },
+      "reply.explain.aggregation.tree.children.0.children.0.path": "$type:doubleV2/price",
+      "reply.explain.aggregation.tree.children.0.collectInvocations": {
+        "$numberLong": "7"
+      },
+      "reply.explain.aggregation.tree.children.0.observedBuckets": {
+        "$numberLong": "3"
+      },
+      "reply.explain.aggregation.tree.collectInvocations": {
+        "$numberLong": "0"
+      },
+      "reply.explain.aggregation.tree.observedBuckets": {
+        "$numberLong": "0"
+      }
+    }
+  }
+}

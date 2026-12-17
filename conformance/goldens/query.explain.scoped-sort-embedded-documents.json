@@ -1,0 +1,11 @@
+{
+  "steps": {
+    "0": {
+      "reply.explain.collectors.sort.fieldInfos": {
+        "items.qty": [
+          "numberDoubleV2"
+        ]
+      }
+    }
+  }
+}

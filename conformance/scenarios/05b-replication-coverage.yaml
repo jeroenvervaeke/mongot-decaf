@@ -1,0 +1,826 @@
+# Replication, initial sync, synonym sync and auto-embedding materialized views: branches the
+# other scenario files leave uncovered.
+#
+# Conventions used in this file:
+# - `path:line` comments are relative to src/main/java/com/xgen/mongot/ at mongot v1.80.0.
+# - test.movies always has collection UUID c0ffee00-0000-4000-8000-000000000001,
+#   test.shows c0ffee00-0000-4000-8000-000000000002 and test.synonyms
+#   c0ffee00-0000-4000-8000-000000000003. test.products (auto-embedding) has
+#   09000000-0000-4000-8000-0000000000a1, as in 09-vector-autoembed.yaml.
+# - Auto-embedding scenarios use the fake provider with `vector: hash` and no fixed vectors, so a
+#   text query scores 1.0 against a document whose embedded text is the same string (euclidean
+#   distance 0, 1 / (1 + 0)).
+# - The materialized view (MV) collection is
+#   __mdb_internal_search.<indexId>-5eb1c7716802069b19eb3fcd56e82386-1-0
+#   (MaterializedViewCollectionResolver.java:517), captured from the `create` mongot sends. MV writes
+#   are `update` commands whose body names that collection; lease writes are `update` commands on
+#   auto_embedding_leases, so a fault matching the MV name regex never hits a lease write.
+# - Log lines are matched on `s` and the formatted `msg`, as in 10-process.yaml.
+# - Commands recorded by the proxy are matched with a top-level `$$partial`, because the Java driver
+#   adds `$db`, `lsid`, `$clusterTime` and `writeConcern` plumbing.
+area: replication
+description: >-
+  Auto-embedding index and source-collection drops, filter-only updates, steady-state resyncs and
+  fencing, non-transient initial sync failures, materialized view config limits, the disk gates,
+  the initial sync queue, drops during a backoff, synonym scan errors, and array paths in update
+  descriptions.
+scenarios:
+
+  # ---------------------------------------------------------------------------------------------
+  # Auto-embedding: drops
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.autoembed.drop.index-drops-mv-and-lease
+  title: Dropping an autoEmbed index drops its MV collection and deletes its lease document
+  source:
+  - src/main/java/com/xgen/mongot/replication/mongodb/autoembedding/MaterializedViewManager.java:1495-1535
+  - src/main/java/com/xgen/mongot/index/mongodb/MaterializedViewWriter.java:400-424
+  - src/main/java/com/xgen/mongot/embedding/mongodb/leasing/StaticLeaderLeaseManager.java:668-692
+  tags: [protocol, replication, needs-hook]
+  setup: &aeSetup
+    files: &aeFiles
+    - {path: "<secretsDir>/query.key", content: "test-query-key", mode: "0600"}
+    - {path: "<secretsDir>/indexing.key", content: "test-indexing-key", mode: "0600"}
+    mongot: &aeMongot
+      config:
+        embedding:
+          providerEndpoint: "<embeddingUrl>"
+          queryKeyFile: "<secretsDir>/query.key"
+          indexingKeyFile: "<secretsDir>/indexing.key"
+          isAutoEmbeddingViewWriter: true
+    embedding: &aeEmbedding {model: voyage-4, dimensions: 256, vector: hash}
+    mongod: &aeMongod
+      collections:
+      - ns: test.products
+        uuid: &uProd "09000000-0000-4000-8000-0000000000a1"
+        docs:
+        - {_id: 1, description: "a red bicycle", category: bike, price: 100}
+        - {_id: 2, description: "a blue car", category: car, price: 20000}
+        - {_id: 3, description: "a green boat", category: boat, price: 5000}
+    indexes:
+    - ns: test.products
+      name: ae
+      type: vectorSearch
+      definition: &aeDef
+        fields:
+        - {type: autoEmbed, path: description, model: voyage-4, modality: text, numDimensions: 256, similarity: euclidean}
+        - {type: filter, path: category}
+        - {type: filter, path: price}
+  steps:
+  - mongod: {expectReceived: {match: {command: create}, count: 1}}
+    capture: {mvName: last.create}
+  - client:
+      stream: m
+      method: manage
+      send: {manageSearchIndex: products, collectionUUID: {$uuid: *uProd}, $db: test, userCommand: {dropSearchIndex: products, name: ae}}
+    expect:
+      reply: {ok: 1}
+      # The static leader holds the lease, so the leader branch runs (MaterializedViewManager.java:1486-1505).
+  - logs: {expectLine: {$$partial: {s: INFO, msg: "Index deleted; dropping its materialized view collections and leases"}}, timeoutMs: 120000}
+      # MaterializedViewWriter.dropMaterializedViewCollection: driver drop() on the MV collection.
+  - wait:
+      until:
+        mongod:
+          expectReceived:
+            match: {command: drop, $db: __mdb_internal_search}
+            count: 1
+            last: {$$partial: {drop: {$$ref: mvName}}}
+      timeoutMs: 120000
+      # Drop before delete (MaterializedViewManager.java:1525-1532); the lease is deleted by _id only
+      # with deleteOne (StaticLeaderLeaseManager.java:683-686).
+  - wait:
+      until:
+        mongod:
+          expectReceived:
+            match: {command: delete, ns: __mdb_internal_search.auto_embedding_leases}
+            count: 1
+            last: {$$partial: {deletes: [{q: {_id: {$$ref: mvName}}, limit: 1}]}}
+      timeoutMs: 120000
+  - mongod: {find: {db: __mdb_internal_search, collection: auto_embedding_leases, filter: {}}}
+    expect: {docs: []}
+
+- id: vector.autoembed.drop.source-collection-drops-mv-and-lease
+  title: Dropping the source collection of an autoEmbed index drops the MV collection and deletes the lease
+  source:
+  - src/main/java/com/xgen/mongot/replication/mongodb/autoembedding/MaterializedViewGenerator.java:176-187
+  - src/main/java/com/xgen/mongot/replication/mongodb/autoembedding/MaterializedViewManager.java:1613-1665
+  - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java:1081-1084
+  tags: [protocol, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - mongod: {expectReceived: {match: {command: create}, count: 1}}
+    capture: {mvName: last.create}
+  - mongod: {dropCollection: {ns: test.products}}
+      # The change stream reports the drop, SteadyStateException DROPPED reaches the generator
+      # override of handleCollectionDropped, which cleans up while it still holds the lease.
+  - logs: {expectLine: {$$partial: {s: INFO, msg: "Source collection dropped; cleaning up its materialized view collection and lease"}}, timeoutMs: 60000}             # MaterializedViewManager.java:1638-1641
+      # At least one: a later config-driven deletion of the index would drop the MV again.
+  - wait:
+      until:
+        mongod:
+          expectReceived:
+            match: {command: drop, $db: __mdb_internal_search}
+            count: {$$gte: 1}
+            last: {$$partial: {drop: {$$ref: mvName}}}
+      timeoutMs: 60000
+  - wait:
+      until:
+        mongod:
+          expectReceived:
+            match: {command: delete, ns: __mdb_internal_search.auto_embedding_leases}
+            count: {$$gte: 1}
+            last: {$$partial: {deletes: [{q: {_id: {$$ref: mvName}}, limit: 1}]}}
+      timeoutMs: 60000
+  - mongod: {find: {db: __mdb_internal_search, collection: auto_embedding_leases, filter: {}}}
+    expect: {docs: []}
+
+  # ---------------------------------------------------------------------------------------------
+  # Auto-embedding: definition update that keeps the MV collection
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.autoembed.update.filter-only-keeps-mv
+  title: Removing a filter field replaces the generator on the same MV collection
+  source:
+  - src/main/java/com/xgen/mongot/replication/mongodb/autoembedding/MaterializedViewManager.java:839-878
+  - src/main/java/com/xgen/mongot/replication/mongodb/autoembedding/MaterializedViewManager.java:984-994
+  - src/main/java/com/xgen/mongot/embedding/mongodb/MaterializedViewCollectionResolver.java:517
+  - src/main/java/com/xgen/mongot/index/lucene/query/util/MappingCompatibilityValidator.java:27-35
+  tags: [protocol, replication, needs-hook]
+  setup: *aeSetup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: products
+        collectionUUID: {$uuid: *uProd}
+        $db: test
+        userCommand:
+          updateSearchIndex: products
+          name: ae
+          definition:
+            fields:
+            - {type: autoEmbed, path: description, model: voyage-4, modality: text, numDimensions: 256, similarity: euclidean}
+            - {type: filter, path: category}
+    expect:
+      reply: {ok: 1}
+      # Same MV generation id (the MV hash covers path, model, modality, dimensions and
+      # quantization only), higher definition version: computeGenerator replaces the generator.
+  - logs: {expectLine: {$$partial: {s: INFO, msg: "Replacing existing generator for generation"}}, timeoutMs: 60000}             # MaterializedViewManager.java:874-876
+  - logs: {expectLine: {$$partial: {s: INFO, msg: "Determined index action when replacing existing generator for generation"}}, timeoutMs: 60000}             # MaterializedViewManager.java:991-994
+      # Once the new generation serves queries, price is no longer a filter field. A NUMBER
+      # filter on a vector index reports "filter" (MappingCompatibilityValidator.java:29-33).
+  - wait:
+      until:
+        client: {stream: q, method: vectorSearch, send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: "a red bicycle", limit: 10, exact: true, filter: {price: {$gte: 5000}}}}
+        expect:
+          reply: {ok: 0, errmsg: "Path 'price' needs to be indexed as filter"}
+      timeoutMs: 180000
+  - client: {stream: q, method: vectorSearch, send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: "a red bicycle", limit: 10, exact: true, filter: {category: bike}}}
+    expect:
+      reply:
+        cursor:
+          id: {$numberLong: "0"}
+          nextBatch: [{_id: 1, $vectorSearchScore: 1.0}]
+          ns: test.products
+        ok: 1
+  - mongod: {expectReceived: {match: {command: create}, count: 1}}             # no new MV collection
+
+  # ---------------------------------------------------------------------------------------------
+  # Auto-embedding: steady-state resyncs
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.autoembed.steady.history-lost-resyncs-without-re-embedding
+  title: ChangeStreamHistoryLost in steady state resyncs the MV without embedding unchanged documents again
+  source:
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/SteadyStateException.java:166-178
+  - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java:1144-1146
+  - src/main/java/com/xgen/mongot/replication/mongodb/autoembedding/MaterializedViewGenerator.java:383-397
+  - src/main/java/com/xgen/mongot/replication/mongodb/initialsync/AutoEmbeddingSortedIdCollectionScanner.java:409-500
+  tags: [replication, fault, needs-hook]
+  setup: *aeSetup
+  steps:
+  - embedding: {expectReceived: {count: {$$gte: 1}}}
+    capture: {before: count}
+  - mongod: {mark: beforeFault}
+      # 286 is non-invalidating resyncable (SteadyStateException.java:173-174), and the generator
+      # override resyncs instead of going RECOVERING (MaterializedViewGenerator.java:381-397).
+  - mongod: {fault: {match: {command: getMore, collection: products}, times: 1, reply: {ok: 0, code: 286, codeName: ChangeStreamHistoryLost, errmsg: "injected"}}}
+  - logs: {expectLine: {$$partial: {s: INFO, msg: "Resync triggered during steady state replication for auto-embedding index"}}, timeoutMs: 60000}             # MaterializedViewGenerator.java:389-392
+      # The resync scans the source in _id order (AutoEmbeddingSortedIdCollectionScanner.java:775).
+  - wait:
+      until:
+        mongod: {expectReceived: {since: beforeFault, match: {command: aggregate, ns: test.products, hint: {_id: 1}}, count: {$$gte: 1}}}
+      timeoutMs: 120000
+      # The scan joins the source against the MV text hashes; unchanged documents produce no
+      # event, so the provider is not called again (AutoEmbeddingSortedIdCollectionScanner.java:409-500).
+  - wait: {ms: 10000}
+  - embedding: {expectReceived: {count: {$$ref: before}}}
+      # Replication continues after the resync.
+  - mongod: {insert: {ns: test.products, docs: [{_id: 4, description: "a yellow kite", category: kite, price: 7}]}}
+  - wait:
+      until:
+        client: {stream: q, method: vectorSearch, send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: "a yellow kite", limit: 10, exact: true, filter: {category: kite}}}
+        expect:
+          reply:
+            cursor:
+              id: {$numberLong: "0"}
+              nextBatch: [{_id: 4, $vectorSearchScore: 1.0}]
+              ns: test.products
+            ok: 1
+      timeoutMs: 180000
+
+- id: vector.autoembed.steady.mv-write-non-retryable-resyncs
+  title: A non-retryable write error on a steady-state MV write resyncs the index and the document is written
+  source:
+  - src/main/java/com/xgen/mongot/index/mongodb/MaterializedViewWriter.java:538-571
+  - src/main/java/com/xgen/mongot/index/mongodb/MaterializedViewWriter.java:794-811
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/EmbeddingIndexingWorkScheduler.java:796-809
+  - src/main/java/com/xgen/mongot/replication/mongodb/autoembedding/MaterializedViewGenerator.java:383-397
+  tags: [replication, fault, needs-hook]
+  setup: *aeSetup
+  steps:
+      # The driver turns writeErrors into MongoBulkWriteException. Code 2 is not in
+      # RETRYABLE_ERROR_CODES, so filterFailedOperations throws MaterializedViewNonTransientException
+      # NON_RETRYABLE_ERROR (MaterializedViewWriter.java:800-805). In steady state the scheduler
+      # turns it into a non-invalidating resync (EmbeddingIndexingWorkScheduler.java:806-808).
+  - mongod: {fault: {match: {command: update, update: {$$regex: "^[0-9a-f]{24}-[0-9a-f]{32}-1-0$"}}, times: 1, reply: {ok: 1, n: 0, nModified: 0, writeErrors: [{index: 0, code: 2, errmsg: "injected"}]}}}
+  - mongod: {insert: {ns: test.products, docs: [{_id: 4, description: "a yellow kite", category: kite, price: 7}]}}
+  - logs: {expectLine: {$$partial: {s: INFO, msg: "Resync triggered during steady state replication for auto-embedding index"}}, timeoutMs: 60000}             # MaterializedViewGenerator.java:389-392
+      # The failed write never reached mongod, so the resync finds no MV document for _id 4 and
+      # writes it.
+  - wait:
+      until:
+        client: {stream: q, method: vectorSearch, send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: "a yellow kite", limit: 10, exact: true, filter: {category: kite}}}
+        expect:
+          reply:
+            cursor:
+              id: {$numberLong: "0"}
+              nextBatch: [{_id: 4, $vectorSearchScore: 1.0}]
+              ns: test.products
+            ok: 1
+      timeoutMs: 180000
+  - mongod: {expectReceived: {match: {command: create}, count: 1}}
+    capture: {mvName: last.create}
+  - mongod: {find: {db: __mdb_internal_search, collection: {$$ref: mvName}, filter: {_id: 4}}}
+    expect:
+      docs:
+      - _id: 4
+        category: kite
+        price: 7
+        _autoEmbed:
+          description: {$$type: binData}           # SHA-256-derived vector of the fake provider
+          _hash: {description: "5331155f159815b01681a3d9e762486a28a56ed71a2bed9de81ead3f24334a06"}
+
+- id: vector.autoembed.steady.mv-write-fencing-resyncs-in-place
+  title: A DuplicateKey write error on an MV write is a fencing rejection, and the static leader resyncs in place
+  source:
+  - src/main/java/com/xgen/mongot/index/mongodb/MaterializedViewWriter.java:539-558
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/EmbeddingIndexingWorkScheduler.java:796-809
+  - src/main/java/com/xgen/mongot/replication/mongodb/autoembedding/MaterializedViewGenerator.java:383-387
+  - src/main/java/com/xgen/mongot/replication/mongodb/autoembedding/MaterializedViewGenerator.java:427-443
+  tags: [replication, fault, needs-hook]
+  setup: *aeSetup
+  steps:
+      # 11000 has ErrorCategory DUPLICATE_KEY, so the writer throws FENCING_REJECTION
+      # (MaterializedViewWriter.java:545-557). Community has no fencing handler (static lease
+      # manager), so the generator resyncs in place (MaterializedViewGenerator.java:435-440).
+  - mongod: {fault: {match: {command: update, update: {$$regex: "^[0-9a-f]{24}-[0-9a-f]{32}-1-0$"}}, times: 1, reply: {ok: 1, n: 0, nModified: 0, writeErrors: [{index: 0, code: 11000, errmsg: "E11000 duplicate key error collection: injected"}]}}}
+  - mongod: {insert: {ns: test.products, docs: [{_id: 4, description: "a yellow kite", category: kite, price: 7}]}}
+  - logs: {expectLine: {$$partial: {s: INFO, msg: "Fenced by a newer leader; resyncing in place (static leader election)"}}, timeoutMs: 60000}             # MaterializedViewGenerator.java:436-439
+  - wait:
+      until:
+        client: {stream: q, method: vectorSearch, send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: *uProd}, index: ae, path: description, query: "a yellow kite", limit: 10, exact: true, filter: {category: kite}}}
+        expect:
+          reply:
+            cursor:
+              id: {$numberLong: "0"}
+              nextBatch: [{_id: 4, $vectorSearchScore: 1.0}]
+              ns: test.products
+            ok: 1
+      timeoutMs: 180000
+
+  # ---------------------------------------------------------------------------------------------
+  # Auto-embedding: non-transient failures during the initial sync, and an empty source
+  # ---------------------------------------------------------------------------------------------
+
+- id: vector.autoembed.initial-sync.mv-write-non-retryable-fails
+  title: A non-retryable write error on the first MV write fails the autoEmbed index
+  source:
+  - src/main/java/com/xgen/mongot/index/mongodb/MaterializedViewWriter.java:794-811
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/EmbeddingIndexingWorkScheduler.java:796-809
+  - src/main/java/com/xgen/mongot/replication/mongodb/autoembedding/MaterializedViewGenerator.java:404-410
+  - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java:772-775
+  tags: [replication, fault, error, needs-hook]
+  setup: &aeNoIndexSetup
+    files: *aeFiles
+    mongot: *aeMongot
+    embedding: *aeEmbedding
+    mongod: *aeMongod
+  steps:
+  - mongod: {fault: {match: {command: update, update: {$$regex: "^[0-9a-f]{24}-[0-9a-f]{32}-1-0$"}}, times: 1, reply: {ok: 1, n: 0, nModified: 0, writeErrors: [{index: 0, code: 2, errmsg: "injected"}]}}}
+  - client: &createAe
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: products
+        collectionUUID: {$uuid: *uProd}
+        $db: test
+        userCommand: {createSearchIndexes: products, indexes: [{name: ae, type: vectorSearch, definition: *aeDef}]}
+    expect:
+      reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
+      # During the initial sync the scheduler gives InitialSyncException.createFailed
+      # (EmbeddingIndexingWorkScheduler.java:804-805). It is not a fencing rejection, so the base
+      # handleInitialSyncFailed fails the index (MaterializedViewGenerator.java:404-410), and a
+      # FAILED generator is not recreated (MaterializedViewManager.needsGeneratorRecreation).
+  - wait: {index: {ns: test.products, name: ae, status: FAILED}, timeoutMs: 180000}
+      # One provider call for the batch of three; nothing after the failure.
+  - embedding: {expectReceived: {count: 1}}
+
+- id: vector.autoembed.initial-sync.batching-error-fails
+  title: A batch that is still too large after the rebatch fails the autoEmbed index
+  source:
+  - src/main/java/com/xgen/mongot/embedding/providers/EmbeddingServiceManager.java:183-231
+  - src/main/java/com/xgen/mongot/embedding/providers/EmbeddingProviderManager.java:271-275
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/EmbeddingIndexingWorkScheduler.java:762-770
+  - src/main/java/com/xgen/mongot/replication/mongodb/autoembedding/MaterializedViewGenerator.java:404-410
+  tags: [replication, fault, error, needs-hook]
+  setup: *aeNoIndexSetup
+  steps:
+      # The first 400 is a batching exception; the rebatch (one sub-batch: three short strings stay
+      # far below batchTokenLimit 120000 at 0.33 chars per token, EmbeddingServiceManager.java:242-264)
+      # gets the second 400 and becomes EmbeddingProviderNonTransientException BATCHING_ERROR
+      # (:221-228). The provider manager retries only transient failures (EmbeddingProviderManager.java:271-275).
+  - embedding: {fault: {times: 2, status: 400, body: {detail: "Please lower the number of tokens in the batch."}}}
+  - client: *createAe
+    expect:
+      reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
+  - wait: {index: {ns: test.products, name: ae, status: FAILED}, timeoutMs: 180000}
+  - embedding: {expectReceived: {count: 2}}
+
+- id: vector.autoembed.scan.empty-collection-ready
+  title: An autoEmbed index on an empty collection becomes READY without provider calls or MV writes
+  source:
+  - src/main/java/com/xgen/mongot/replication/mongodb/initialsync/AutoEmbeddingSortedIdCollectionScanner.java:231
+  - src/main/java/com/xgen/mongot/replication/mongodb/initialsync/AutoEmbeddingSortedIdCollectionScanner.java:261
+  - src/main/java/com/xgen/mongot/index/mongodb/MaterializedViewWriter.java:256-258
+  tags: [replication, needs-hook]
+  setup:
+    files: *aeFiles
+    mongot: *aeMongot
+    embedding: *aeEmbedding
+    mongod:
+      collections:
+      - {ns: test.products, uuid: *uProd, docs: []}
+  steps:
+  - client: *createAe
+    expect:
+      reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
+  - embedding: {expectReceived: {count: 0}}
+      # commitInternal only writes when the buffer holds operations (MaterializedViewWriter.java:256-258).
+  - mongod: {expectReceived: {match: {command: update, update: {$$regex: "^[0-9a-f]{24}-[0-9a-f]{32}-1-0$"}}, count: 0}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Auto-embedding materialized view config limits
+  # ---------------------------------------------------------------------------------------------
+
+- id: process.config.mat-view-writer-max-connections-above-16
+  title: matViewWriterMaxConnections above 16 passes the parser but fails bootstrap
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityAutoEmbeddingConfig.java:110-114
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/AutoEmbeddingMaterializedViewConfig.java:457-464
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java:1271-1273
+  - src/main/java/com/xgen/mongot/community/MongotCommunity.java:83
+  tags: [error, needs-hook]     # startExpectFailure.log
+  setup:
+    mongot:
+      noStart: true
+      config: {advancedConfigs: {autoEmbedding: {materializedView: {matViewWriterMaxConnections: 17}}}}
+  steps:
+      # The parser only checks mustBePositive; the mapper runs inside bootstrap
+      # (OnPremMongotBootstrapper.java:269), and Check.checkArg formats with Strings.lenientFormat.
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to bootstrap", attr: {$$partial: {crashLog: {$$contains: "matViewWriterMaxConnections must be at most 16, got 17"}}}}}             # AutoEmbeddingMaterializedViewConfig.java:37,460-464
+
+- id: process.config.embedding-provider-rps-limit-above-100
+  title: embeddingProviderRpsLimit above 100 passes the parser but fails bootstrap
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityAutoEmbeddingConfig.java:174-178
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/AutoEmbeddingMaterializedViewConfig.java:476-485
+  - src/main/java/com/xgen/mongot/embedding/providers/configs/EmbeddingServiceConfig.java:24
+  tags: [error, needs-hook]     # startExpectFailure.log
+  setup:
+    mongot:
+      noStart: true
+      config: {advancedConfigs: {autoEmbedding: {materializedView: {embeddingProviderRpsLimit: 101}}}}
+  steps:
+  - mongot:
+      startExpectFailure:
+        exitCode: 1
+        log: {$$partial: {s: ERROR, msg: "failed to bootstrap", attr: {$$partial: {crashLog: {$$contains: "embeddingProviderRpsLimit must be at most 100, got 101"}}}}}             # AutoEmbeddingMaterializedViewConfig.java:480-484
+
+  # ---------------------------------------------------------------------------------------------
+  # Disk gates
+  # ---------------------------------------------------------------------------------------------
+
+- id: initial-sync.disk.initial-sync-gate-paused
+  title: With only the initial sync gate closed, a new index waits in a 30 s pause loop and never scans
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/DiskMonitorConfig.java
+  - src/main/java/com/xgen/mongot/config/provider/community/OnPremMongotBootstrapper.java:310-325
+  - src/main/java/com/xgen/mongot/replication/mongodb/initialsync/InitialSyncQueue.java:504-507
+  - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java:863-871
+  - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java:1328-1331
+  tags: [replication, needs-hook]     # logs.expectLine
+  setup:
+    mongot:
+      flags: ["--internalListAllIndexesForTesting"]
+      config:
+          # Any real disk is above 0.000001, so the initial sync gate closes at registration. The
+          # replication thresholds keep their defaults (0.90 / 0.85), so the real replication
+          # manager starts. resumeInitialSync < resumeReplication and pause >= resume hold
+          # (DiskMonitorConfig.java:40-61).
+        advancedConfigs:
+          diskMonitor:
+            pauseInitialSyncThreshold: 0.000001
+            resumeInitialSyncThreshold: 0.000001
+    mongod:
+      topology: replicaSet
+      collections:
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, title: "heat"}]}
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send: {manageSearchIndex: movies, collectionUUID: "c0ffee00-0000-4000-8000-000000000001", $db: test, userCommand: {createSearchIndexes: movies, indexes: [{name: default, definition: {mappings: {dynamic: true}}}]}}
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: default}]}}
+      # enqueue throws RESUMABLE_TRANSIENT with PauseInitialSyncException; the backoff is
+      # DEFAULT_RESYNC_BACKOFF = 30 s (ReplicationIndexManager.java:76, 865).
+  - logs: {expectLine: {$$partial: {s: INFO, msg: "Initial sync is paused. Retrying in 30000 milliseconds"}}}
+  - wait: {ms: 5000}
+  - mongod: {expectReceived: {match: {command: aggregate, ns: test.movies}, count: 0}}
+
+- id: initial-sync.disk.no-op-manager-keeps-exceeded-failed
+  title: Restarted with replication paused, an index that failed on the field limit stays FAILED with its reason
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/CommonUtils.java:70-130
+  - src/main/java/com/xgen/mongot/replication/mongodb/MongoDbNoOpReplicationManager.java:165-172
+  - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java:105
+  tags: [replication, error, restart, needs-hook]     # logs.expectLine, mongot.restartWithConfig
+  setup:
+    mongot:
+      flags: ["--internalListAllIndexesForTesting"]
+      config: {advancedConfigs: {indexing: {lucene: {fieldLimit: 3}}}}             # LuceneConfig.MIN_FIELD_LIMIT
+    mongod:
+      topology: replicaSet
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, a: x, b: x, c: x, d: x, e: x, f: x}]
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send: {manageSearchIndex: movies, collectionUUID: "c0ffee00-0000-4000-8000-000000000001", $db: test, userCommand: {createSearchIndexes: movies, indexes: [{name: default, definition: {mappings: {dynamic: true}}}]}}
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: default}]}}
+  - wait: {index: {ns: test.movies, name: default, status: FAILED}, timeoutMs: 120000}
+  - mongod: {mark: beforeRestart}
+      # Thresholds of process.disk.pause-replication: both gates close at registration, so the
+      # replication manager factory builds MongoDbNoOpReplicationManager (CommonUtils.java:76-130).
+  - mongot:
+      restartWithConfig:
+        advancedConfigs:
+          diskMonitor:
+            pauseReplicationThreshold: 0.000002
+            resumeReplicationThreshold: 0.000002
+            pauseInitialSyncThreshold: 0.000001
+            resumeInitialSyncThreshold: 0.000001
+            crashThreshold: 1.0
+  - logs: {expectLine: {$$partial: {s: WARN, msg: "Disk usage exceeded pause threshold, pausing replication on initialization."}}}             # CommonUtils.java:82-85
+      # resetStatus reads exceededLimitsReason from the commit user data (MongoDbNoOpReplicationManager.java:165-172).
+  - wait: {index: {ns: test.movies, name: default, status: FAILED}, timeoutMs: 120000}
+  - wait:
+      until:
+        client:
+          stream: m
+          method: manage
+          send: {manageSearchIndex: movies, collectionUUID: "c0ffee00-0000-4000-8000-000000000001", $db: test, userCommand: {$listSearchIndexes: {name: default}}}
+        expect:
+          reply:
+            $$partial:
+              cursor:
+                $$partial:
+                  firstBatch:
+                  - $$partial:
+                      status: FAILED
+                      statusDetail:
+                      - $$partial:
+                          mainIndex:
+                            $$partial:
+                                      # EXCEEDED_LIMIT_REASON_PREFIX (ReplicationIndexManager.java:105) plus
+                                      # the reason committed by the first run (SingleLuceneIndexWriter.java:505, :643).
+                              message: {$$regex: "^Exceeded max limit: (Field limit exceeded|Number of fields exceeded limit in a document): [0-9]+ > 3$"}
+      timeoutMs: 30000
+  - wait: {ms: 5000}
+  - mongod: {expectReceived: {since: beforeRestart, match: {command: aggregate, ns: test.movies}, count: 0}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Initial sync queue
+  # ---------------------------------------------------------------------------------------------
+
+- id: initial-sync.queue.cancel-while-queued
+  title: Dropping an index whose initial sync is still queued cancels it before it starts
+  source:
+  - src/main/java/com/xgen/mongot/replication/mongodb/initialsync/InitialSyncQueue.java:612-640
+  - src/main/java/com/xgen/mongot/replication/mongodb/initialsync/InitialSyncDispatcher.java:845-862
+  - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java:384-396
+  tags: [replication, fault]
+  setup:
+    mongot:
+      flags: ["--internalListAllIndexesForTesting"]
+      config: {advancedConfigs: {replication: {mongodb: {numConcurrentInitialSyncs: 1}}}}
+    mongod:
+      topology: replicaSet
+      collections:
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", generate: {count: 300, doc: {tag: seed}}}
+      - {ns: test.shows, uuid: "c0ffee00-0000-4000-8000-000000000002", docs: [{_id: 1, tag: seed}]}
+  steps:
+      # The first scan batch holds 101 documents, so the scan of movies needs a getMore, which is
+      # held for 8 s while the only initial sync slot is taken.
+  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, delayMs: 8000}}
+  - client:
+      stream: m
+      method: manage
+      send: {manageSearchIndex: movies, collectionUUID: "c0ffee00-0000-4000-8000-000000000001", $db: test, userCommand: {createSearchIndexes: movies, indexes: [{name: default, definition: {mappings: {dynamic: true}}}]}}
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: default}]}}
+  - wait:
+      until: {mongod: {expectReceived: {match: {command: getMore, ns: test.movies}, count: {$$gte: 1}}}}
+      timeoutMs: 30000
+  - client:
+      stream: m
+      method: manage
+      send: {manageSearchIndex: shows, collectionUUID: "c0ffee00-0000-4000-8000-000000000002", $db: test, userCommand: {createSearchIndexes: shows, indexes: [{name: default, definition: {mappings: {dynamic: true}}}]}}
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: default}]}}
+  - wait: {index: {ns: test.shows, name: default, status: PENDING}, timeoutMs: 5000}
+  - client:
+      stream: m
+      method: manage
+      send: {manageSearchIndex: shows, collectionUUID: "c0ffee00-0000-4000-8000-000000000002", $db: test, userCommand: {dropSearchIndex: shows, name: default}}
+    expect: {reply: {ok: 1}}
+      # The queued request is moved to the cancelled set (InitialSyncQueue.java:623-630), and the
+      # dispatcher skips it when the slot frees (InitialSyncDispatcher.java:859).
+  - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 120000}
+  - wait: {ms: 5000}
+  - mongod: {expectReceived: {match: {command: aggregate, ns: test.shows}, count: 0}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Index dropped while a retry is scheduled
+  # ---------------------------------------------------------------------------------------------
+
+- id: initial-sync.backoff.drop-during-resync-backoff
+  title: An index dropped during the 30 s resync backoff after a scan error is not synced again
+  source:
+  - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java:1300-1326
+  - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java:592-600
+  - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java:384-396
+  tags: [replication, fault, error, slow, needs-hook]     # logs.expectLine
+  setup:
+    mongot: {flags: ["--internalListAllIndexesForTesting"]}
+    mongod:
+      topology: replicaSet
+      collections:
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", generate: {count: 300, doc: {tag: seed}}}
+  steps:
+      # 286 on a scan getMore requires a resync from scratch after DEFAULT_RESYNC_BACKOFF = 30 s
+      # (as initial-sync.fault.scan-getmore-codes-requiring-resync-286).
+  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, reply: {ok: 0, code: 286, codeName: ChangeStreamHistoryLost, errmsg: "injected"}}}
+  - client: &createMovies
+      stream: m
+      method: manage
+      send: {manageSearchIndex: movies, collectionUUID: "c0ffee00-0000-4000-8000-000000000001", $db: test, userCommand: {createSearchIndexes: movies, indexes: [{name: default, definition: {mappings: {dynamic: true}}}]}}
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: default}]}}
+      # The message embeds the index definition's toString, so only its frame is matched.
+  - logs: {expectLine: {$$partial: {s: INFO, msg: {$$regex: "(?s)^Error while trying to sync .* Retrying in 30 seconds$"}}}}             # ReplicationIndexManager.java:1306-1310
+  - client: &dropMovies
+      stream: m
+      method: manage
+      send: {manageSearchIndex: movies, collectionUUID: "c0ffee00-0000-4000-8000-000000000001", $db: test, userCommand: {dropSearchIndex: movies, name: default}}
+    expect: {reply: {ok: 1}}
+  - mongod: {mark: afterDrop}
+      # The delayed enqueueInitialSync finds the manager SHUT_DOWN and returns (ReplicationIndexManager.java:593-595).
+  - wait: {ms: 35000}
+  - mongod: {expectReceived: {since: afterDrop, match: {command: aggregate, ns: test.movies}, count: 0}}
+
+- id: initial-sync.backoff.drop-during-resumable-backoff
+  title: An index dropped during the 30 s backoff after a retryable scan error is not resumed
+  source:
+  - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java:1328-1352
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/MongoExceptionUtils.java
+  - src/main/java/com/xgen/mongot/util/mongodb/Errors.java
+  tags: [replication, fault, error, slow, needs-hook]     # logs.expectLine
+  setup:
+    mongot: {flags: ["--internalListAllIndexesForTesting"]}
+    mongod:
+      topology: replicaSet
+      collections:
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", generate: {count: 300, doc: {tag: seed}}}
+  steps:
+      # 6 is retryable: RESUMABLE_TRANSIENT, resumed after 30 s (as initial-sync.fault.retryable-codes-resume-6).
+  - mongod: {fault: {match: {command: getMore, ns: test.movies}, times: 1, reply: {ok: 0, code: 6, codeName: HostUnreachable, errmsg: "injected"}}}
+  - client: *createMovies
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: default}]}}
+  - logs: {expectLine: {$$partial: {s: INFO, msg: {$$regex: "(?s)^Transient error while trying to sync .* Retrying in 30000 milliseconds$"}}}}             # ReplicationIndexManager.java:1333-1337
+  - client: *dropMovies
+    expect: {reply: {ok: 1}}
+  - mongod: {mark: afterDrop}
+      # resumeResync returns on SHUT_DOWN (ReplicationIndexManager.java:1349-1352).
+  - wait: {ms: 35000}
+  - mongod: {expectReceived: {since: afterDrop, match: {command: aggregate, ns: test.movies}, count: 0}}
+
+- id: steady-state.backoff.drop-during-transient-backoff
+  title: An index dropped during the 30 s steady-state transient backoff does not reopen its change stream
+  source:
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/SteadyStateException.java:166-178
+  - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java:1094-1142
+  - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java:902-905
+  tags: [replication, fault, error, slow, needs-hook]     # logs.expectLine
+  setup:
+    mongot: {flags: ["--internalListAllIndexesForTesting"]}
+    mongod:
+      topology: replicaSet
+      collections:
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, title: "heat"}]}
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+      # BadValue is TRANSIENT (SteadyStateException.java:177); DEFAULT_TRANSIENT_BACKOFF = 30 s
+      # (ReplicationIndexManager.java:81). The trailing exception argument is not a placeholder.
+  - mongod: {fault: {match: {command: getMore, collection: movies}, times: 1, reply: {ok: 0, code: 2, codeName: BadValue, errmsg: "injected"}}}
+  - logs: {expectLine: {$$partial: {s: INFO, msg: "Witnessed transient error. Trying to resume in 30000 milliseconds."}}}             # ReplicationIndexManager.java:1098-1101
+  - client: *dropMovies
+    expect: {reply: {ok: 1}}
+  - mongod: {mark: afterDrop}
+      # resumeSteadyState returns on SHUT_DOWN (ReplicationIndexManager.java:902-905).
+  - wait: {ms: 35000}
+  - mongod: {expectReceived: {since: afterDrop, match: {command: aggregate, ns: test.movies, pipeline0: $changeStream}, count: 0}}
+
+  # ---------------------------------------------------------------------------------------------
+  # Synonym collection scan
+  # ---------------------------------------------------------------------------------------------
+
+- id: steady-state.synonyms.scan-namespace-not-found-ready
+  title: NamespaceNotFound on the synonym scan makes the mapping READY and rescans it
+  source:
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/SynonymSyncException.java:169-172
+  - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymDocumentIndexer.java:159-175
+  - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymMappingManager.java:418-433
+  tags: [replication, fault, needs-hook]     # logs.expectLine
+  setup:
+    mongot: {flags: ["--internalListAllIndexesForTesting"]}
+    mongod:
+      topology: replicaSet
+      collections:
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, title: "car"}, {_id: 2, title: "automobile"}, {_id: 3, title: "bicycle"}]}
+      - {ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000003", docs: [{_id: "s1", mappingType: "equivalent", synonyms: ["car", "automobile"]}]}
+  steps:
+  - mongod: {fault: {match: {command: find, ns: test.synonyms}, times: 1, reply: {ok: 0, code: 26, codeName: NamespaceNotFound, errmsg: "injected"}}}
+  - client: &createSyn
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: movies
+        collectionUUID: "c0ffee00-0000-4000-8000-000000000001"
+        $db: test
+        userCommand: {createSearchIndexes: movies, indexes: [{name: default, definition: {mappings: {dynamic: true}, synonyms: [{name: syn, analyzer: lucene.standard, source: {collection: synonyms}}]}}]}
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: default}]}}
+      # Code 26 is DROPPED (SynonymSyncException.java:169-172): the registry is cleared, the
+      # mapping is READY, and with no high-water mark the collection is scanned again.
+  - logs: {expectLine: {$$partial: {s: INFO, msg: "synonym mapping completed exceptionally with DROPPED type exception"}}}             # SynonymDocumentIndexer.java:160-161
+  - wait:
+      until:
+        client: {stream: m, method: manage, send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {$listSearchIndexes: {name: default}}}}
+        expect:
+          reply:
+            $$partial:
+              cursor:
+                $$partial:
+                  firstBatch:
+                  - $$partial:
+                      synonymMappingStatus: READY
+                      synonymMappingStatusDetail: [{status: READY, queryable: true}]
+      timeoutMs: 60000
+  - wait:
+      until: &carExpands
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "car", path: title, synonyms: syn}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: double}}, {_id: 2, $searchScore: {$$type: double}}]}}}}}}
+      timeoutMs: 60000
+
+- id: steady-state.synonyms.scan-unknown-code-logged
+  title: An unlisted error code on the synonym scan is logged and retried after 30 s
+  source:
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/SynonymSyncException.java:177-185
+  - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymMappingManager.java:440-444
+  tags: [replication, fault, slow, needs-hook]     # logs.expectLine
+  setup:
+    mongot: {flags: ["--internalListAllIndexesForTesting"]}
+    mongod:
+      topology: replicaSet
+      collections:
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, title: "car"}, {_id: 2, title: "automobile"}, {_id: 3, title: "bicycle"}]}
+      - {ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000003", docs: [{_id: "s1", mappingType: "equivalent", synonyms: ["car", "automobile"]}]}
+  steps:
+  - mongod: {fault: {match: {command: find, ns: test.synonyms}, times: 1, reply: {ok: 0, code: 2, codeName: BadValue, errmsg: "injected"}}}
+  - client: *createSyn
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: default}]}}
+  - logs: {expectLine: {$$partial: {s: WARN, msg: "unknown exception from mongo client"}}}             # SynonymSyncException.java:181-184
+      # TRANSIENT: the scan is enqueued again after the 30 s transient backoff.
+  - wait:
+      until: *carExpands
+      timeoutMs: 90000
+
+- id: steady-state.synonyms.scan-transient-backoff-then-drop
+  title: An index dropped during the synonym scan's 30 s backoff sends no further synonym scan
+  source:
+  - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymMappingManager.java:203-206
+  - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymMappingManager.java:440-444
+  - src/main/java/com/xgen/mongot/replication/mongodb/ReplicationIndexManager.java:384-396
+  tags: [replication, fault, slow, needs-hook]     # logs.expectLine
+  setup:
+    mongot: {flags: ["--internalListAllIndexesForTesting"]}
+    mongod:
+      topology: replicaSet
+      collections:
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, title: "car"}]}
+      - {ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000003", docs: [{_id: "s1", mappingType: "equivalent", synonyms: ["car", "automobile"]}]}
+  steps:
+  - mongod: {fault: {match: {command: find, ns: test.synonyms}, times: 1, reply: {ok: 0, code: 2, codeName: BadValue, errmsg: "injected"}}}
+  - client: *createSyn
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: default}]}}
+  - logs: {expectLine: {$$partial: {s: WARN, msg: "unknown exception from mongo client"}}}
+  - client: *dropMovies
+    expect: {reply: {ok: 1}}
+  - mongod: {mark: afterDrop}
+      # The scheduled enqueueCollectionScan finds the mapping terminated and returns
+      # (SynonymMappingManager.java:203-206).
+  - wait: {ms: 35000}
+  - mongod: {expectReceived: {since: afterDrop, match: {command: find, ns: test.synonyms}, count: 0}}
+
+- id: steady-state.synonyms.scan-find-getmore
+  title: A synonym collection larger than the first find batch is read to the end with getMore
+  source:
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/FindCommandCollectionScanMongoClient.java:74-78
+  - src/main/java/com/xgen/mongot/replication/mongodb/synonyms/SynonymSyncMongoClient.java
+  tags: [replication]
+  setup:
+    mongod:
+      topology: replicaSet
+      collections:
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, title: "boat"}, {_id: 2, title: "ship"}, {_id: 3, title: "car"}]}
+      - {ns: test.synonyms, uuid: "c0ffee00-0000-4000-8000-000000000003", generate: {count: 104, doc: {mappingType: "equivalent", synonyms: ["car", "automobile"]}}}
+  steps:
+      # The synonym find sets no batchSize, so mongod returns 101 documents first. The document
+      # inserted last comes last in natural order and is only reached by a getMore.
+  - mongod: {insert: {ns: test.synonyms, docs: [{_id: 105, mappingType: "equivalent", synonyms: ["boat", "ship"]}]}}
+  - client: *createSyn
+    expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: default}]}}
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "boat", path: title, synonyms: syn}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: double}}, {_id: 2, $searchScore: {$$type: double}}]}}}}}}
+      timeoutMs: 120000
+
+  # ---------------------------------------------------------------------------------------------
+  # Update descriptions with array paths
+  # ---------------------------------------------------------------------------------------------
+
+- id: steady-state.update.array-element-path-reduced
+  title: An update of one array element is applied when the array field is indexed
+  source:
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreams.java:34-80
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreams.java:124-144
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/ChangeStreamDocumentUtils.java:572-578
+  tags: [replication]
+  setup:
+    mongot: {flags: ["--internalListAllIndexesForTesting"]}
+    mongod:
+      topology: replicaSet
+      collections:
+      - {ns: test.movies, uuid: "c0ffee00-0000-4000-8000-000000000001", docs: [{_id: 1, tags: ["old", "older"]}, {_id: 2, tags: ["other"]}]}
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: false, fields: {tags: {type: string}}}}}
+  steps:
+      # updatedFields holds "tags.1". filterFieldPath cuts the path before the first all-digit
+      # element, so "tags" is checked, which is indexed, and the update is applied
+      # (ChangeStreams.java:139-144).
+  - mongod: {update: {ns: test.movies, filter: {_id: 1}, update: {$set: {"tags.1": "new"}}}}
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "new", path: tags}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {nextBatch: [{_id: 1, $searchScore: {$$type: double}}]}}}}}
+      timeoutMs: 30000
+      # The whole document was re-indexed, so the replaced element is gone.
+  - client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "older", path: tags}}}}
+    expect: {reply: {$$partial: {cursor: {$$partial: {nextBatch: []}}}}}

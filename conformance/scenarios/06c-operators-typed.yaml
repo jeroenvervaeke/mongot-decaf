@@ -1,0 +1,1989 @@
+# Generated from source reading; every expectation cites the code that defines it.
+area: operators
+description: "Typed-value operators: equals, in, range, exists, near, and score options."
+scenarios:
+  - id: operators.equals.boolean-true
+    title: "equals true matches documents with a true value, also inside arrays"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: []
+    setup: &typed
+      mongod:
+        collections:
+          - ns: test.typed
+            uuid: "06000000-0000-4000-8000-000000000004"
+            docs:
+              - {"_id": 1, "n": 1, "n64": 1, "nd": 1, "ni": 1, "s": "alpha", "tag": "Red", "tagl": "Red", "b": true, "d": {"$date": "2020-01-01T00:00:00Z"}, "o": {"$oid": "000000000000000000000001"}, "u": {"$uuid": "00000000-0000-4000-8000-000000000001"}}
+              - {"_id": 2, "n": {"$numberLong": "2"}, "n64": 2.7, "nd": 1.0, "ni": 1.0, "s": "beta", "tag": "red", "tagl": "red", "b": false, "d": {"$date": "2021-06-15T12:00:00Z"}, "o": {"$oid": "000000000000000000000002"}, "u": {"$uuid": "00000000-0000-4000-8000-000000000002"}}
+              - {"_id": 3, "n": 2.5, "n64": -3, "s": "gamma delta", "tag": "Blue", "tagl": "Blue", "b": true, "d": {"$date": "2022-12-31T23:59:59.999Z"}, "o": {"$oid": "000000000000000000000003"}, "u": {"$uuid": "00000000-0000-4000-8000-000000000003"}, "nul": null}
+              - {"_id": 4, "n": [10, 20], "tag": ["red", "green"], "tagl": ["red", "green"], "b": [true, false], "arr": []}
+              - {"_id": 5, "n": -1500.0, "nested": {"x": 1, "y": "deep"}, "nul": null}
+              - {"_id": 6, "n": 0, "s": "", "emptyDoc": {}}
+              - {"_id": 7, "n": "3"}
+              - {"_id": 8}
+      indexes:
+        - ns: test.typed
+          name: default
+          type: search
+          definition: {"mappings": {"dynamic": true, "fields": {"tag": {"type": "token"}, "tagl": {"type": "token", "normalizer": "lowercase"}, "n64": {"type": "number", "representation": "int64"}, "nd": {"type": "number", "indexIntegers": false}, "ni": {"type": "number", "indexDoubles": false}}}}
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "b", "value": true}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 1.0}, {"_id": 3, "$searchScore": 1.0}, {"_id": 4, "$searchScore": 1.0}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java:68
+  - id: operators.equals.boolean-false
+    title: "equals false matches documents with a false value"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "b", "value": false}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 2, "$searchScore": 1.0}, {"_id": 4, "$searchScore": 1.0}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.equals.objectid
+    title: "equals on an ObjectId"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "o", "value": {"$oid": "000000000000000000000001"}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": 1.0}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java:81
+  - id: operators.equals.objectid-no-match
+    title: "equals on an ObjectId that no document has"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "o", "value": {"$oid": "000000000000000000000009"}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.equals.uuid
+    title: "equals on a UUID"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "u", "value": {"$uuid": "00000000-0000-4000-8000-000000000002"}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 2, "$searchScore": 1.0}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java:128
+  - id: operators.equals.date
+    title: "equals on a date"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "d", "value": {"$date": "2020-01-01T00:00:00Z"}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": {"$$golden": true}}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.equals.int32
+    title: "equals with an int32 matches a numerically equal int64 value"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "n", "value": 2}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 2, "$searchScore": {"$$golden": true}}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.equals.double
+    title: "equals with a double"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "n", "value": 2.5}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 3, "$searchScore": {"$$golden": true}}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.equals.int64-array-element
+    title: "equals with an int64 matches an int32 inside an array"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "n", "value": {"$numberLong": "20"}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 4, "$searchScore": {"$$golden": true}}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.equals.zero
+    title: "equals 0 matches an int32 zero"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "n", "value": 0}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 6, "$searchScore": {"$$golden": true}}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.equals.negative-double
+    title: "equals on a negative double"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "n", "value": -1500}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 5, "$searchScore": {"$$golden": true}}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.equals.number-not-string
+    title: "a numeric value does not match a string that looks like a number"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "n", "value": 3}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.equals.int64-representation-truncates
+    title: "an int64 representation stores 2.7 as 2, so equals 2 matches it"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+      - src/main/java/com/xgen/mongot/index/definition/NumericFieldOptions.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "n64", "value": 2}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 2, "$searchScore": {"$$golden": true}}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/document/single/IndexableFieldFactory.java:707
+  - id: operators.equals.index-integers-false
+    title: "indexIntegers false drops integer values, so only the double 1.0 matches"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+      - src/main/java/com/xgen/mongot/index/lucene/document/single/LuceneSearchIndexFieldValueHandler.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "nd", "value": 1}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 2, "$searchScore": {"$$golden": true}}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/document/single/LuceneSearchIndexFieldValueHandler.java:258
+  - id: operators.equals.index-doubles-false
+    title: "indexDoubles false drops double values, so only the int 1 matches"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+      - src/main/java/com/xgen/mongot/index/lucene/document/single/LuceneSearchIndexFieldValueHandler.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "ni", "value": 1}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": {"$$golden": true}}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/document/single/LuceneSearchIndexFieldValueHandler.java:145
+  - id: operators.equals.null
+    title: "equals null matches explicit nulls only"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "nul", "value": null}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": 1.0}, {"_id": 5, "$searchScore": 1.0}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.equals.token
+    title: "equals on a token field is exact and case sensitive"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "tag", "value": "red"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 2, "$searchScore": 1.0}, {"_id": 4, "$searchScore": 1.0}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java:115
+  - id: operators.equals.token-case
+    title: "without a normalizer, a different case does not match"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "tag", "value": "RED"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.equals.token-lowercase-normalizer
+    title: "the lowercase normalizer applies to stored and query values"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "tagl", "value": "RED"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 1.0}, {"_id": 2, "$searchScore": 1.0}, {"_id": 4, "$searchScore": 1.0}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.equals.string-not-token-single-word
+    title: "a one-word string on a field that is not indexed as token matches nothing"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "s", "value": "alpha"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.equals.string-not-token-multi-word
+    title: "a multi-word string on a field that is not indexed as token is a query error"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "s", "value": "gamma delta"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "Path 's' needs to be indexed as token"}  # src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java:122
+  - id: operators.equals.absent-field
+    title: "equals on a path no document has matches nothing"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "nope", "value": true}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.equals.boost
+    title: "a boost multiplies the constant score"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "b", "value": true, "score": {"boost": {"value": 3}}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 3.0}, {"_id": 3, "$searchScore": 3.0}, {"_id": 4, "$searchScore": 3.0}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.equals.constant
+    title: "a constant score on equals"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "b", "value": true, "score": {"constant": {"value": 0.5}}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 0.5}, {"_id": 3, "$searchScore": 0.5}, {"_id": 4, "$searchScore": 0.5}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.equals.missing-value
+    title: "equals without value is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "a"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"equals.value\" is required"}
+  - id: operators.equals.missing-path
+    title: "equals without path is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"value": true}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"equals.path\" is required"}
+  - id: operators.equals.missing-all
+    title: "path is checked before value"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"equals.path\" is required"}
+  - id: operators.equals.path-array
+    title: "equals accepts exactly one path string"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": ["a", "b"], "value": false}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"equals.path\" must be a string"}
+  - id: operators.equals.boolean-array
+    title: "equals does not accept an array of boolean values"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "a", "value": [true, false]}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"equals.value\" must be a boolean, objectId, number, string, date, uuid, or null"}  # src/main/java/com/xgen/mongot/index/query/operators/value/Value.java:56
+  - id: operators.equals.objectid-array
+    title: "equals does not accept an array of objectid values"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "a", "value": [{"$oid": "000000000000000000000001"}, {"$oid": "000000000000000000000002"}]}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"equals.value\" must be a boolean, objectId, number, string, date, uuid, or null"}  # src/main/java/com/xgen/mongot/index/query/operators/value/Value.java:56
+  - id: operators.equals.date-array
+    title: "equals does not accept an array of date values"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "a", "value": [{"$date": "2020-01-01T00:00:00Z"}, {"$date": "2021-06-15T12:00:00Z"}]}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"equals.value\" must be a boolean, objectId, number, string, date, uuid, or null"}  # src/main/java/com/xgen/mongot/index/query/operators/value/Value.java:56
+  - id: operators.equals.number-array
+    title: "equals does not accept an array of number values"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "a", "value": [1, 2, 3]}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"equals.value\" must be a boolean, objectId, number, string, date, uuid, or null"}  # src/main/java/com/xgen/mongot/index/query/operators/value/Value.java:56
+  - id: operators.equals.uuid-array
+    title: "equals does not accept an array of uuid values"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "a", "value": [{"$uuid": "00000000-0000-4000-8000-000000000001"}, {"$uuid": "00000000-0000-4000-8000-000000000002"}]}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"equals.value\" must be a boolean, objectId, number, string, date, uuid, or null"}  # src/main/java/com/xgen/mongot/index/query/operators/value/Value.java:56
+  - id: operators.equals.null-array
+    title: "equals does not accept an array of null values"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "a", "value": [null, null]}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"equals.value\" must be a boolean, objectId, number, string, date, uuid, or null"}  # src/main/java/com/xgen/mongot/index/query/operators/value/Value.java:56
+  - id: operators.equals.document-value
+    title: "equals does not accept a document value"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "a", "value": {"x": 1}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"equals.value\" must be a boolean, objectId, number, string, date, uuid, or null"}
+  - id: operators.equals.binary-not-uuid
+    title: "a binary value must be UUID subtype 4"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "u", "value": {"$binary": {"base64": "AAAAAAAAQACAAAAAAAAAAQ==", "subType": "00"}}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"equals.value\" binary value must be UUID subtype 4"}  # src/main/java/com/xgen/mongot/index/query/operators/value/Value.java:47
+  - id: operators.equals.unknown-field
+    title: "equals rejects unknown fields"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/EqualsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/EqualsQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/Value.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"equals": {"path": "b", "value": true, "query": "x"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"equals\" unrecognized field \"query\". Expected fields are: doesNotAffect, path, score, value"}
+  - id: operators.in.numbers
+    title: "in matches any of the numbers, regardless of int or double type"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"path": "n", "value": [1, 2.5]}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 1.0}, {"_id": 3, "$searchScore": 1.0}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java:92
+  - id: operators.in.number-array-element
+    title: "in matches a value inside an array"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"path": "n", "value": [20, 0]}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 4, "$searchScore": 1.0}, {"_id": 6, "$searchScore": 1.0}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.in.single-number
+    title: "a single value need not be an array"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"path": "n", "value": 10}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 4, "$searchScore": 1.0}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.in.boolean
+    title: "in with booleans"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"path": "b", "value": [false]}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 2, "$searchScore": 1.0}, {"_id": 4, "$searchScore": 1.0}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.in.objectid
+    title: "in with ObjectIds"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"path": "o", "value": [{"$oid": "000000000000000000000001"}, {"$oid": "000000000000000000000003"}]}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 1.0}, {"_id": 3, "$searchScore": 1.0}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.in.date
+    title: "in with dates"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"path": "d", "value": [{"$date": "2020-01-01T00:00:00Z"}, {"$date": "2022-12-31T23:59:59.999Z"}]}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.in.uuid
+    title: "in with UUIDs"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"path": "u", "value": [{"$uuid": "00000000-0000-4000-8000-000000000001"}, {"$uuid": "00000000-0000-4000-8000-000000000002"}]}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.in.token
+    title: "in with strings on a token field"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"path": "tag", "value": ["red", "Blue"]}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 4, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.in.token-normalizer
+    title: "in normalizes strings with the field normalizer"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"path": "tagl", "value": ["RED", "BLUE"]}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 4, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "4"}}}}, "ok": 1}
+  - id: operators.in.string-not-token
+    title: "one-word strings on a field not indexed as token match nothing"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"path": "s", "value": ["alpha", "beta"]}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.in.string-not-token-multi-word
+    title: "a multi-word string on a field not indexed as token is a query error"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"path": "s", "value": ["alpha", "gamma delta"]}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "Path 's' needs to be indexed as token"}  # src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java:243
+  - id: operators.in.multiple-paths
+    title: "in over several paths matches a value in any of them, with one constant score"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"path": ["nd", "ni"], "value": [1]}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 1.0}, {"_id": 2, "$searchScore": 1.0}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.in.mixed-types
+    title: "all values must have the same type"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"path": "a", "value": [1, true, 3]}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"in.value\" must have elements of the same type"}  # src/main/java/com/xgen/mongot/index/query/operators/InOperator.java:35
+  - id: operators.in.null-single
+    title: "a null value is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"path": "a", "value": null}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"in.value\" value type cannot be null"}  # src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java:17
+  - id: operators.in.null-in-array
+    title: "a null inside the array is reported with its index"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"path": "a", "value": [1, null, 3]}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"in.value[1]\" value type cannot be null"}
+  - id: operators.in.null-array
+    title: "an array of nulls is rejected at the first element"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"path": "a", "value": [null, null, null]}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"in.value[0]\" value type cannot be null"}
+  - id: operators.in.empty-array
+    title: "an empty value array is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"path": "a", "value": []}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"in.value\" cannot be empty"}
+  - id: operators.in.binary-not-uuid
+    title: "a binary value must be UUID subtype 4"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"path": "u", "value": [{"$binary": {"base64": "AAAAAAAAQACAAAAAAAAAAQ==", "subType": "00"}}]}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"in.value[0]\" binary value must be UUID subtype 4"}
+  - id: operators.in.missing-value
+    title: "in without value is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"path": "a"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"in.value\" is required"}
+  - id: operators.in.missing-path
+    title: "in without path is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"value": true}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"in.path\" is required"}
+  - id: operators.in.multi-path
+    title: "in rejects a multi path"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"path": {"value": "s", "multi": "m"}, "value": ["x"]}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"in.path\" multi field not permitted for this operator"}  # src/main/java/com/xgen/mongot/index/query/operators/Operators.java:124
+  - id: operators.in.unknown-field
+    title: "in rejects unknown fields"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/InOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/InQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/query/operators/value/NonNullValue.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"in": {"path": "n", "value": [1], "values": [2]}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"in\" unrecognized field \"values\". Expected fields are: doesNotAffect, path, score, value"}
+  - id: operators.range.number-closed
+    title: "gte and lte include both ends and compare numbers across types"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n", "gte": 1, "lte": 2.5}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.range.number-lt-zero
+    title: "lt 0 matches negative values"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n", "lt": 0}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 5, "$searchScore": {"$$golden": true}}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.range.number-gte-zero
+    title: "gte 0 matches zero and positive values, including array elements"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n", "gte": 0}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 4, "$searchScore": {"$$golden": true}}, {"_id": 6, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
+  - id: operators.range.number-lte-zero
+    title: "lte 0 matches zero and negative values"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n", "lte": 0}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 5, "$searchScore": {"$$golden": true}}, {"_id": 6, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.range.number-gt-array
+    title: "an array matches if any element is in range"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n", "gt": 15}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 4, "$searchScore": {"$$golden": true}}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.range.number-lt-excludes-bound
+    title: "lt excludes the bound"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n", "lt": 10}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 5, "$searchScore": {"$$golden": true}}, {"_id": 6, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}
+  - id: operators.range.number-open-interval-empty
+    title: "an open interval with no values in it matches nothing"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n", "gt": 2, "lt": 2.5}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.range.number-mixed-bound-types
+    title: "an int64 lower bound and a double upper bound are both numbers"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n", "gt": {"$numberLong": "1"}, "lte": 2.5}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.range.number-equal-inclusive
+    title: "equal bounds are allowed when both are inclusive"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n", "gte": 0, "lte": 0}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 6, "$searchScore": {"$$golden": true}}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.range.number-null-bound-ignored
+    title: "a null bound counts as absent"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n", "gt": 1, "lt": null}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 4, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.range.int64-truncated
+    title: "with an int64 representation 2.7 was stored as 2, so gt 2 does not match it"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n64", "gt": 2}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.range.int64-gt-1
+    title: "gt 1 on an int64 representation"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n64", "gt": 1}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 2, "$searchScore": {"$$golden": true}}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.range.index-integers-false
+    title: "indexIntegers false: the int 1 is not indexed"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "nd", "gte": 1, "lte": 1}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 2, "$searchScore": {"$$golden": true}}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.range.index-doubles-false
+    title: "indexDoubles false: the double 1.0 is not indexed"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "ni", "gte": 1, "lte": 1}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": {"$$golden": true}}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.range.multiple-paths
+    title: "a path array matches values in any path"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": ["n", "n64"], "gte": -5, "lte": 2}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 6, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "4"}}}}, "ok": 1}
+  - id: operators.range.absent-field
+    title: "a path no document has matches nothing"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "nope", "gte": 0}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.range.date-gte
+    title: "range on dates"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "d", "gte": {"$date": "2021-01-01T00:00:00Z"}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.range.date-lt-exclusive
+    title: "lt on a date excludes the bound"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "d", "lt": {"$date": "2021-06-15T12:00:00Z"}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 1, "$searchScore": {"$$golden": true}}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.range.date-lte-inclusive
+    title: "lte on a date includes the bound"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "d", "lte": {"$date": "2021-06-15T12:00:00Z"}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.range.objectid
+    title: "range on ObjectIds compares bytes"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "o", "gt": {"$oid": "000000000000000000000001"}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.range.objectid-closed-open
+    title: "gte and lt on ObjectIds"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "o", "gte": {"$oid": "000000000000000000000001"}, "lt": {"$oid": "000000000000000000000003"}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.range.uuid
+    title: "range on UUIDs"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "u", "gte": {"$uuid": "00000000-0000-4000-8000-000000000002"}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.range.token-lowercase-range
+    title: "string range on a token field compares bytes, so lowercase values sort after uppercase"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "tag", "gte": "a", "lt": "s"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 4, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.range.token-uppercase-range
+    title: "string range selecting only capitalized values"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "tag", "gte": "A", "lt": "Z"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.range.string-not-token
+    title: "string range on a field not indexed as token is a query error"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "s", "gte": "gamma delta"}}}}
+        # `s` has no token mapping, so the normalizer of StringRangeQueryFactory.java:38 splits the
+        # bound; a bound of two words gives two tokens and the error (AnalyzedText.java:77-80).
+        # A one-word bound gives one token and an empty result.
+        expect:
+          reply: {"ok": 0, "errmsg": "Path 's' needs to be indexed as token"}  # src/main/java/com/xgen/mongot/index/lucene/query/StringRangeQueryFactory.java:76
+
+  - id: operators.range.no-bounds
+    title: "range needs at least one bound"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"range\" must specify at least one of [lt, lte, gt, gte]"}  # src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java:139
+  - id: operators.range.lt-and-lte
+    title: "lt and lte are mutually exclusive"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n", "lt": 13.0, "lte": 14.0}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"range\" at most one of [lt, lte] may be present"}  # src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java:95
+  - id: operators.range.gt-and-gte
+    title: "gt and gte are mutually exclusive"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n", "gt": 13.0, "gte": 14.0}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"range\" at most one of [gt, gte] may be present"}  # src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java:94
+  - id: operators.range.all-four
+    title: "with all four bounds the lower pair is reported first"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n", "gt": 1, "gte": 1, "lt": 2, "lte": 2}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"range\" at most one of [gt, gte] may be present"}
+  - id: operators.range.gt-greater-than-lt
+    title: "the lower bound must not exceed the upper bound"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n", "lt": 13.0, "gt": 14.0}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"range\" gt/gte must not be greater than lt/lte"}  # src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java:40
+  - id: operators.range.equal-exclusive
+    title: "equal bounds must both be inclusive"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n", "lt": 13.0, "gt": 13.0}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"range\" bounds must both be inclusive if they are equal"}  # src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java:49
+  - id: operators.range.equal-half-inclusive
+    title: "equal bounds with one exclusive side are rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n", "gte": 13.0, "lt": 13.0}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"range\" bounds must both be inclusive if they are equal"}
+  - id: operators.range.date-greater-than-date
+    title: "the ordering check applies to dates too"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "d", "gt": {"$date": "2021-06-15T12:00:00Z"}, "lt": {"$date": "2020-01-01T00:00:00Z"}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"range\" gt/gte must not be greater than lt/lte"}
+  - id: operators.range.mixed-types
+    title: "bounds must be of the same type"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n", "gt": 1, "lt": {"$date": "2020-01-01T00:00:00Z"}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"range\" bounds must be of the same type"}  # src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java:143
+  - id: operators.range.boolean-bound
+    title: "boolean bounds are not supported"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "b", "lt": true}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"range\" range operator does not support BOOLEAN point type"}  # src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java:185
+  - id: operators.range.geo-bound
+    title: "GeoJSON bounds are not supported"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n", "lt": {"type": "Point", "coordinates": [10.0, 12.0]}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"range\" range operator does not support GEO point type"}
+  - id: operators.range.array-bound
+    title: "an array bound has an unsupported type"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n", "lt": [1]}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"range.lt\" Type is not supported: ARRAY"}  # src/main/java/com/xgen/mongot/index/query/points/Point.java:73
+  - id: operators.range.binary-bound
+    title: "a binary bound must be a UUID"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "u", "lt": {"$binary": {"base64": "AAAAAAAAQACAAAAAAAAAAQ==", "subType": "00"}}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"range.lt\" must be a UUID"}  # src/main/java/com/xgen/mongot/index/query/points/Point.java:59
+  - id: operators.range.multi-path
+    title: "range rejects a multi path"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": {"value": "n", "multi": "m"}, "lt": {"$date": "2020-01-01T00:00:00Z"}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"range.path\" multi field not permitted for this operator"}
+  - id: operators.range.no-path
+    title: "range without path is rejected after bounds are checked"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"gte": 1}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"range.path\" is required"}
+  - id: operators.range.unknown-field
+    title: "range rejects unknown fields"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/RangeOperator.java
+      - src/main/java/com/xgen/mongot/index/query/operators/bound/RangeBound.java
+      - src/main/java/com/xgen/mongot/index/query/points/Point.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/RangeQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"range": {"path": "n", "gte": 1, "eq": 2}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"range\" unrecognized field \"eq\". Expected fields are: doesNotAffect, gt, gte, lt, lte, path, score"}
+  - id: operators.exists.any-type
+    title: "exists matches every document that has the field, whatever its type"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/ExistsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/ExistsQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "n"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 1.0}, {"_id": 2, "$searchScore": 1.0}, {"_id": 3, "$searchScore": 1.0}, {"_id": 4, "$searchScore": 1.0}, {"_id": 5, "$searchScore": 1.0}, {"_id": 6, "$searchScore": 1.0}, {"_id": 7, "$searchScore": 1.0}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "7"}}}}, "ok": 1}
+  - id: operators.exists.null-value
+    title: "an explicit null counts as present"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/ExistsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/ExistsQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "nul"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 3, "$searchScore": 1.0}, {"_id": 5, "$searchScore": 1.0}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "2"}}}}, "ok": 1}
+  - id: operators.exists.empty-array
+    title: "an empty array counts as present"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/ExistsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/ExistsQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "arr"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 4, "$searchScore": 1.0}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.exists.document
+    title: "a subdocument counts as present"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/ExistsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/ExistsQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "nested"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 5, "$searchScore": 1.0}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.exists.empty-document
+    title: "an empty subdocument counts as present"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/ExistsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/ExistsQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "emptyDoc"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 6, "$searchScore": 1.0}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.exists.dotted-path
+    title: "a dotted path inside a subdocument"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/ExistsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/ExistsQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "nested.x"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [{"_id": 5, "$searchScore": 1.0}], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "1"}}}}, "ok": 1}
+  - id: operators.exists.dotted-path-missing
+    title: "a dotted path that does not exist"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/ExistsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/ExistsQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "nested.z"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.exists.empty-string
+    title: "an empty string counts as present"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/ExistsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/ExistsQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "s"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 1.0}, {"_id": 2, "$searchScore": 1.0}, {"_id": 3, "$searchScore": 1.0}, {"_id": 6, "$searchScore": 1.0}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "4"}}}}, "ok": 1}
+  - id: operators.exists.missing
+    title: "a field no document has"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/ExistsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/ExistsQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "nope"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.exists.max-length
+    title: "a path of exactly 8191 characters is allowed"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/ExistsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/ExistsQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      # IndexWriter.MAX_TERM_LENGTH is 32766, so the limit is 8191 characters.
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/config/LuceneConfig.java:209
+  - id: operators.exists.too-long
+    title: "a path longer than 8191 characters is a query error"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/ExistsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/ExistsQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "Field name length in exists query must not exceed 8191 characters"}  # src/main/java/com/xgen/mongot/index/lucene/query/ExistsQueryFactory.java:57
+  - id: operators.exists.path-array
+    title: "exists accepts exactly one path string"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/ExistsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/ExistsQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": ["foo", "bar"]}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists.path\" must be a string"}
+  - id: operators.exists.multi-path
+    title: "exists does not accept a multi path"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/ExistsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/ExistsQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": {"value": "title", "multi": "my-multi"}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists.path\" must be a string"}
+  - id: operators.exists.missing-path
+    title: "exists without path is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/ExistsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/ExistsQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists.path\" is required"}
+  - id: operators.exists.unknown-field
+    title: "exists rejects unknown fields"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/ExistsOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/ExistsQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "n", "value": true}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists\" unrecognized field \"value\". Expected fields are: path, score"}
+  - id: operators.near.number-origin
+    title: "near on numbers scores single-valued numeric fields; the origin value scores 1"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/NearOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NearQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NumericNearQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"near": {"path": "n", "origin": 2, "pivot": 2}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": 1.0}, {"_id": 3, "$searchScore": {"$$golden": true}}, {"_id": 5, "$searchScore": {"$$golden": true}}, {"_id": 6, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "5"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/NumericNearQueryFactory.java:62
+  - id: operators.near.int64-pivot-below-one
+    title: "for int64-indexed values a pivot below 1 cannot be represented and nothing matches"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/NearOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NearQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NumericNearQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"near": {"path": "n64", "origin": 1, "pivot": 0.5}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/NumericNearQueryFactory.java:52
+  - id: operators.near.int64-origin
+    title: "near on an int64 representation"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/NearOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NearQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NumericNearQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"near": {"path": "n64", "origin": 1, "pivot": 1}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 1.0}, {"_id": 2, "$searchScore": {"$$golden": true}}, {"_id": 3, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.near.date-origin
+    title: "near on dates; the origin date scores 1"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/NearOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NearQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/DateNearQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"near": {"path": "d", "origin": {"$date": "2021-06-15T12:00:00Z"}, "pivot": 86400000}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": 1.0}, {"_id": 3, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/DateNearQueryFactory.java:18
+  - id: operators.near.absent-field
+    title: "near on a path no document has matches nothing"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/NearOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NearQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NumericNearQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"near": {"path": "nope", "origin": 1, "pivot": 1}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": [], "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "0"}}}}, "ok": 1}
+  - id: operators.near.missing-origin
+    title: "near without origin is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/NearOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NearQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NumericNearQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"near": {"path": "n", "pivot": 13}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"near.origin\" is required"}
+  - id: operators.near.missing-pivot
+    title: "near without pivot is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/NearOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NearQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NumericNearQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"near": {"path": "n", "origin": 13}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"near.pivot\" is required"}
+  - id: operators.near.zero-pivot
+    title: "pivot must be positive"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/NearOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NearQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NumericNearQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"near": {"path": "n", "origin": 1, "pivot": 0}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"near.pivot\" must be positive"}
+  - id: operators.near.negative-pivot
+    title: "a negative pivot is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/NearOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NearQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NumericNearQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"near": {"path": "n", "origin": 1, "pivot": -1}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"near.pivot\" must be positive"}
+  - id: operators.near.boolean-origin
+    title: "a boolean origin is not supported"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/NearOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NearQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NumericNearQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"near": {"path": "n", "origin": true, "pivot": 5}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"near.origin\" Unsupported type: BOOLEAN"}  # src/main/java/com/xgen/mongot/index/query/operators/NearOperator.java:41
+  - id: operators.near.string-origin
+    title: "a string origin is not supported"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/NearOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NearQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NumericNearQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"near": {"path": "n", "origin": "here", "pivot": 5}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"near.origin\" Unsupported type: STRING"}
+  - id: operators.near.objectid-origin
+    title: "an ObjectId origin is not supported"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/NearOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NearQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NumericNearQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"near": {"path": "o", "origin": {"$oid": "000000000000000000000001"}, "pivot": 5}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"near.origin\" Unsupported type: OBJECT_ID"}
+  - id: operators.near.array-origin
+    title: "an array origin is not a point"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/NearOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NearQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NumericNearQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"near": {"path": "n", "origin": [1], "pivot": 5}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"near.origin\" Type is not supported: ARRAY"}
+  - id: operators.near.multi-path
+    title: "near rejects a multi path"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/operators/NearOperator.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NearQueryFactory.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/NumericNearQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"near": {"path": {"value": "n", "multi": "m"}, "origin": {"$date": "2020-01-01T00:00:00Z"}, "pivot": 13}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"near.path\" multi field not permitted for this operator"}
+  - id: operators.score.constant
+    title: "a constant score replaces the score"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"constant": {"value": 2.5}}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 2.5}, {"_id": 2, "$searchScore": 2.5}, {"_id": 3, "$searchScore": 2.5}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.score.constant-zero
+    title: "a constant score of 0 is allowed"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"constant": {"value": 0}}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 0.0}, {"_id": 2, "$searchScore": 0.0}, {"_id": 3, "$searchScore": 0.0}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.score.boost-value
+    title: "a value boost multiplies the score"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"boost": {"value": 3}}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 3.0}, {"_id": 2, "$searchScore": 3.0}, {"_id": 3, "$searchScore": 3.0}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.score.boost-value-fraction
+    title: "a boost below 1 lowers the score"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"boost": {"value": 0.5}}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 0.5}, {"_id": 2, "$searchScore": 0.5}, {"_id": 3, "$searchScore": 0.5}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.score.boost-path
+    title: "a path boost multiplies the score by the field value"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"boost": {"path": "n"}}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 1.0}, {"_id": 2, "$searchScore": 2.0}, {"_id": 3, "$searchScore": 2.5}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java:49
+  - id: operators.score.function-path
+    title: "a path expression scores with the field value"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"function": {"path": "n"}}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 1.0}, {"_id": 2, "$searchScore": 2.0}, {"_id": 3, "$searchScore": 2.5}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.score.function-path-undefined
+    title: "a path expression uses undefined when the field is missing"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"function": {"path": {"value": "year", "undefined": 7}}}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 7.0}, {"_id": 2, "$searchScore": 7.0}, {"_id": 3, "$searchScore": 7.0}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.score.function-constant
+    title: "a constant expression"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"function": {"constant": 3.5}}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 3.5}, {"_id": 2, "$searchScore": 3.5}, {"_id": 3, "$searchScore": 3.5}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.score.function-add
+    title: "add sums its arguments"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"function": {"add": [{"constant": 1}, {"path": "n"}]}}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 2.0}, {"_id": 2, "$searchScore": 3.0}, {"_id": 3, "$searchScore": 3.5}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.score.function-multiply-relevance
+    title: "multiply with the relevance score"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"function": {"multiply": [{"score": "relevance"}, {"constant": 4}]}}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 4.0}, {"_id": 2, "$searchScore": 4.0}, {"_id": 3, "$searchScore": 4.0}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.score.function-log
+    title: "log is base 10"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"function": {"log": {"constant": 100}}}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 2.0}, {"_id": 2, "$searchScore": 2.0}, {"_id": 3, "$searchScore": 2.0}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}  # src/main/java/com/xgen/mongot/index/lucene/query/values/LogValuesSource.java:36
+  - id: operators.score.function-log1p
+    title: "log1p is log10(1 + x)"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: []
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"function": {"log1p": {"constant": 9}}}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": 1.0}, {"_id": 2, "$searchScore": 1.0}, {"_id": 3, "$searchScore": 1.0}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.score.function-gauss
+    title: "gauss decays with distance from origin; the origin itself scores 1"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [golden]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"function": {"gauss": {"path": {"value": "n"}, "origin": 2, "scale": 1}}}}}}}
+        expect:
+          reply: {"cursor": {"id": {"$numberLong": "0"}, "nextBatch": {"$$unordered": [{"_id": 1, "$searchScore": {"$$golden": true}}, {"_id": 2, "$searchScore": 1.0}, {"_id": 3, "$searchScore": {"$$golden": true}}]}, "ns": "test.typed"}, "vars": {"SEARCH_META": {"count": {"lowerBound": {"$numberLong": "3"}}}}, "ok": 1}
+  - id: operators.score.function-path-not-numeric
+    title: "a path expression needs a numeric mapping"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"function": {"path": "tag"}}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": 'path expression for function score requires path "tag" to be indexed as numeric'}  # src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java:128
+  - id: operators.score.empty
+    title: "score needs exactly one type"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists.score\" one of [boost, constant, function] must be present"}  # src/main/java/com/xgen/mongot/index/query/scores/Score.java:76
+  - id: operators.score.two-types
+    title: "score accepts only one type"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"boost": {"value": 2}, "constant": {"value": 1}}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists.score\" only one of [boost, constant, function] may be present"}
+  - id: operators.score.embedded-outside-embedded
+    title: "embedded scores are only accepted on embedded operators"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"embedded": {"aggregate": "sum"}}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists.score\" one of [boost, constant, function] must be present"}
+  - id: operators.score.unknown-field
+    title: "score rejects unknown fields after a valid type"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"boost": {"value": 2}, "extra": 1}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists.score\" unrecognized field \"extra\". Expected fields are: boost, constant, function"}
+  - id: operators.score.boost-empty
+    title: "boost needs value or path"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"boost": {}}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists.score.boost\" one of [value, path] must be present"}
+  - id: operators.score.boost-value-and-path
+    title: "boost value and path are exclusive"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"boost": {"value": 2, "path": "n"}}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists.score.boost\" only one of [value, path] may be present"}
+  - id: operators.score.boost-value-and-undefined
+    title: "undefined only goes with a path boost"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"boost": {"value": 2, "undefined": 1}}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists.score.boost\" \"undefined\" cannot be present when \"value\" is present"}  # src/main/java/com/xgen/mongot/index/query/scores/Score.java:131
+  - id: operators.score.boost-zero
+    title: "a boost value must be positive"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"boost": {"value": 0}}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists.score.boost.value\" must be positive"}
+  - id: operators.score.boost-negative
+    title: "a negative boost value is rejected"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"boost": {"value": -1}}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists.score.boost.value\" must be positive"}
+  - id: operators.score.constant-negative
+    title: "a constant score cannot be negative"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"constant": {"value": -1}}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists.score.constant.value\" cannot be negative"}
+  - id: operators.score.constant-missing-value
+    title: "a constant score needs a value"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"constant": {}}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists.score.constant.value\" is required"}
+  - id: operators.score.function-empty
+    title: "a function needs exactly one expression"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"function": {}}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists.score.function\" one of [add, constant, gauss, log, log1p, multiply, path, score] must be present"}
+  - id: operators.score.function-add-one-arg
+    title: "add needs at least two arguments"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"function": {"add": [{"constant": 1}]}}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists.score.function.add\" add expression must have at least two arguments"}
+  - id: operators.score.function-multiply-one-arg
+    title: "multiply needs at least two arguments"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"function": {"multiply": [{"constant": 1}]}}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists.score.function.multiply\" multiply expression must have at least two arguments"}
+  - id: operators.score.function-score-not-relevance
+    title: "the score expression only accepts relevance"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"function": {"score": "x"}}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists.score.function.score\" score field must have value \"relevance\""}
+  - id: operators.score.function-gauss-zero-scale
+    title: "gauss scale must be nonzero"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"function": {"gauss": {"path": "n", "origin": 0, "scale": 0}}}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists.score.function.gauss.scale\" must be nonzero"}
+  - id: operators.score.function-gauss-decay-one
+    title: "gauss decay must be strictly between 0 and 1"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"function": {"gauss": {"path": "n", "origin": 0, "scale": 1, "decay": 1}}}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists.score.function.gauss.decay\" must be between 0 and 1 (exclusive)"}
+  - id: operators.score.function-gauss-missing-origin
+    title: "gauss needs an origin"
+    source:
+      - src/main/java/com/xgen/mongot/index/query/scores/Score.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneQueryScorer.java
+      - src/main/java/com/xgen/mongot/index/lucene/query/LuceneFunctionScoreQueryFactory.java
+    tags: [error]
+    setup: *typed
+    steps:
+      - client: {stream: s1, method: search, send: {"search": "typed", "$db": "test", "collectionUUID": {"$uuid": "06000000-0000-4000-8000-000000000004"}, "query": {"exists": {"path": "d", "score": {"function": {"gauss": {"path": "n", "scale": 1}}}}}}}
+        expect:
+          reply: {"ok": 0, "errmsg": "\"exists.score.function.gauss.origin\" is required"}

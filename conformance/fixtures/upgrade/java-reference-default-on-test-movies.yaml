@@ -1,0 +1,14 @@
+# Fixture for process.upgrade.java-data-volume. `runner fixture upgrade/java-reference-default-on-test-movies
+# --image <reference Java image>` runs this, stops mongot, and packs the data volume plus an export of
+# __mdb_internal_search into java-reference-default-on-test-movies.tar.zst next to this file.
+producedBy: "mongodb/mongodb-community-search@sha256:4eab2db5e2516124ca1a0d7cd28cc7061ac331e05f352a9e99f943c0baba8812"          # written by `runner fixture`: image name and digest
+setup:
+  mongod:
+    collections:
+    - ns: test.movies
+      uuid: "c0ffee00-0000-4000-8000-000000000001"
+      docs: [{_id: 1, title: "Heat"}, {_id: 2, title: "Ronin"}]
+  indexes:
+  - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+steps:
+- wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 120000}

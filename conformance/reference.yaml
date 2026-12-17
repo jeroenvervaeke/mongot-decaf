@@ -1,0 +1,31 @@
+# The images the conformance suite and the benchmarks compare against. Update all fields together,
+# then run the stability gate again (chapter 17).
+mongot:
+  sourceRepo: https://github.com/mongodb/mongot
+  # Tag v1.80.0. The amd64 image's VERSION.txt and `mongot --version` say 1.80.0, and its
+  # build-data.properties has build.label=1.80.0 and build.timestamp=1797011768
+  # (2026-12-11 17:56:08 UTC), 24 minutes after this commit (2026-12-11 17:31:53 UTC).
+  commit: f3e432cbea951648ffe5b81a60a9c0ede42ed3ea
+  officialImage:
+    name: mongodb/mongodb-community-search
+    tag: latest
+    digests:
+      linux/amd64: sha256:4eab2db5e2516124ca1a0d7cd28cc7061ac331e05f352a9e99f943c0baba8812   # created 2026-11-20
+      linux/arm64: sha256:5d900df73573b6117450762860b7c47f615e550bceda3d39271282e56752a0fc
+  patchedImage:
+    # Built by `runner build-reference`: check out `commit`, apply patches/test-overrides.patch,
+    # build `//:mongot_community__non_stamped_deploy.jar`, and copy the classes of the patched
+    # sources into officialImage's /mongot-on-prem/bin/mongot_community_deploy.jar, in an image
+    # FROM officialImage with the label below. The public checkout cannot build the stamped jar
+    # (its rule needs //scripts/deploy, which the checkout lacks), and this way everything but
+    # the patched classes stays the official image's own.
+    label: conformance.test-overrides=1
+mongod:
+  image: mongodb/mongodb-community-server
+  # community-quick-start/docker-compose.yml at `commit` uses `latest`, which is 9.0.9, also the
+  # current release. 8.0.40 is the newest release of the previous major, so the suite covers two
+  # server versions.
+  versions: ["9.0.9", "8.0.40"]
+  digests:
+    "9.0.9": sha256:03b6ee956c1b6798d9191ee510dfab23d9af54d7faf57ffd6e0e122500cf0576     # tag latest
+    "8.0.40": sha256:f94243bb03a0e97ad5ebe0c6ca87a1332b87dfc22aa805d75ece1e18f86db32a    # tag 8.0.40-ubuntu2204

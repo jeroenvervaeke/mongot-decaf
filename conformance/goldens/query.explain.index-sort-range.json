@@ -1,0 +1,41 @@
+{
+  "steps": {
+    "0": {
+      "reply.explain.query.args.query": [
+        {
+          "type": "IndexSortSortedNumericDocValuesRangeQuery",
+          "args": {
+            "path": "d"
+          }
+        },
+        {
+          "type": "IndexOrDocValuesQuery",
+          "args": {
+            "query": [
+              {
+                "type": "PointRangeQuery",
+                "args": {
+                  "path": "d",
+                  "gte": {
+                    "$date": {
+                      "$numberLong": "1600000000000"
+                    }
+                  },
+                  "lte": {
+                    "$date": {
+                      "$numberLong": "1699999999999"
+                    }
+                  }
+                }
+              },
+              {
+                "type": "SortedNumericDocValuesRangeQuery",
+                "args": {}
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

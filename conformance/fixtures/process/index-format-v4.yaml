@@ -1,0 +1,15 @@
+# Fixture for process.datadir.unsupported-format-version-rebuilds: index "default" on
+# test.movies journaled with index format version 4. IndexFormatVersion.java: CURRENT is 6 and
+# MIN_SUPPORTED_VERSION is 5.
+producedBy: "mongodb/mongodb-community-search@sha256:4eab2db5e2516124ca1a0d7cd28cc7061ac331e05f352a9e99f943c0baba8812"          # written by `runner fixture`: image name and digest
+setup:
+  mongod:
+    collections:
+    - ns: test.movies
+      uuid: "c0ffee00-0000-4000-8000-000000000001"
+      docs: [{_id: 1, title: "Heat"}]
+  indexes:
+  - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: true}}}
+steps:
+- mongot: stop
+- files: {patchJson: {path: "<dataDir>/configJournal.json", set: {"indexes.0.generation.formatVersion": 4}}}
