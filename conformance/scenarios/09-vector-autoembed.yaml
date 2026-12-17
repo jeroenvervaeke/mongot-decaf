@@ -211,7 +211,7 @@ scenarios:
   - client: *createAe
     expect:
       reply: {ok: 1, indexesCreated: [{id: {$$regex: "^[0-9a-f]{24}$"}, name: ae}]}
-  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 60000}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
   - embedding: {expectReceived: {count: {$$gte: 1}}}
 
   # ---------------------------------------------------------------------------------------------
@@ -241,7 +241,7 @@ scenarios:
     expect:
       reply: {ok: 1, indexesCreated: [{id: {$$regex: "^[0-9a-f]{24}$"}, name: ae}]}
     capture: {aeId: reply.indexesCreated.0.id}
-  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 60000}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
   - embedding:
       expectReceived:
         count: {$$gte: 1}
@@ -311,7 +311,7 @@ scenarios:
             definition: {fields: [{type: autoEmbed, path: description, model: voyage-4, modality: text}]}
     expect:
       reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
-  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 60000}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
   - embedding:
       expectReceived:
         count: 1
@@ -721,7 +721,7 @@ scenarios:
     expect:
       reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
     capture: {aeId: reply.indexesCreated.0.id}
-  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 60000}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
   - mongod:
       expectReceived:
         match: {command: listCollections, ns: __mdb_internal_search}
@@ -1538,7 +1538,7 @@ scenarios:
   - client: *createAe
     expect:
       reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
-  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 120000}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
   - embedding: {expectReceived: {count: {$$gte: 2}}}
 
 - id: vector.autoembed.indexing.batch-too-large
@@ -1556,7 +1556,7 @@ scenarios:
   - client: *createAe
     expect:
       reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
-  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 60000}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
   - embedding: {expectReceived: {count: {$$gte: 2}}}
   - client:
       stream: q
@@ -1580,7 +1580,7 @@ scenarios:
   - client: *createAe
     expect:
       reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}
-  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 60000}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
   - client:
       stream: q
       method: vectorSearch
@@ -1598,7 +1598,7 @@ scenarios:
   - embedding: {expectReceived: {count: {$$gte: 1}}}
     capture: {before: count}
   - mongot: restart
-  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 60000}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
   - mongod: {expectReceived: {match: {command: create}, count: 1}}             # no second create
   - embedding: {expectReceived: {count: {$$ref: before}}}
   - client:

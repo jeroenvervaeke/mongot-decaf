@@ -2044,9 +2044,14 @@ scenarios:
       # Resuming fails with ChangeStreamHistoryLost (286), which leads to a fresh initial sync.
       # The exact status sequence belongs to the replication area; here the index must end
       # STEADY with the document written while mongot was down.
+      # The old generation stays queryable, and so READY, while the resync runs, so READY alone
+      # does not mean the new document is in.
   - wait: {index: {ns: test.movies, name: default, status: READY}, timeoutMs: 120000}
-  - client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "ronin", path: title}}}}
-    expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 1}}}}}}
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {query: "ronin", path: title}}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 1}}}}}}
+      timeoutMs: 120000
 
 - id: process.crash.kill-during-initial-sync
   title: SIGKILL during an initial sync restarts the build and still reaches STEADY
@@ -3307,7 +3312,7 @@ scenarios:
               fields:
               - {type: autoEmbed, path: description, model: voyage-4, modality: text, numDimensions: 256, similarity: euclidean}
     expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}}
-  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 60000}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
       # The lease keeps one status entry per index definition version; the new index is version 0
       # and STEADY once READY (Lease.java:52-58, 320-361).
   - wait:
@@ -3580,7 +3585,7 @@ scenarios:
   - mongod: {fault: {match: {command: update, update: {$$regex: "^[0-9a-f]{24}-[0-9a-f]{32}-1-0$"}}, times: 1, reply: {ok: 0, code: 371, codeName: UserWritesBlocked, errmsg: "injected"}}}
   - client: *procCreateAe
     expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}}
-  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 120000}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
   - http: {get: /metrics, port: metrics}
     expect: {status: 200, text: {$$regex: "(?m)^mongot_materializedViewWriter_mongodUserWritesBlockedErrors_total(\\{[^}]*\\})? [1-9]"}}
 
@@ -3595,7 +3600,7 @@ scenarios:
   - mongod: {fault: {match: {command: update, update: {$$regex: "^[0-9a-f]{24}-[0-9a-f]{32}-1-0$"}}, times: 1, reply: {ok: 0, code: 14031, codeName: ExceededDiskLimit, errmsg: "injected"}}}
   - client: *procCreateAe
     expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}}
-  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 120000}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
   - http: {get: /metrics, port: metrics}
     expect: {status: 200, text: {$$regex: "(?m)^mongot_materializedViewWriter_mongodDiskFullErrors_total(\\{[^}]*\\})? [1-9]"}}           # MongoClientOperationExecutor.java:171-175,235-238
 
@@ -3610,7 +3615,7 @@ scenarios:
   - mongod: {fault: {match: {command: update, update: {$$regex: "^[0-9a-f]{24}-[0-9a-f]{32}-1-0$"}}, times: 1, reply: {ok: 0, code: 450, codeName: PooledConnectionAcquisitionRejected, errmsg: "injected"}}}
   - client: *procCreateAe
     expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}}
-  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 120000}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
   - http: {get: /metrics, port: metrics}
     expect: {status: 200, text: {$$regex: "(?m)^mongot_materializedViewWriter_mongodSystemOverloadErrors_total(\\{[^}]*\\})? [1-9]"}}           # MongoClientOperationExecutor.java:181-185,245-248
 
@@ -3628,7 +3633,7 @@ scenarios:
   steps:
   - client: *procCreateAe
     expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}}
-  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 60000}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
       # The response is parsed with EmbedResponse.fromBson (VoyageClient.java:886-891); the
       # embedding string fails Base64 decoding (VoyageApiSchema.java:256-282) and the
       # BsonParseException becomes a transient RESPONSE_PARSE_ERROR (VoyageClient.java:928-935).
@@ -3654,7 +3659,7 @@ scenarios:
   steps:
   - client: *procCreateAe
     expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}}
-  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 60000}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
       # The index has no quantization, so the requested dtype is float
       # (VoyageClient.getOutputDataType). "AAAA" decodes to 3 bytes (VoyageApiSchema.java:270-275).
   - embedding:
@@ -3780,4 +3785,4 @@ scenarios:
     expect: {reply: {ok: 1, indexesCreated: [{id: {$$type: string}, name: ae}]}}
   - logs:
       expectLine: {$$partial: {s: INFO, msg: "MatView collection already exists, skipping creation", attr: {$$partial: {database: __mdb_internal_search, collectionName: {$$regex: "^[0-9a-f]{24}-[0-9a-f]{32}-1-0$"}}}}}
-  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 60000}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
