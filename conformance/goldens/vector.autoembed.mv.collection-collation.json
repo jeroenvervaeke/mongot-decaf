@@ -1,0 +1,17 @@
+{
+  "steps": {
+    "2": {
+      "last.collation": {
+        "locale": "en",
+        "caseLevel": false,
+        "strength": {
+          "$numberInt": "2"
+        },
+        "numericOrdering": false,
+        "alternate": "non-ignorable",
+        "normalization": false,
+        "backwards": false
+      }
+    }
+  }
+}

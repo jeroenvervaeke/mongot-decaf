@@ -1,0 +1,21 @@
+{
+  "steps": {
+    "0": {
+      "reply.cursor.nextBatch[_id=1].$searchScore": {
+        "$numberDouble": "1.409880518913269"
+      },
+      "reply.cursor.nextBatch[_id=2].$searchScore": {
+        "$numberDouble": "1.0224542617797852"
+      },
+      "reply.cursor.nextBatch[_id=4].$searchScore": {
+        "$numberDouble": "0.3150668740272522"
+      },
+      "reply.cursor.nextBatch[_id=6].$searchScore": {
+        "$numberDouble": "0.27725890278816223"
+      },
+      "reply.cursor.nextBatch[_id=7].$searchScore": {
+        "$numberDouble": "0.8691869378089905"
+      }
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "steps": {
+    "0": {
+      "reply.cursor.nextBatch.0.$vectorSearchScore": {
+        "$numberDouble": "1.0"
+      },
+      "reply.cursor.nextBatch.1.$vectorSearchScore": {
+        "$numberDouble": "0.9803921580314636"
+      },
+      "reply.cursor.nextBatch.2.$vectorSearchScore": {
+        "$numberDouble": "0.3333333432674408"
+      }
+    }
+  }
+}
