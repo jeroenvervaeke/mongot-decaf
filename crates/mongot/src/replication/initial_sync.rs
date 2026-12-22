@@ -104,7 +104,7 @@ impl<T: Target> Attempt<'_, T> {
         let started = Instant::now();
         let (cursor, first) = manager.member.sync.open(&manager.source.database, command).await?;
         SYNCS.opened_scans.since(started);
-        manager.target.scan_opened();
+        manager.target.scan_opened(&manager.member.sync, self.high_water_mark);
         let unfinished = self.read_scan(cursor, first).await?;
         if !unfinished {
             self.manager.target.scan_finished(&self.scan).await?;
@@ -131,6 +131,9 @@ impl<T: Target> Attempt<'_, T> {
                 previous.clone_from(&batch.token);
             }
             if !cursor.is_open() || Instant::now() >= deadline {
+                if !cursor.is_open() {
+                    self.manager.target.scan_exhausted();
+                }
                 self.index_scanned(batch).await?;
                 return Ok(cursor.is_open());
             }

@@ -7,6 +7,7 @@ pub mod dependencies;
 pub mod lease;
 pub mod partial;
 pub mod query;
+mod scan_read;
 #[cfg(test)]
 pub mod stand_in;
 pub mod view;

@@ -248,7 +248,7 @@ of the server, so the parts that answer commands depend on it and it on the part
   cannot be read, do not open, and `IndexTarget::open` then replaces the store and the index is
   built from mongod.
 - `replication::Target`: what replication writes to: `position()` (the committed one),
-  `apply(changes, position)`, `scan_finished(scan)`, `commit(position)`, `clear(position)`,
+  `apply(changes, position)`, `scan_opened(sync, read_after)`, `scan_exhausted()`, `scan_finished(scan)`, `commit(position)`, `clear(position)`,
   `rebuild(reason)`, `set_status`. An index is one target, `embedding::writer::ViewWriter` is the
   other, so a materialized view is followed by the same state machine as an index.
 - `embedding::views::Views`: one writer per materialized view; `write(entry, embedding)` starts or

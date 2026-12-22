@@ -81,7 +81,7 @@ impl Running {
             status: watch::channel(Detail::new(Status::Steady, None)).0,
             meters: Arc::new(ViewMeters::new("6b43", 0, &name, "vector_search_auto_embedding")),
             name,
-            first_page: false,
+            scan: None,
         };
         Self { mongod, provider, writer }
     }
@@ -170,13 +170,14 @@ async fn the_view_is_read_from_the_last_compared_document_on_the_first_page_of_a
     let mut running = Running::start(100, 50, 1_000_000).await;
     let batch =
         |ids: [i32; 2]| ids.map(|id| Change::Upsert(doc! {"_id": id, "text": format!("text {id}")})).into_iter().collect::<Vec<_>>();
-    let at = |id: i32| Position::InitialSync(bson::Timestamp { time: 1, increment: 0 }, ScanPosition::Id(Bson::Int32(id)));
-    running.writer.scan_opened();
+    let at = |id: i32| Position::InitialSync(READ_AFTER, ScanPosition::Id(Bson::Int32(id)));
+    let sync = running.writer.access.mongod.clone();
+    running.writer.scan_opened(&sync, READ_AFTER);
     running.writer.apply(batch([0, 1]), at(1)).await.unwrap();
-    running.writer.scan_opened();
+    running.writer.scan_opened(&sync, READ_AFTER);
     running.writer.apply(batch([1, 2]), at(2)).await.unwrap();
     running.writer.apply(batch([3, 4]), at(4)).await.unwrap();
-    running.writer.scan_opened();
+    running.writer.scan_opened(&sync, READ_AFTER);
     running.writer.apply(vec![Change::Upsert(doc! {"_id": 4, "text": "text 4"})], at(4)).await.unwrap();
     let range = |find: &Document| {
         let bounds = find.get_document("filter").unwrap().get_array("$and").unwrap();
@@ -202,15 +203,30 @@ async fn the_view_is_read_from_the_last_compared_document_on_the_first_page_of_a
             .iter()
             .all(|find| find.get("sort") == Some(&Bson::from(doc! {"_id": 1})) && find.get("hint") == Some(&Bson::from(doc! {"_id": 1})))
     );
-    assert!(
-        finds.iter().all(|find| find.get_document("readConcern").is_ok_and(|concern| concern.get_str("level").ok() == Some("majority")))
-    );
+    let read_concern = Bson::from(doc! {"level": "majority", "afterClusterTime": READ_AFTER});
+    assert!(finds.iter().all(|find| find.get("readConcern") == Some(&read_concern)));
 }
 
-/// A view document keeps a field that looks like Extended JSON as the user wrote it.
-#[test]
-fn a_view_document_is_read_as_it_is() {
-    let document = doc! {"_id": 1, "n": {"$numberLong": "5"}, "d": {"$date": "not a date"}};
-    let found = by_key(&[RawDocumentBuf::try_from(&document).unwrap()]).unwrap();
-    assert_eq!(found.into_values().collect::<Vec<_>>(), vec![document]);
+/// The window of the last batch of a scan reaches the end of the view, so it also finds what
+/// the collection no longer has after its last document. An empty last batch reads that window
+/// when the scan is finished.
+#[rstest::rstest]
+#[case::with_documents(true)]
+#[case::empty(false)]
+#[tokio::test]
+async fn the_last_batch_of_a_scan_reads_the_view_to_its_end(#[case] has_documents: bool) {
+    let mut running = Running::start(100, 50, 1_000_000).await;
+    let sync = running.writer.access.mongod.clone();
+    running.writer.scan_opened(&sync, READ_AFTER);
+    running.writer.scan_exhausted();
+    if has_documents {
+        let changes = vec![Change::Upsert(doc! {"_id": 1, "text": "text 1"})];
+        running.writer.apply(changes, Position::InitialSync(READ_AFTER, ScanPosition::Id(Bson::Int32(1)))).await.unwrap();
+    }
+    running.writer.scan_finished(&ScanPosition::Id(Bson::Int32(1))).await.unwrap();
+    let finds = running.mongod.finds.lock().unwrap().clone();
+    let to_the_end = doc! {"$expr": {"$gte": ["$_id", {"$literal": Bson::MinKey}]}};
+    assert_eq!(finds.iter().map(|find| find.get_document("filter").unwrap().clone()).collect::<Vec<_>>(), [to_the_end]);
 }
+
+const READ_AFTER: bson::Timestamp = bson::Timestamp { time: 1, increment: 0 };

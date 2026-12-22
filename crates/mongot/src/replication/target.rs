@@ -11,7 +11,7 @@ use tokio::task::block_in_place;
 
 use super::durable::{Position, ScanPosition, Store};
 use super::limits::Wait;
-use super::mongod::Failure;
+use super::mongod::{Failure, Mongod};
 use super::{MANAGER, token_time};
 use crate::embedding::Embedder;
 use crate::engine::{self, Analyzed, Engine};
@@ -46,8 +46,12 @@ pub trait Target: Send {
     /// number of bytes written.
     fn apply(&mut self, changes: Vec<Change>, position: Position) -> impl Future<Output = Result<u64, Failure>> + Send;
 
-    /// Told when a scan cursor opens. Its first batch starts with the last document scanned.
-    fn scan_opened(&mut self) {}
+    /// Told when a scan cursor opens on `sync`, reading the collection after `read_after`. Its
+    /// first batch starts with the last document scanned.
+    fn scan_opened(&mut self, _sync: &Mongod, _read_after: Timestamp) {}
+
+    /// Told before the last batch of a scan cursor is written.
+    fn scan_exhausted(&mut self) {}
 
     /// Told when a scan up to `scan` has read the whole collection.
     fn scan_finished(&mut self, scan: &ScanPosition) -> impl Future<Output = Result<(), Failure>> + Send;

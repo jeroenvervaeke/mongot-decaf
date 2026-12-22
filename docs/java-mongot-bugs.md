@@ -41,6 +41,7 @@ terms:
 | 16 | An initial sync of 100k vectors never completes in a 512 MB container | medium |
 | 17 | Changing an index while its collection scan waits for mongod stops the process | medium |
 | 18 | The `lowerBound` count and the order of ties change from one index build to the next | low |
+| 19 | An auto-embedding index never builds when a source `_id` starts with `$$` | medium |
 
 ## 1. One `createSearchIndexes` keeps the server down
 
@@ -490,6 +491,30 @@ terms:
 - **Suggested fix:** none needed for correctness, since every number is a lower bound. A stable
   number would need a count that does not depend on the segments, for example
   min(total, threshold + 1).
+
+## 19. An auto-embedding index never builds when a source `_id` starts with `$$`
+
+- **Trigger:** an index with `autoEmbed` fields on a collection whose `_id` values include
+  strings that start with `$$`, such as `"$$000100"`.
+- **What happens:** the initial sync of the materialized view fails with "Command execution
+  failed on MongoDB server with error 9 (FailedToParse): ''000100' starts with an invalid
+  character for a user variable name'", logs "Error while trying to sync ... Retrying in 30
+  seconds" and starts again from the beginning. Every attempt fails the same way, so the index
+  never becomes queryable. A string `_id` that starts with a single `$` gives no error, but the
+  window is read wrong: `"$000100"` is read as the field `000100`, which no view document has.
+- **Where:** `replication/mongodb/initialsync/AutoEmbeddingSortedIdCollectionScanner.java` reads
+  the view in pages bounded by the last source `_id` of a batch (lines 784, 786 and 795). The
+  helper `typeUnbracketedRangeFilter` (lines 808 to 817) writes the bound into
+  `{$expr: {<operator>: ["$_id", <bound>]}}` as it is. In an aggregation expression a string that
+  starts with `$` is a field path and one that starts with `$$` is a variable, so the `_id` value
+  is not compared as a value.
+- **How it was confirmed:** the reference image (`mongot-conformance/test-overrides`) with mongod
+  9.0.9 and a 3-member replica set: 2500 documents with `_id` `"$$000000"` to `"$$002499"` and an
+  auto-embedding vector index on `plot`. The view never filled and the log shows the error above
+  on all 10 attempts within 5 minutes. The profile of the same run with `"$000100"`-style ids
+  shows the bare bound: `{$and: [{$expr: {$gte: ["$_id", "$000100"]}}, {$expr: {$lte: ["$_id",
+  "$000100"]}}]}`.
+- **Suggested fix:** write the bound as `{$literal: <bound>}`, as the Rust mongot does.
 
 ## Behaviour worth knowing
 

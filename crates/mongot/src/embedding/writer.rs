@@ -7,44 +7,32 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bson::{Bson, Document, RawDocumentBuf, doc};
-use futures::TryStreamExt;
+use bson::{Bson, Document, Timestamp, doc};
 use tokio::sync::watch;
 use tokio_util::task::TaskTracker;
 
+use bulk::unresolved;
+use embed::Pending;
+
 use super::budget::{self, MemoryBudget};
-use super::bundle::bundles;
 use super::lease::{Lease, Leases};
+use super::scan_read::ScanRead;
 use super::{Embedder, RateLimiter, view};
 use crate::definition::{AutoEmbed, AutoEmbedding, get};
 use crate::engine::id_key;
 use crate::live::Change;
-use crate::metrics::embedding::{Workload, stored};
+use crate::metrics::embedding::Workload;
 use crate::metrics::progress::StreamMeters;
-use crate::metrics::summary;
 use crate::metrics::view::ViewMeters;
 use crate::model::{CatalogEntry, Detail, Status};
 use crate::replication::limits::Wait;
-use crate::replication::mongod::{Cause, Failure, Mongod, RETRYABLE_CODES};
+use crate::replication::mongod::{Cause, Failure, Mongod};
 use crate::replication::{GENERATOR, Position, Rebuild, ScanPosition, Source, Target, first_id, record};
-use crate::store::{DATABASE, MetadataError, Store, Stored};
+use crate::store::{MetadataError, Store, Stored};
 
 const MANAGER: &str = "com.xgen.mongot.replication.mongodb.autoembedding.MaterializedViewManager";
-const WRITE_ATTEMPTS: u32 = 3;
 const RETRY_WAIT: Duration = Duration::from_secs(1);
-const DUPLICATE_KEY: i32 = 11000;
 const MEMORY_BUDGET_EXCEEDED: &str = "Global auto-embedding memory budget exceeded; batch will be retried";
-/// The error codes of mongod that are counted, each with its counter and the reason it gives a
-/// view that cannot be resolved (`MaterializedViewTransientException.Reason`).
-const COUNTED_CODES: [(i32, &str, &str); 6] = [
-    (14031, "mongodDiskFullErrors", "EXCEEDED_DISK_LIMIT"),
-    (371, "mongodUserWritesBlockedErrors", "USER_WRITES_BLOCKED"),
-    (433, "mongodSystemOverloadErrors", "SYSTEM_OVERLOADED"),
-    (449, "mongodSystemOverloadErrors", "SYSTEM_OVERLOADED"),
-    (450, "mongodSystemOverloadErrors", "SYSTEM_OVERLOADED"),
-    (473, "mongodSystemOverloadErrors", "SYSTEM_OVERLOADED"),
-];
-
 /// Where a writer tells about itself: the status and meters of its view, and whether it found
 /// the view's collection and lease, or else why not.
 pub struct Reports {
@@ -87,9 +75,8 @@ pub struct ViewWriter {
     lease: Lease,
     status: watch::Sender<Detail<Status>>,
     meters: Arc<ViewMeters>,
-    /// The next batch is the first of a scan cursor, which starts with the last document the
-    /// view was compared up to.
-    first_page: bool,
+    /// How the view is read while a scan cursor of the source is open.
+    scan: Option<ScanRead>,
 }
 
 impl ViewAccess {
@@ -99,24 +86,6 @@ impl ViewAccess {
         self.mongod.client.database(crate::store::DATABASE).collection::<Document>(name).drop().await?;
         self.leases.delete(name).await
     }
-
-    /// The documents of the view `name` that match `filter`, by the bytes of their `_id`. Read in
-    /// `_id` order with majority read concern, as `getFindCommandClient`.
-    async fn find(&self, name: &str, filter: Document) -> Result<HashMap<Vec<u8>, Document>, Failure> {
-        let options = mongodb::options::CollectionOptions::builder().read_concern(mongodb::options::ReadConcern::majority()).build();
-        let collection = self.mongod.client.database(crate::store::DATABASE).collection_with_options::<RawDocumentBuf>(name, options);
-        let by_id = doc! {"_id": 1};
-        // From their bytes, so that the user values in them stay as they are (`bsonx::FromRaw`).
-        let found = collection.find(filter).sort(by_id.clone()).hint(mongodb::options::Hint::Keys(by_id)).await?;
-        let rows: Vec<RawDocumentBuf> = found.try_collect().await?;
-        by_key(&rows)
-    }
-}
-
-/// Documents by the bytes of their `_id`.
-fn by_key(rows: &[RawDocumentBuf]) -> Result<HashMap<Vec<u8>, Document>, Failure> {
-    let document = |row: &RawDocumentBuf| Document::try_from(row.as_ref()).map_err(|_| Failure::malformed_reply());
-    rows.iter().map(|row| document(row).map(|document| (key(&document), document))).collect()
 }
 
 impl Target for ViewWriter {
@@ -156,15 +125,11 @@ impl Target for ViewWriter {
         let mut deletes = Vec::new();
         let mut stored = match &position {
             // A scan batch moves the scan on, or starts a scan that resumes at its last document.
-            Position::InitialSync(_, ScanPosition::Id(last))
-                if *last != self.scanned() || (self.first_page && first.as_ref() == Some(last)) =>
-            {
-                // The scan reads from the last compared document again, so the first page does too.
-                let after = if std::mem::take(&mut self.first_page) { "$gte" } else { "$gt" };
-                let bound = |operator: &str, id: Bson| doc! {"$expr": {operator: ["$_id", literal(id)]}};
-                let range = doc! {"$and": [bound(after, self.scanned()), bound("$lte", last.clone())]};
+            Position::InitialSync(_, ScanPosition::Id(last)) if self.is_scan_batch(last, first.as_ref()) => {
                 let scanned: Vec<Vec<u8>> = changes.iter().map(changed_key).collect();
-                let mut stored = self.access.find(&self.name, range).await?;
+                let from = self.scanned();
+                let scan = self.scan.as_mut().ok_or_else(|| Failure::Unexpected("a scan batch without a scan".to_owned()))?;
+                let mut stored = scan.next(&self.name, from, Some(last.clone())).await?;
                 // The scan did not find these: the collection no longer has them.
                 stored.retain(|key, view| {
                     let is_kept = scanned.contains(key);
@@ -217,16 +182,22 @@ impl Target for ViewWriter {
         Ok(source_bytes)
     }
 
-    fn scan_opened(&mut self) {
-        self.first_page = true;
+    fn scan_opened(&mut self, sync: &Mongod, read_after: Timestamp) {
+        self.scan = Some(ScanRead::new(sync.clone(), read_after));
     }
 
-    /// Deletes the documents of the view after the last one of the collection.
+    fn scan_exhausted(&mut self) {
+        self.scan.iter_mut().for_each(ScanRead::exhausted);
+    }
+
+    /// Deletes the documents of the view after the last one of the collection, when the last
+    /// batch was empty and so did not read the view to its end.
     async fn scan_finished(&mut self, scan: &ScanPosition) -> Result<(), Failure> {
-        let ScanPosition::Id(last) = scan else {
+        let from = self.scanned();
+        let (ScanPosition::Id(_), Some(read)) = (scan, self.scan.as_mut().filter(|read| read.is_last_page())) else {
             return Ok(());
         };
-        let beyond = self.access.find(&self.name, doc! {"$expr": {"$gt": ["$_id", literal(last.clone())]}}).await?;
+        let beyond = read.next(&self.name, from, None).await?;
         let deletes = beyond.into_values().map(|view| delete(view.get("_id").cloned())).collect();
         self.write("delete", "deletes", deletes).await
     }
@@ -289,7 +260,7 @@ impl ViewWriter {
             crate::warn!(MANAGER, "Failed to resolve the materialized view, will retry", "error" => error);
             tokio::time::sleep(RETRY_WAIT).await;
         };
-        Self { access, requests, definition, name, database: source.database, version, lease, status, meters, first_page: false }
+        Self { access, requests, definition, name, database: source.database, version, lease, status, meters, scan: None }
     }
 
     async fn open_lease(
@@ -309,6 +280,11 @@ impl ViewWriter {
         Ok(stored.map_or(fresh, |lease| lease.for_version(&source.database, version, initial_sync)))
     }
 
+    /// Whether a batch that leads to `last` and starts with `first` comes from the scan.
+    fn is_scan_batch(&self, last: &Bson, first: Option<&Bson>) -> bool {
+        *last != self.scanned() || (self.scan.as_ref().is_some_and(ScanRead::is_first_page) && first == Some(last))
+    }
+
     /// The last `_id` of the running scan; the view is compared with the collection up to here.
     fn scanned(&self) -> Bson {
         match self.lease.position() {
@@ -323,138 +299,6 @@ impl ViewWriter {
         written.map_err(mongodb::error::Error::custom)??;
         self.lease = lease;
         Ok(())
-    }
-
-    /// The statements that replace the view documents of source documents. An embedding that the
-    /// stored view document has of the same text is used again. The documents that want texts
-    /// are embedded in [`bundles`].
-    async fn embed(&self, documents: &[Pending], workload: Workload) -> Result<Vec<Document>, Failure> {
-        let mut slots: Vec<Vec<Slot>> = documents.iter().map(|pending| self.slots(pending)).collect();
-        for bundle in bundles(slots.iter().map(|slots| slots.iter().any(Slot::is_wanted))) {
-            let wanted: Vec<(&AutoEmbed, &str)> = bundle
-                .iter()
-                .filter_map(|&position| slots.get(position))
-                .flatten()
-                .filter(|slot| slot.is_wanted())
-                .map(|slot| (slot.field, slot.text))
-                .collect();
-            let embeddings = self.access.embedder.embed_bundle(wanted, workload).await?;
-            for &position in &bundle {
-                for slot in slots.get_mut(position).into_iter().flatten().filter(|slot| slot.is_wanted()) {
-                    slot.vector = embeddings.get(slot.field, slot.text).cloned();
-                }
-            }
-        }
-        let statement = |(pending, slots): (&Pending, Vec<Slot>)| {
-            let embedded: Vec<(&str, &str, Bson)> =
-                slots.into_iter().filter_map(|slot| Some((slot.field.path.as_str(), slot.text, slot.vector?))).collect();
-            let (document, id) = (&pending.document, pending.document.get("_id"));
-            match pending.set {
-                Some(_) => doc! {"q": {"_id": id}, "u": {"$set": view::partial(document, &self.definition, &embedded)}},
-                None => doc! {"q": {"_id": id}, "u": view::document(document, &self.definition, &embedded), "upsert": true},
-            }
-        };
-        Ok(documents.iter().zip(slots).map(statement).collect())
-    }
-
-    /// The text of each field the write of `pending` embeds, with the embedding that its stored
-    /// view document has of it.
-    fn slots<'a>(&'a self, pending: &'a Pending) -> Vec<Slot<'a>> {
-        let Pending { document, stored, set } = pending;
-        let is_written = |field: &&AutoEmbed| set.as_ref().is_none_or(|paths| paths.contains(&field.path));
-        let slot = |field: &'a AutoEmbed| {
-            let text = text(document, field)?;
-            let path = field.path.as_str();
-            let vector = view::embedding(stored, path).filter(|_| view::stored_hash(stored, path) == Some(&view::text_hash(text)));
-            Some(Slot { field, text, vector: vector.cloned() })
-        };
-        self.definition.fields.iter().filter(is_written).filter_map(slot).collect()
-    }
-
-    /// Runs unordered, majority-acknowledged statements, and those that failed for a moment again.
-    async fn write(&self, command: &str, list: &str, mut statements: Vec<Document>) -> Result<(), Failure> {
-        let mut problem =
-            Cause::own(0, "Failed to write to materialized view due to too many sub-retry attempts, will retry the whole batch.");
-        for _ in 0..WRITE_ATTEMPTS {
-            if statements.is_empty() {
-                return Ok(());
-            }
-            self.access.limiter.acquire().await;
-            let mut body = doc! {command: &self.name};
-            body.insert(list, &statements);
-            body.extend(doc! {"ordered": false, "writeConcern": {"w": "majority"}});
-            record_bulk_write(&statements);
-            let access = self.access.clone();
-            let written = async move { access.mongod.run::<Reply>(DATABASE, body, None).await };
-            let request = self
-                .requests
-                .spawn(stored("materializedViewWriter.materializedViewCollection", "materializedViewBulkWrite", written))
-                .await;
-            match request.unwrap_or_else(|e| Err(Failure::Transient(Cause::own(0, &e.to_string())))) {
-                Ok(reply) => {
-                    let failed = reply.write_errors;
-                    if !failed.is_empty() {
-                        crate::metrics::count("materializedViewWriter.partialBulkWriteErrors", &[]);
-                    }
-                    failed.iter().for_each(|error| count(error.code));
-                    if failed.iter().any(|error| error.code == DUPLICATE_KEY) {
-                        return Err(Failure::Fenced);
-                    }
-                    if let Some(error) = failed.iter().find(|e| !RETRYABLE_CODES.contains(&e.code) && !is_counted(e.code)) {
-                        let problem = format!("Failed to write to materialized view due to non-retryable error: {}", error.errmsg);
-                        return Err(Failure::Rejected(problem));
-                    }
-                    statements = failed.iter().filter_map(|error| statements.get(error.index).cloned()).collect();
-                }
-                Err(Failure::Transient(cause) | Failure::Resync(cause)) => {
-                    count(cause.code);
-                    let retried = RETRYABLE_CODES.contains(&cause.code) && !is_counted(cause.code);
-                    problem = cause;
-                    if !retried {
-                        break;
-                    }
-                    tokio::time::sleep(RETRY_WAIT).await;
-                }
-                Err(other) => return Err(other),
-            }
-        }
-        if statements.is_empty() { Ok(()) } else { Err(Failure::Transient(problem)) }
-    }
-}
-
-#[derive(serde::Deserialize)]
-struct Reply {
-    #[serde(rename = "writeErrors", default)]
-    write_errors: Vec<WriteError>,
-}
-
-#[derive(serde::Deserialize)]
-struct WriteError {
-    index: usize,
-    code: i32,
-    errmsg: String,
-}
-
-fn record_bulk_write(statements: &[Document]) {
-    let bytes = statements.iter().filter_map(|statement| bson::serialize_to_vec(statement).ok()).map(|bytes| bytes.len()).sum::<usize>();
-    let whole = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
-    summary("materializedViewWriter.bulkWriteNumDocs", &[]).record(whole(statements.len()));
-    summary("materializedViewWriter.bulkWritePayloadSize", &[]).record(whole(bytes));
-}
-
-/// Why the view's collection could not be resolved, from the failure `error`.
-fn unresolved(error: &MetadataError) -> &'static str {
-    let reason = COUNTED_CODES.iter().find(|(code, ..)| Some(*code) == error.code()).map(|(.., reason)| *reason);
-    reason.unwrap_or("COLLECTION_RESOLUTION_FAILED")
-}
-
-fn is_counted(code: i32) -> bool {
-    COUNTED_CODES.iter().any(|(counted, ..)| *counted == code)
-}
-
-fn count(code: i32) {
-    if let Some((_, counter, _)) = COUNTED_CODES.iter().find(|(counted, ..)| *counted == code) {
-        crate::metrics::count(&format!("materializedViewWriter.{counter}"), &[]);
     }
 }
 
@@ -472,10 +316,6 @@ fn delete(id: Option<Bson>) -> Document {
     doc! {"q": {"_id": id}, "limit": 1}
 }
 
-fn literal(value: Bson) -> Document {
-    doc! {"$literal": value}
-}
-
 fn key(document: &Document) -> Vec<u8> {
     id_key(document.get("_id").unwrap_or(&Bson::Null))
 }
@@ -487,26 +327,10 @@ fn changed_key(change: &Change) -> Vec<u8> {
     }
 }
 
-/// A source document to write to the view, with the view document stored for it when that was
-/// read, and the embedded paths of a `$set` when the write is one.
-struct Pending {
-    document: Document,
-    stored: Document,
-    set: Option<Vec<String>>,
-}
-
-/// The text of one field of a document, and its embedding once it is known.
-struct Slot<'a> {
-    field: &'a AutoEmbed,
-    text: &'a str,
-    vector: Option<Bson>,
-}
-
-impl Slot<'_> {
-    fn is_wanted(&self) -> bool {
-        self.vector.is_none()
-    }
-}
+#[path = "writer_bulk.rs"]
+mod bulk;
+#[path = "writer_embed.rs"]
+mod embed;
 
 #[cfg(test)]
 #[path = "writer_tests.rs"]
