@@ -54,7 +54,7 @@ impl Hits {
 pub enum Node<'a> {
     Nothing,
     /// Documents that all score the same, with their number if that is known.
-    Same(Vec<u64>, Option<usize>, f32),
+    Same(Arc<Vec<u64>>, Option<usize>, f32),
     /// Documents that all score the same, checked one by one among those asked about.
     Check(Checked<'a>, f32),
     /// Documents with their scores, in document order.

@@ -24,7 +24,7 @@ const LARGE: usize = 50_000;
 /// One node per segment of the index. They share the statistics of the index.
 pub fn plan<'a>(engine: &'a Engine, query: &'a Query, boost: f32) -> Vec<Node<'a>> {
     let parts = engine.parts.iter();
-    let set = |docs: Vec<u64>, known: Option<usize>| Node::Same(docs, known, boost);
+    let set = |docs: Vec<u64>, known: Option<usize>| Node::Same(Arc::new(docs), known, boost);
     match query {
         Query::MatchAll => parts
             .map(|part| {
@@ -155,7 +155,7 @@ fn per_segment<'a>(engine: &Engine, plans: impl Iterator<Item = Vec<Node<'a>>>) 
 
 fn selected_node(selected: Selected<'_>, boost: f32) -> Node<'_> {
     match selected {
-        Selected::Same(docs, count) => Node::Same(docs, count, boost),
+        Selected::Same(docs, count) => Node::Same(Arc::new(docs), count, boost),
         Selected::Scored(matches) => Node::Scored(matches),
         Selected::Near(near) => Node::Near(near),
     }
@@ -165,13 +165,13 @@ fn required(occur: Occur) -> bool {
     matches!(occur, Occur::Must | Occur::Filter)
 }
 
-/// A required clause: a range of numbers waits for [`index_or_doc_values`] to choose how it finds
-/// its documents.
+/// A clause of a conjunction: a range of numbers or an equality waits for [`index_or_doc_values`]
+/// to choose how it finds its documents.
 fn plan_required<'a>(engine: &'a Engine, query: &'a Query, boost: f32) -> Vec<Node<'a>> {
     match query {
         Query::Labeled(_, query) => plan_required(engine, query, boost),
         Query::Boost(query, own) => plan_required(engine, query, own * boost),
-        Query::Typed(path, predicate @ Predicate::Range(..)) => {
+        Query::Typed(path, predicate @ (Predicate::Range(..) | Predicate::In(_))) => {
             let check = |part: &'a Part| match Checked::new(&part.segment.typed, path, predicate) {
                 Some(checked) => Node::Check(checked, boost),
                 None => selected_node(part.segment.typed.select(path, predicate, boost, part.segment.len()), boost),
@@ -182,8 +182,11 @@ fn plan_required<'a>(engine: &'a Engine, query: &'a Query, boost: f32) -> Vec<No
     }
 }
 
-/// `IndexOrDocValuesQuery`: a range checks the documents the cheapest required clause leads to
-/// when it would find more than 8 times as many itself; otherwise it finds its documents.
+/// `IndexOrDocValuesQuery`: a range or an equality checks the documents the cheapest required
+/// clause leads to when it would find more than 8 times as many itself; otherwise it finds its
+/// documents. mongot runs numbers, dates, strings and UUIDs so (`RangeQueryUtils.java:34-47`,
+/// `EqualsQueryFactory.java:103-141`); the others are term queries, which give the same documents.
+/// An optional or excluded clause gets the same lead (`BooleanScorerSupplier.java:130-172`).
 fn index_or_doc_values<'a>(clauses: &mut [(Occur, Node<'a>)], docs: usize) {
     let costs: Vec<Option<usize>> = clauses.iter().map(|(occur, node)| required(*occur).then(|| node.lead_cost())).collect();
     for (clause, (_, node)) in clauses.iter_mut().enumerate() {
@@ -198,15 +201,15 @@ fn index_or_doc_values<'a>(clauses: &mut [(Occur, Node<'a>)], docs: usize) {
 }
 
 fn plan_boolean<'a>(engine: &'a Engine, clauses: &'a [(Occur, Query)], minimum: u32, boost: f32) -> Vec<Node<'a>> {
-    let plans = clauses
-        .iter()
-        .map(|(occur, query)| if required(*occur) { plan_required(engine, query, boost) } else { plan(engine, query, boost) });
+    // With a required clause every other clause is only asked about its candidates.
+    let led = clauses.iter().any(|(occur, _)| required(*occur));
+    let plans = clauses.iter().map(|(_, query)| if led { plan_required(engine, query, boost) } else { plan(engine, query, boost) });
     let nodes = per_segment(engine, plans);
-    let keys: Vec<Option<String>> = clauses.iter().map(|(occur, query)| cache::key(*occur, query)).collect();
-    keys.iter().flatten().for_each(|key| cache::CACHE.on_use(key));
+    let filters: Vec<Option<cache::Filter>> = clauses.iter().map(|(occur, query)| cache::filter(*occur, query)).collect();
+    filters.iter().flatten().for_each(|filter| cache::CACHE.on_use(filter.key()));
     let boolean = nodes.zip(&engine.parts).map(|(nodes, part)| {
         let mut clauses: Vec<_> = clauses.iter().map(|(occur, _)| *occur).zip(nodes).collect();
-        cache::apply(&cache::CACHE, engine, part, &keys, &mut clauses);
+        cache::apply(&cache::CACHE, engine, part, &filters, &mut clauses);
         index_or_doc_values(&mut clauses, part.segment.len());
         let nothing = |node: &Node<'_>| matches!(node, Node::Nothing);
         if clauses.iter().any(|(occur, node)| required(*occur) && nothing(node)) {
@@ -235,7 +238,7 @@ fn constant<'a>(part: &Part, node: Node<'a>, boost: f32) -> Node<'a> {
         Node::Boolean(boolean) if boolean.clauses.len() > MANY && boolean.clauses.iter().all(|(occur, _)| *occur == Occur::Should) => {
             let node = Node::Boolean(boolean);
             let windows = 0..part.segment.len().div_ceil(WINDOW);
-            Node::Same(windows.flat_map(|window| node.docs(window, &FULL)).collect(), None, boost)
+            Node::Same(Arc::new(windows.flat_map(|window| node.docs(window, &FULL)).collect()), None, boost)
         }
         node => Node::Constant(Box::new(node), boost),
     }
@@ -296,10 +299,11 @@ mod tests {
     use super::*;
     use crate::engine::typed::Value;
 
-    /// 2000 documents: `a` in every 100th, `b` in every 2nd, and numbers of both types, arrays,
-    /// a NaN and gaps at `n`.
+    /// 2000 documents: `a` in every 100th, `b` in every 2nd, numbers of both types, arrays, a NaN
+    /// and gaps at `n`, and tokens, arrays of them and booleans at `c`.
     fn engine() -> Engine {
-        let mut engine = Engine::new("default", &doc! {"mappings": {"fields": {"t": {"type": "string"}, "n": {"type": "number"}}}});
+        let fields = doc! {"t": {"type": "string"}, "n": {"type": "number"}, "c": [{"type": "token"}, {"type": "boolean"}]};
+        let mut engine = Engine::new("default", &doc! {"mappings": {"fields": fields}});
         for id in 0..2000 {
             let words = if id % 100 == 0 {
                 "a b"
@@ -315,7 +319,14 @@ mod tests {
                 3 => Bson::Null,
                 _ => Bson::Int64(i64::from(id)),
             };
-            engine.upsert(&doc! {"_id": id, "t": words, "n": n});
+            // Mixed with the hundreds, so that the documents with `a` have every kind.
+            let c = match (id / 100 + id) % 5 {
+                0 => Bson::Array(vec![Bson::String("x".to_owned()), Bson::String("q".to_owned())]),
+                1 => Bson::Boolean(id % 2 == 0),
+                2 => Bson::String("y".to_owned()),
+                _ => Bson::String("x".to_owned()),
+            };
+            engine.upsert(&doc! {"_id": id, "t": words, "n": n, "c": c});
         }
         engine
     }
@@ -341,5 +352,46 @@ mod tests {
         let matches = query.run(&engine);
         assert!(!matches.is_empty());
         assert_eq!(matches, reference.run(&engine));
+    }
+
+    /// An equality next to a selective required clause checks its candidates, and finds the
+    /// documents and scores that finding all of its documents first gives.
+    #[rstest::rstest]
+    #[case::optional_under_a_rare_term("a", Occur::Should, equals("x"), true)]
+    #[case::excluded_under_a_rare_term("a", Occur::MustNot, equals("x"), true)]
+    #[case::required_under_a_rare_term("a", Occur::Filter, equals("x"), true)]
+    #[case::in_an_array("a", Occur::Should, equals("q"), true)]
+    #[case::several_values("a", Occur::Should, Predicate::In(vec![token("y"), Value::Boolean(true), token("q")]), true)]
+    #[case::a_range_of_tokens("a", Occur::Should, Predicate::Range(Bound::Excluded(token("q")), Bound::Unbounded), true)]
+    #[case::found_under_a_common_term("b", Occur::Should, equals("y"), false)]
+    #[case::no_such_value("a", Occur::MustNot, equals("w"), false)]
+    fn an_equality_checks_the_candidates_of_a_selective_clause(
+        #[case] word: &str,
+        #[case] occur: Occur,
+        #[case] predicate: Predicate,
+        #[case] checked: bool,
+    ) {
+        let engine = engine();
+        let equals = Query::Boost(Box::new(Query::Typed("c".to_owned(), predicate)), 2.0);
+        let term = Query::term(&FieldName::path("t"), word);
+        // A Boolean of one clause finds all of its documents.
+        let found_first = Query::Boolean(vec![(Occur::Must, equals.clone())]);
+        let query = Query::Boolean(vec![(Occur::Must, term.clone()), (occur, equals)]);
+        let reference = Query::Boolean(vec![(Occur::Must, term), (occur, found_first)]);
+        let is_checked = |node: &Node<'_>| matches!(node, Node::Boolean(boolean) if boolean.clauses.iter().any(|(_, node)| matches!(node, Node::Check(..))));
+        assert_eq!(plan(&engine, &query, 1.0).iter().any(is_checked), checked);
+        assert!(!plan(&engine, &reference, 1.0).iter().any(is_checked));
+        let matches = query.run(&engine);
+        assert!(!matches.is_empty());
+        assert_eq!(matches, reference.run(&engine));
+    }
+
+    fn token(value: &str) -> Value {
+        Value::Token(value.to_owned())
+    }
+
+    /// The predicate of the `equals` operator.
+    fn equals(value: &str) -> Predicate {
+        Predicate::Range(Bound::Included(token(value)), Bound::Included(token(value)))
     }
 }

@@ -1,4 +1,5 @@
-//! A numeric range that holds most of a column, read in document order rather than in value order.
+//! A range or equality that checks the documents it is asked about, and a numeric range that
+//! holds most of a column, read in document order rather than in value order.
 
 use std::ops::RangeInclusive;
 
@@ -8,8 +9,8 @@ use super::numbers;
 use crate::engine::DocId;
 use crate::engine::window::at;
 
-/// A numeric range that checks the documents it is asked about, in place of finding them all:
-/// the doc values side of `IndexOrDocValuesQuery`.
+/// A predicate that checks the documents it is asked about, in place of finding them all: the doc
+/// values side of `IndexOrDocValuesQuery`.
 pub struct Checked<'a> {
     columns: &'a Columns,
     path: &'a str,
@@ -19,25 +20,29 @@ pub struct Checked<'a> {
 }
 
 impl<'a> Checked<'a> {
-    /// A range of numbers at a path whose other values are all out of the range, which a
-    /// document holds when one of its numbers is in it.
+    /// A range or values at a path whose entries are, per column, those of ranges of keys, which
+    /// a document holds when one of its keys is in one.
     pub fn new(columns: &'a Columns, path: &'a str, predicate: &'a Predicate) -> Option<Self> {
-        let Predicate::Range(lower, upper) = predicate else {
-            return None;
-        };
         let mut keys = Vec::new();
         for column in columns.of(path) {
-            match numbers_between(column, predicate) {
-                Some(range) => keys.push((column, range)),
-                None if column.between(lower, upper).is_empty() => {}
-                None => return None,
+            match predicate {
+                Predicate::Range(lower, upper) => match numbers_between(column, predicate) {
+                    Some(range) => keys.push((column, range)),
+                    None => keys.extend(column.keys_of(column.between(lower, upper))?.map(|range| (column, range))),
+                },
+                Predicate::In(values) => {
+                    for value in values {
+                        keys.extend(column.keys_of(column.equal(value))?.map(|range| (column, range)));
+                    }
+                }
+                Predicate::Near(..) | Predicate::Within(_) | Predicate::Relates(..) => return None,
             }
         }
         let entries = keys.iter().map(|(column, keys)| column.with_keys(keys).len()).sum();
         Some(Self { columns, path, predicate, keys, entries })
     }
 
-    /// The values in the range, which is what Lucene's points estimate.
+    /// The values that hold, which is what Lucene's points and terms estimate.
     pub fn cost(&self) -> usize {
         self.entries
     }
@@ -46,7 +51,7 @@ impl<'a> Checked<'a> {
         self.keys.iter().any(|(column, keys)| column.entries(doc).any(|entry| column.keys.get(entry).is_some_and(|key| keys.contains(key))))
     }
 
-    /// Every document in the range, as the index side finds them.
+    /// Every document that holds, as the index side finds them.
     pub fn select(&self, boost: f32, docs: usize) -> Selected<'a> {
         self.columns.select(self.path, self.predicate, boost, docs)
     }

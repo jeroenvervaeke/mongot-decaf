@@ -46,26 +46,26 @@ fn queries(word: &str, occur: Occur, low: i64) -> (Query, Query) {
 fn a_cached_range_finds_what_an_uncached_one_finds(#[case] word: &str, #[case] occur: Occur, #[case] low: i64, #[case] cached: bool) {
     let engine = engine();
     let (query, reference) = queries(word, occur, low);
-    for _ in 0..MIN_FREQUENCY + 2 {
+    for _ in 0..BOOLEAN_USES + 2 {
         let matches = query.clone().run(&engine);
         assert!(!matches.is_empty());
         assert_eq!(matches, reference.clone().run(&engine));
     }
-    let key = key(occur, &range(low)).unwrap();
-    assert!(engine.parts.iter().all(|part| CACHE.get(part, &key).is_some() == cached));
+    let filter = filter(occur, &range(low)).unwrap();
+    assert!(engine.parts.iter().all(|part| CACHE.get(part, filter.key()).is_some() == cached));
 }
 
 #[test]
 fn a_range_is_cached_once_it_has_been_used_often_enough_lately() {
     let cache = FilterCache::default();
-    for _ in 1..MIN_FREQUENCY {
+    for _ in 1..BOOLEAN_USES {
         cache.on_use("r");
     }
-    assert!(!cache.should_cache("r"));
+    assert!(!cache.should_cache("r", BOOLEAN_USES));
     cache.on_use("r");
-    assert!(cache.should_cache("r"));
+    assert!(cache.should_cache("r", BOOLEAN_USES));
     (0..HISTORY).for_each(|other| cache.on_use(&other.to_string()));
-    assert!(!cache.should_cache("r"));
+    assert!(!cache.should_cache("r", BOOLEAN_USES));
 }
 
 /// The documents cached for a segment are never given for another one, even one under the same
@@ -87,9 +87,9 @@ fn a_changed_segment_never_serves_the_documents_of_the_old_one() {
 fn a_cached_range_follows_the_changes_of_the_index() {
     let mut engine = engine();
     let (query, reference) = queries("b", Occur::Filter, 400);
-    (0..MIN_FREQUENCY + 1).for_each(|_| drop(query.clone().run(&engine)));
-    let key = key(Occur::Filter, &range(400)).unwrap();
-    assert!(engine.parts.iter().all(|part| CACHE.get(part, &key).is_some()));
+    (0..=BOOLEAN_USES).for_each(|_| drop(query.clone().run(&engine)));
+    let filter = filter(Occur::Filter, &range(400)).unwrap();
+    assert!(engine.parts.iter().all(|part| CACHE.get(part, filter.key()).is_some()));
     // A third of the documents move into the range, in a segment that merges with the others.
     let changed: Vec<Document> = (0..24_000).step_by(3).map(|id| doc! {"_id": id, "t": "b", "n": 450}).collect();
     let segment = engine.analyze(&changed);
@@ -117,4 +117,27 @@ fn the_least_recently_used_range_goes_when_the_cache_is_full() {
     assert_eq!(cache.size().0, MAX_QUERIES);
     assert!(cache.get(part, "0").is_some());
     assert!(cache.get(part, "1").is_none());
+}
+
+/// The uses after which Lucene caches the query that mongot builds for a filter.
+#[rstest]
+#[case::a_range_of_numbers(Predicate::Range(Bound::Included(Value::Long(1)), Bound::Unbounded), Some(BOOLEAN_USES))]
+#[case::an_equal_date(Predicate::Range(Bound::Included(Value::Date(1)), Bound::Included(Value::Date(1))), Some(BOOLEAN_USES))]
+#[case::an_equal_string(Predicate::Range(Bound::Included(token("a")), Bound::Included(token("a"))), Some(USES))]
+#[case::a_range_of_strings(Predicate::Range(Bound::Unbounded, Bound::Excluded(token("a"))), Some(USES))]
+#[case::an_equal_object_id(Predicate::Range(Bound::Included(Value::ObjectId([1; 12])), Bound::Included(Value::ObjectId([1; 12]))), None)]
+#[case::a_range_of_object_ids(Predicate::Range(Bound::Included(Value::ObjectId([1; 12])), Bound::Unbounded), Some(USES))]
+#[case::an_equal_boolean(Predicate::Range(Bound::Included(Value::Boolean(true)), Bound::Included(Value::Boolean(true))), None)]
+#[case::an_equal_null(Predicate::Range(Bound::Included(Value::Null), Bound::Included(Value::Null)), None)]
+#[case::one_string_in(Predicate::In(vec![token("a")]), None)]
+#[case::strings_in(Predicate::In(vec![token("a"), token("b")]), Some(BOOLEAN_USES))]
+#[case::one_number_in(Predicate::In(vec![Value::Long(1)]), Some(BOOLEAN_USES))]
+fn a_filter_is_cached_after_the_uses_of_its_lucene_query(#[case] predicate: Predicate, #[case] uses: Option<usize>) {
+    let query = Query::Typed("p".to_owned(), predicate);
+    assert_eq!(filter(Occur::Filter, &query).map(|filter| filter.uses), uses);
+    assert!(filter(Occur::Should, &query).is_none());
+}
+
+fn token(value: &str) -> Value {
+    Value::Token(value.to_owned())
 }

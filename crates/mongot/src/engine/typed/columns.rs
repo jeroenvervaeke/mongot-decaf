@@ -228,11 +228,23 @@ impl Column {
     }
 
     /// The entries with a value (`InQueryFactory`).
-    fn equal(&self, query: &Value) -> &[u32] {
+    pub(super) fn equal(&self, query: &Value) -> &[u32] {
         match self.layout {
             Layout::Long | Layout::Double => numbers::keys_of(self.layout, query).map_or(&[], |keys| self.with_keys(&keys)),
             _ => self.between(&Bound::Included(query.clone()), &Bound::Included(query.clone())),
         }
+    }
+
+    /// The keys of some entries: `Some(None)` when there are none, and `None` when they are not
+    /// exactly the entries of a range of keys, so that a check of a document's keys finds what
+    /// [`Columns::select`] finds.
+    pub(super) fn keys_of(&self, entries: &[u32]) -> Option<Option<RangeInclusive<i64>>> {
+        let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+            return Some(None);
+        };
+        let (first, last) = (*self.keys.get(at(*first))?, *self.keys.get(at(*last))?);
+        let keys = first.min(last)..=first.max(last);
+        (self.with_keys(&keys) == entries).then_some(Some(keys))
     }
 
     pub(super) fn with_keys(&self, keys: &RangeInclusive<i64>) -> &[u32] {

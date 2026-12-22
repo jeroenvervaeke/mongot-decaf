@@ -4,6 +4,7 @@
 //! The values are Lucene 10's defaults, which mongot keeps (`QueryCacheProvider.java:62-68`).
 
 use std::collections::{HashMap, VecDeque};
+use std::ops::Bound;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use indexmap::IndexSet;
@@ -12,7 +13,7 @@ use super::node::Node;
 use super::segment::{Part, Segment};
 use super::typed::Selected;
 use super::window;
-use super::{Engine, Occur, Predicate, Query};
+use super::{Engine, Occur, Predicate, Query, Value};
 
 /// The cache of the process, as Lucene's `IndexSearcher.DEFAULT_QUERY_CACHE` is one for all
 /// indexes (`IndexSearcher.java:83-99`).
@@ -25,12 +26,10 @@ const MAX_QUERIES: usize = 1000;
 const MAX_BYTES: usize = 1 << 25;
 /// The uses the policy remembers (`UsageTrackingQueryCachingPolicy.java:112-114`).
 const HISTORY: usize = 256;
-/// The uses after which a range is cached. mongot makes a range of numbers or dates a disjunction
-/// of `IndexOrDocValuesQuery` and point queries (`RangeQueryUtils.java:34-47`,
-/// `NumericRangeQueryFactory.java:63-68`); in a filter its constant score falls away
-/// (`BooleanQuery.java:309-314`), which leaves a `BooleanQuery`: cached after 5 - 1 uses
+/// The uses after which a query is cached: 5, and 5 - 1 for a `BooleanQuery`
 /// (`UsageTrackingQueryCachingPolicy.java:122-138`).
-const MIN_FREQUENCY: usize = 4;
+const USES: usize = 5;
+const BOOLEAN_USES: usize = USES - 1;
 /// Segments with fewer documents are never cached (`LRUQueryCache.java:175-176`).
 const MIN_SEGMENT: usize = 10_000;
 /// A clause that costs more than this many times the lead of its conjunction is not cached
@@ -75,50 +74,99 @@ pub struct Cached {
     pub count: usize,
 }
 
-/// The key of a clause the cache can keep: a range of numbers or dates that only filters.
-pub fn key(occur: Occur, query: &Query) -> Option<String> {
+/// A clause the cache can keep: one that only filters, and the uses after which it is cached.
+pub struct Filter {
+    key: String,
+    uses: usize,
+}
+
+impl Filter {
+    /// What tells the clause apart from others: its path and predicate.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+}
+
+/// The clause as the cache sees it, when Lucene would cache the query mongot builds for it.
+pub fn filter(occur: Occur, query: &Query) -> Option<Filter> {
     match query {
-        Query::Labeled(_, query) | Query::Boost(query, _) => key(occur, query),
-        Query::Typed(path, predicate @ Predicate::Range(..)) if matches!(occur, Occur::Filter | Occur::MustNot) => {
-            Some(format!("{path}\0{predicate:?}"))
+        Query::Labeled(_, query) | Query::Boost(query, _) => filter(occur, query),
+        Query::Typed(path, predicate) if matches!(occur, Occur::Filter | Occur::MustNot) => {
+            Some(Filter { key: format!("{path}\0{predicate:?}"), uses: uses(predicate)? })
         }
         _ => None,
     }
 }
 
+/// The uses after which Lucene caches the query mongot builds for a predicate, or `None` when it
+/// never does. A filter drops the constant score around it (`BooleanQuery.java:309-314`), and a
+/// disjunction of one query is that query (`BooleanComposer.java:68-71`).
+/// - Numbers and dates are a disjunction of an `IndexOrDocValuesQuery` and a point query
+///   (`NumericRangeQueryFactory.java:63-68`, `RangeQueryUtils.java:34-47`), and so is each of
+///   their values in `in` (`InQueryFactory.java:130-210`): a `BooleanQuery`.
+/// - A string or UUID, and a range of object ids, is an `IndexOrDocValuesQuery`
+///   (`EqualsQueryFactory.java:103-141`, `StringRangeQueryFactory.java:57-72`).
+/// - An object id, a boolean or a null is a `TermQuery`, which is never cached
+///   (`EqualsQueryFactory.java:64-86`, `UsageTrackingQueryCachingPolicy.java:56-60`), and so is
+///   one value of those types in `in` (`InQueryFactory.java:88-92`).
+fn uses(predicate: &Predicate) -> Option<usize> {
+    let is_number = |value: &Value| matches!(value, Value::Long(_) | Value::Double(_) | Value::NanInteger | Value::Date(_));
+    match predicate {
+        Predicate::Range(lower, upper) => {
+            let equal = matches!((lower, upper), (Bound::Included(lower), Bound::Included(upper)) if lower == upper);
+            match bounded(lower).or(bounded(upper))? {
+                value if is_number(value) => Some(BOOLEAN_USES),
+                Value::Token(_) | Value::Uuid(_) => Some(USES),
+                Value::ObjectId(_) if !equal => Some(USES),
+                _ => None,
+            }
+        }
+        Predicate::In(values) => (values.iter().any(is_number) || values.len() > 1).then_some(BOOLEAN_USES),
+        Predicate::Near(..) | Predicate::Within(_) | Predicate::Relates(..) => None,
+    }
+}
+
+fn bounded(bound: &Bound<Value>) -> Option<&Value> {
+    match bound {
+        Bound::Included(value) | Bound::Excluded(value) => Some(value),
+        Bound::Unbounded => None,
+    }
+}
+
 /// Replaces the clauses of a boolean query on one segment that have a key with their cached
 /// documents, or caches them when the policy says so (`CachingWrapperWeight.scorerSupplier`).
-pub fn apply(cache: &FilterCache, engine: &Engine, part: &Part, keys: &[Option<String>], clauses: &mut [(Occur, Node<'_>)]) {
+pub fn apply(cache: &FilterCache, engine: &Engine, part: &Part, filters: &[Option<Filter>], clauses: &mut [(Occur, Node<'_>)]) {
     let ((segments, total), docs) = (engine.segments(), part.segment.len());
-    if keys.iter().all(Option::is_none) || !eligible(docs, total, segments) {
+    if filters.iter().all(Option::is_none) || !eligible(docs, total, segments) {
         return;
     }
     let lead = clauses.iter().filter(|(occur, _)| matches!(occur, Occur::Must | Occur::Filter)).map(|(_, node)| node.lead_cost()).min();
-    for ((_, node), key) in clauses.iter_mut().zip(keys) {
-        let (Some(key), Some(boost)) = (key, constant_score(node)) else {
+    for ((_, node), filter) in clauses.iter_mut().zip(filters) {
+        let (Some(Filter { key, uses }), Some(boost)) = (filter, constant_score(node)) else {
             continue;
         };
         if let Some(cached) = cache.get(part, key) {
-            *node = Node::Same(cached.docs.to_vec(), Some(cached.count), boost);
+            *node = Node::Same(cached.docs, Some(cached.count), boost);
             continue;
         }
         let cost = match &*node {
             Node::Check(checked, _) => checked.cost(),
             other => other.lead_cost(),
         };
-        if !cache.should_cache(key) || cost / SKIP_FACTOR > lead.unwrap_or(cost) {
+        if !cache.should_cache(key, *uses) || cost / SKIP_FACTOR > lead.unwrap_or(cost) {
             continue;
         }
-        let found = match &*node {
-            Node::Check(checked, boost) => checked.select(*boost, docs),
-            Node::Same(docs, count, _) => Selected::Same(docs.clone(), *count),
+        let (found, count) = match &*node {
+            Node::Check(checked, boost) => match checked.select(*boost, docs) {
+                Selected::Same(found, count) => (Arc::new(found), count),
+                _ => continue,
+            },
+            Node::Same(found, count, _) => (found.clone(), *count),
             _ => continue,
         };
-        if let Selected::Same(found, count) = found {
-            let count = count.unwrap_or_else(|| window::count(&found));
-            cache.put(part, key, Cached { docs: Arc::new(found.clone()), count });
-            *node = Node::Same(found, Some(count), boost);
-        }
+        let count = count.unwrap_or_else(|| window::count(&found));
+        cache.put(part, key, Cached { docs: found.clone(), count });
+        *node = Node::Same(found, Some(count), boost);
     }
 }
 
@@ -149,9 +197,9 @@ impl FilterCache {
         *inner.frequencies.entry(key.to_owned()).or_default() += 1;
     }
 
-    /// Whether a query has been used often enough to cache (`shouldCache`).
-    pub fn should_cache(&self, key: &str) -> bool {
-        self.inner.lock().is_ok_and(|inner| inner.frequencies.get(key).copied().unwrap_or(0) >= MIN_FREQUENCY)
+    /// Whether a query has been used at least `uses` times lately (`shouldCache`).
+    pub fn should_cache(&self, key: &str, uses: usize) -> bool {
+        self.inner.lock().is_ok_and(|inner| inner.frequencies.get(key).copied().unwrap_or(0) >= uses)
     }
 
     /// The cached documents of a query in a segment; the query becomes the most recently used.
