@@ -369,8 +369,8 @@ async fn serve(config: Config, data_path: &std::path::Path, server_id: ObjectId)
     drop(tokio::time::timeout(FIRST_RUN_WAIT, metadata.first_run.notified()).await);
     let grpc = tokio::spawn(server::serve_grpc(app.clone(), grpc_listener, grpc_tls, async { drop(grpc_stopped.await) }));
     let health_server = app.clone();
+    let mut config_monitor = panics::spawn("failed to update config", indexes::monitor::run(indexes, store, topology, metadata_clients));
     let background = [
-        panics::spawn("failed to update config", indexes::monitor::run(indexes, store, topology, metadata_clients)),
         updater,
         panics::spawn("failed to kill idle cursors", sweep_cursors(app.clone())),
         panics::spawn("failed to update config", follow_indexes(app.clone(), last_run.indexes)),
@@ -395,6 +395,11 @@ async fn serve(config: Config, data_path: &std::path::Path, server_id: ObjectId)
     grpc.abort();
     metrics.iter().chain(&ftdc).for_each(tokio::task::JoinHandle::abort);
     app.server_state.mark_shutdown().await;
+    // The catalog starts no build any more, and no replication task outlives the runtime: one that
+    // runs on while the runtime stops panics on its next timer.
+    config_monitor.abort();
+    drop((&mut config_monitor).await);
+    app.indexes.shutdown().await;
     info!("com.xgen.mongot.monitor.PeriodicDiskMonitor", "Stopping periodic disk monitoring.");
     background.iter().for_each(tokio::task::JoinHandle::abort);
     // 128 + SIGTERM, the exit code of a JVM that ran its shutdown hooks.

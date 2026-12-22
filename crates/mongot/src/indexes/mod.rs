@@ -47,6 +47,7 @@ const MEASURE_PERIOD: Duration = Duration::from_secs(5);
 /// How often a server looks for a materialized view that another one writes.
 const VIEW_WAIT: Duration = Duration::from_secs(1);
 const CONFIG_MANAGER: &str = "com.xgen.mongot.config.manager.DefaultConfigManager";
+const REPLICATION_MANAGER: &str = "com.xgen.mongot.replication.mongodb.MongoDbReplicationManager";
 /// Only what replicates an index can fail on its own; nothing is left to do that for a panic around it.
 const REPLICATION_FAILED: &str = "failed to replicate an index";
 
@@ -114,6 +115,21 @@ impl Indexes {
             self.initialized.store(true, Ordering::Relaxed);
         }
         self.initialized.load(Ordering::Relaxed)
+    }
+
+    /// Ends the replication of every index and materialized view and waits for it, as
+    /// `MongoDbReplicationManager.shutdown` does. Nothing is committed.
+    pub async fn shutdown(&self) {
+        crate::info!(REPLICATION_MANAGER, "Shutting down.");
+        let slots: Vec<Slot> = self.slots.write().unwrap_or_else(PoisonError::into_inner).drain().map(|(_, slot)| slot).collect();
+        for mut generation in slots.into_iter().flat_map(|slot| [Some(slot.main), slot.staged]).flatten() {
+            generation.0.retired.store(true, Ordering::Relaxed);
+            generation.1.abort();
+            drop((&mut generation.1).await);
+        }
+        if let Some(views) = &self.views {
+            views.stop().await;
+        }
     }
 
     /// The serving generation of every index, with its staged generation.
@@ -443,6 +459,18 @@ mod tests {
     async fn apply(indexes: &Indexes, wanted: &(CatalogEntry, StoredDefinition)) {
         indexes.apply(vec![wanted.clone()], Vec::new());
         until_loaded(indexes).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shutdown_ends_the_replication_of_every_index() {
+        let data = data_directory("shutdown");
+        let indexes = server(&data);
+        apply(&indexes, &desired(ObjectId::new(), 2000)).await;
+        let replicated = all(&indexes);
+        indexes.shutdown().await;
+        assert!(all(&indexes).is_empty());
+        // Only this test still holds the index: the task that replicated into it is gone.
+        assert!(replicated.iter().all(|index| Arc::strong_count(index) == 1));
     }
 
     /// Ends the server as a crash does: nothing more is written.

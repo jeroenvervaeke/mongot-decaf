@@ -106,6 +106,12 @@ impl Views {
         receiver
     }
 
+    /// Stops every writer, and waits until mongod runs no request of them.
+    pub async fn stop(&self) {
+        let writers: Vec<Writer> = self.writers().drain().map(|(_, writer)| writer).collect();
+        futures::future::join_all(writers.into_iter().map(Writer::stop)).await;
+    }
+
     /// Stops the writers of views that no index generation in `live` reads, and drops the views
     /// of deleted indexes. The view of an older definition stays for the stale-lease cleanup.
     pub fn retain(&self, live: &[Arc<LiveIndex>]) {
