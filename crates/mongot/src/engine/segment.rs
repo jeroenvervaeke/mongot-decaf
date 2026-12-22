@@ -158,6 +158,19 @@ impl Id {
     }
 }
 
+/// The bits of [`Part::may_hold`] for the `_id`s of `segment`, a power of two of them.
+fn id_bits(segment: &Segment) -> Vec<u64> {
+    let mut bits = bit_set((segment.by_id.len() * 8).next_power_of_two().max(64));
+    let words = bits.len();
+    segment.by_id.iter().for_each(|(hash, _)| insert(&mut bits, id_bit(*hash, words)));
+    bits
+}
+
+/// The bit of an `_id` hash in a set of `words` words, a power of two.
+fn id_bit(hash: u32, words: usize) -> usize {
+    usize::try_from(hash).unwrap_or_default() & (words * 64 - 1)
+}
+
 /// An `_id` value as bytes that compare.
 pub fn id_key(id: &Bson) -> Vec<u8> {
     let mut wrapper = Document::new();
@@ -320,13 +333,22 @@ pub struct Part {
     /// The deleted root documents, as a bit set.
     pub deleted: Arc<Vec<u64>>,
     pub deletions: usize,
+    /// A bit for the hash of each `_id`, eight bits per document: most `_id`s the segment does
+    /// not hold need no search.
+    ids: Arc<Vec<u64>>,
 }
 
 impl Part {
     pub fn new(segment: Segment) -> Self {
         static KEYS: AtomicU64 = AtomicU64::new(0);
         let key = KEYS.fetch_add(1, Ordering::Relaxed);
-        Self { key, base: 0, deleted: Arc::new(bit_set(segment.len())), deletions: 0, segment: Arc::new(segment) }
+        let ids = Arc::new(id_bits(&segment));
+        Self { key, base: 0, deleted: Arc::new(bit_set(segment.len())), deletions: 0, segment: Arc::new(segment), ids }
+    }
+
+    /// False when the segment holds no document with this `_id`.
+    fn may_hold(&self, id: &Id) -> bool {
+        contains(&self.ids, id_bit(id.hash, self.ids.len()))
     }
 
     /// Whether every document is deleted.
@@ -344,6 +366,9 @@ impl Part {
 
     /// Deletes the documents with an `_id`. Gives the serial numbers of those.
     pub fn delete_id(&mut self, id: &Id) -> Vec<Serial> {
+        if !self.may_hold(id) {
+            return Vec::new();
+        }
         let segment = self.segment.clone();
         let live: Vec<DocId> = segment.with_id(id).filter(|doc| !contains(&self.deleted, at(*doc))).collect();
         live.iter().for_each(|doc| self.delete(*doc));

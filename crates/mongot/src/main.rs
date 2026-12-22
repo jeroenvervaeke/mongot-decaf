@@ -488,8 +488,8 @@ async fn sweep_cursors(app: Arc<App>) {
     }
 }
 
-/// Once a second: turns the server healthy when the indexes of the last run are initialized, and
-/// kills the cursors on an index that was dropped or replaced, which would keep it in memory.
+/// Turns the server healthy as soon as the indexes of the last run are initialized, and once a
+/// second kills the cursors on an index that was dropped or replaced, which would keep it in memory.
 async fn follow_indexes(app: Arc<App>, journaled: usize) {
     loop {
         let initialized = journaled == 0 || app.indexes.replication_initialized();
@@ -497,6 +497,7 @@ async fn follow_indexes(app: Arc<App>, journaled: usize) {
             app.health.set_healthy(true).await;
         }
         app.cursors.sweep(Duration::MAX, &app.indexes.serving());
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // The reference looks every second, which delays the first query after a restart.
+        tokio::time::sleep(if initialized { Duration::from_secs(1) } else { Duration::from_millis(10) }).await;
     }
 }

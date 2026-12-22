@@ -16,6 +16,8 @@ pub struct Checked<'a> {
     path: &'a str,
     predicate: &'a Predicate,
     keys: Vec<(&'a Column, RangeInclusive<i64>)>,
+    /// Per range, the keys of its column by document, when every document has exactly one.
+    by_doc: Vec<Option<&'a [i64]>>,
     entries: usize,
 }
 
@@ -39,7 +41,8 @@ impl<'a> Checked<'a> {
             }
         }
         let entries = keys.iter().map(|(column, keys)| column.with_keys(keys).len()).sum();
-        Some(Self { columns, path, predicate, keys, entries })
+        let by_doc = keys.iter().map(|(column, _)| column.keys_by_doc()).collect();
+        Some(Self { columns, path, predicate, keys, by_doc, entries })
     }
 
     /// The values that hold, which is what Lucene's points and terms estimate.
@@ -48,7 +51,11 @@ impl<'a> Checked<'a> {
     }
 
     pub fn holds(&self, doc: DocId) -> bool {
-        self.keys.iter().any(|(column, keys)| column.entries(doc).any(|entry| column.keys.get(entry).is_some_and(|key| keys.contains(key))))
+        self.keys.iter().zip(&self.by_doc).any(|((column, keys), by_doc)| match by_doc {
+            // A document is its own entry: one read instead of finding the entry first.
+            Some(by_doc) => by_doc.get(at(doc)).is_some_and(|key| keys.contains(key)),
+            None => column.entries(doc).any(|entry| column.keys.get(entry).is_some_and(|key| keys.contains(key))),
+        })
     }
 
     /// Every document that holds, as the index side finds them.
@@ -58,6 +65,13 @@ impl<'a> Checked<'a> {
 }
 
 impl Column {
+    /// The keys by document, when every document has exactly one: the documents of a unique
+    /// column are ascending, so the last one at its own place means every one is.
+    pub(super) fn keys_by_doc(&self) -> Option<&[i64]> {
+        let dense = self.unique && self.docs.last().and_then(|last| usize::try_from(*last).ok()) == self.docs.len().checked_sub(1);
+        dense.then_some(self.keys.as_slice())
+    }
+
     /// Adds the documents of the entries with a key in `keys`, the same ones [`Column::with_keys`]
     /// gives, reading the column in document order.
     pub(super) fn insert_with_keys(&self, keys: &RangeInclusive<i64>, found: &mut [u64]) {
@@ -164,5 +178,22 @@ mod tests {
         column.insert_with_keys(&keys, &mut dense);
         column.with_keys(&keys).iter().for_each(|entry| insert(&mut sparse, at(column.docs[at(*entry)])));
         assert_eq!(dense, sparse);
+    }
+
+    /// Only a column with one value for every document reads its keys by document, and there the
+    /// key of a document is that of its entry.
+    #[rstest::rstest]
+    #[case::one_each(vec![0, 1, 2, 3], true)]
+    #[case::a_document_without(vec![0, 1, 3], false)]
+    #[case::the_first_without(vec![1, 2, 3], false)]
+    #[case::one_with_two(vec![0, 1, 1, 2], false)]
+    fn the_keys_by_document_are_those_of_the_entries(#[case] docs: Vec<DocId>, #[case] by_doc: bool) {
+        let entries = docs.iter().zip([7, -3, 12, 5]).map(|(doc, value)| (*doc, Arity::Single, Value::Long(value))).collect();
+        let column = Column::new(entries);
+        assert_eq!(column.keys_by_doc().is_some(), by_doc);
+        for (doc, key) in (0..).zip(column.keys_by_doc().unwrap_or_default()) {
+            let entries = column.entries(doc);
+            assert_eq!((entries.len(), column.keys.get(entries.start)), (1, Some(key)), "document {doc}");
+        }
     }
 }

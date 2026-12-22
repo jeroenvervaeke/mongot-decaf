@@ -17,7 +17,7 @@ use anyhow::Result;
 use bson::{Bson, Document, Timestamp};
 use redb::{Database, ReadableTable, TableDefinition, TableHandle, WriteTransaction};
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use crate::engine::vector::Disk;
 use crate::engine::{Engine, Files, Saved};
@@ -67,6 +67,7 @@ type Job = Box<dyn FnOnce(&mut Durable) + Send>;
 #[derive(Clone)]
 pub struct Store {
     jobs: mpsc::Sender<Job>,
+    closed: watch::Receiver<()>,
 }
 
 impl Store {
@@ -93,12 +94,14 @@ impl Store {
     /// Starts the thread of the store that `open` gives. It ends when the last handle is dropped.
     fn start(open: impl FnOnce() -> Option<Durable> + Send + 'static) -> Result<Self> {
         let (jobs, queue) = mpsc::channel::<Job>();
+        let (closing, closed) = watch::channel(());
         std::thread::Builder::new().name("store".to_owned()).spawn(move || {
+            let _closing = closing;
             if let Some(mut durable) = open() {
                 panics::run("failed to write the index store", || queue.iter().for_each(|job| job(&mut durable)));
             }
         })?;
-        Ok(Self { jobs })
+        Ok(Self { jobs, closed })
     }
 
     /// The position of the last commit. The reference also resumes from there, not from
@@ -133,6 +136,12 @@ impl Store {
             durable.on_saved = Some(Box::new(on_saved));
             Ok(())
         }));
+    }
+
+    /// Changes for the last time when the store has done every job it was given and closed its
+    /// file, which happens once every handle is dropped.
+    pub fn closed(&self) -> watch::Receiver<()> {
+        self.closed.clone()
     }
 
     /// Forgets the index and commits `position` with an empty one.

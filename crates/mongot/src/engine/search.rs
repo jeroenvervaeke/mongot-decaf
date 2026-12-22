@@ -86,8 +86,12 @@ impl Query {
                     }
                     continue;
                 }
-                node.hits(window, &live, floor, &mut found);
-                total += if known.is_none() { count(&found.docs) } else { 0 };
+                if known.is_none() && total < enough {
+                    node.hits(window, &live, floor, &mut found);
+                    total += count(&found.docs);
+                } else {
+                    node.best(window, &live, floor, &mut found);
+                }
                 let first = part.base + narrow(window * WINDOW);
                 for slot in slots(&found.scored).filter(|slot| f64::from(found.score(*slot)) > floor) {
                     let hit = Reverse((Score(found.score(slot)), Reverse(first + narrow(slot))));

@@ -352,6 +352,21 @@ pub(super) mod tests {
         Arc::new(LiveIndex::new(entry, stored, 0, Default::default()))
     }
 
+    /// A fresh initial sync can read a document twice: a scan that starts again after an error,
+    /// or the scan and then the change stream. The last version is kept, once.
+    #[test]
+    fn a_document_read_twice_during_initial_sync_is_kept_once() {
+        let engine = RwLock::new(Engine::new("i", &doc! {"mappings": {"dynamic": true}}));
+        let first = [Change::Upsert(doc! {"_id": 1, "t": "old"}), Change::Upsert(doc! {"_id": 2, "t": "x"})];
+        let again = [Change::Upsert(doc! {"_id": 1, "t": "new"}), Change::Upsert(doc! {"_id": 1, "t": "newer"})];
+        super::index(&engine, &first, None).unwrap();
+        super::index(&engine, &again, None).unwrap();
+        let engine = engine.read().unwrap();
+        assert_eq!(engine.num_docs(), 2);
+        let kept = engine.doc_of(&Bson::Int32(1)).and_then(|doc| engine.element(doc));
+        assert_eq!(kept.and_then(|kept| kept.get_str("t").ok().map(str::to_owned)).as_deref(), Some("newer"));
+    }
+
     #[test]
     fn the_documents_with_a_vector_are_counted() {
         let definition = doc! {"mappings": {"fields": {"v": {"type": "knnVector", "dimensions": 2, "similarity": "euclidean"}}}};

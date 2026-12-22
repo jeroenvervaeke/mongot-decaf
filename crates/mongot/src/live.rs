@@ -1,7 +1,7 @@
 //! One live index generation: its engines, its status and the state of its synonym mappings.
 
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use bson::Timestamp;
 
@@ -51,6 +51,8 @@ pub struct LiveIndex {
     status: RwLock<Detail<Status>>,
     /// Set once the documents that were stored before a restart can be searched.
     pub loaded: AtomicBool,
+    /// Changes for the last time once the store of the index has finished its work and closed.
+    pub store_closed: OnceLock<tokio::sync::watch::Receiver<()>>,
     /// Set when the index is dropped or replaced, which stops the work that still builds it.
     pub retired: std::sync::Arc<AtomicBool>,
     /// The type in the tag `indexType` of the meters.
@@ -79,6 +81,7 @@ impl LiveIndex {
             // the place of an index that may still turn out to serve queries.
             status: RwLock::new(Detail::new(Status::Unknown, None)),
             loaded: false.into(),
+            store_closed: OnceLock::new(),
             retired: std::sync::Arc::default(),
             kind,
             meters,

@@ -155,6 +155,7 @@ impl Replicator {
             index.set_status(Status::Failed, Some(format!("replication failed (action=drop): {e:#}")));
         };
         let mut target = opened.map_err(failed).ok()?;
+        index.store_closed.set(target.store.closed()).ok();
         target.embedder.clone_from(&self.embedder);
         Some(target)
     }

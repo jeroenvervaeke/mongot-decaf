@@ -546,6 +546,18 @@ mod tests {
         assert!(updated.parts.is_empty());
     }
 
+    /// Every `_id` of a large segment is found again, whatever its type: the quick check for an
+    /// `_id` that a segment does not hold never misses one it does hold.
+    #[test]
+    fn every_document_of_a_large_segment_is_replaced() {
+        let ids = |n: i32| [Bson::Int32(n), Bson::String(format!("id{n}")), Bson::Double(f64::from(n) + 0.5)];
+        let documents: Vec<Document> = (0..3000).flat_map(ids).map(|id| doc! {"_id": id, "title": "heat"}).collect();
+        let mut engine = engine();
+        engine.merge(vec![engine.analyze(&documents)]);
+        engine.merge(vec![engine.analyze(&documents)]);
+        assert_eq!(engine.num_docs(), 9000);
+    }
+
     /// The sources that disappear during a merge can be any of them, or all.
     #[rstest::rstest]
     fn a_merge_takes_its_place_when_sources_disappeared_meanwhile(

@@ -96,13 +96,7 @@ impl<'a> Reader<'a> {
             return None;
         }
         let dense = |part: &PartReader<'a>| match part.columns {
-            // The documents of a unique column are ascending, so the last one at its own place
-            // means every one is.
-            [column]
-                if column.unique && column.docs.last().and_then(|last| usize::try_from(*last).ok()) == column.docs.len().checked_sub(1) =>
-            {
-                Some(DenseKeys { base: part.base, keys: &column.keys, double: column.layout == Layout::Double })
-            }
+            [column] => column.keys_by_doc().map(|keys| DenseKeys { base: part.base, keys, double: column.layout == Layout::Double }),
             _ => None,
         };
         self.parts.iter().map(dense).collect()

@@ -46,6 +46,9 @@ mod plan;
 const MEASURE_PERIOD: Duration = Duration::from_secs(5);
 /// How often a server looks for a materialized view that another one writes.
 const VIEW_WAIT: Duration = Duration::from_secs(1);
+/// How long a shutdown waits for the store of an index, and of an auto-embedding index.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
+const EMBEDDING_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(300);
 const CONFIG_MANAGER: &str = "com.xgen.mongot.config.manager.DefaultConfigManager";
 const REPLICATION_MANAGER: &str = "com.xgen.mongot.replication.mongodb.MongoDbReplicationManager";
 /// Only what replicates an index can fail on its own; nothing is left to do that for a panic around it.
@@ -126,6 +129,13 @@ impl Indexes {
             generation.0.retired.store(true, Ordering::Relaxed);
             generation.1.abort();
             drop((&mut generation.1).await);
+            // A commit in progress is finished (`InitialSyncManager.awaitShutdown`).
+            if let Some(mut closed) = generation.0.store_closed.get().cloned() {
+                let timeout = if generation.0.embedding.is_some() { EMBEDDING_SHUTDOWN_TIMEOUT } else { SHUTDOWN_TIMEOUT };
+                if tokio::time::timeout(timeout, async { while closed.changed().await.is_ok() {} }).await.is_err() {
+                    crate::log::crash("timed out waiting to shut down", "an index store is still busy");
+                }
+            }
         }
         if let Some(views) = &self.views {
             views.stop().await;
@@ -471,6 +481,7 @@ mod tests {
         assert!(all(&indexes).is_empty());
         // Only this test still holds the index: the task that replicated into it is gone.
         assert!(replicated.iter().all(|index| Arc::strong_count(index) == 1));
+        assert!(replicated.iter().all(|index| index.store_closed.get().is_some_and(|closed| closed.has_changed().is_err())));
     }
 
     /// Ends the server as a crash does: nothing more is written.

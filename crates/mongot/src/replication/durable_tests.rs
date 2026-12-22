@@ -328,3 +328,20 @@ async fn a_store_of_an_older_layout_is_refused() {
     drop(database);
     assert!(ids_of(&path, "index").await.is_err());
 }
+
+/// A shutdown waits for a commit that is still being written, as the reference does.
+#[tokio::test]
+async fn a_store_is_closed_only_after_its_last_commit() {
+    let path = scratch("closed");
+    let (store, _) = Store::open(&path, "index".to_owned(), dynamic()).await.unwrap();
+    let documents: Vec<Document> = (0..2000).map(|id| doc! {"_id": id, "text": format!("word{id} ").repeat(50)}).collect();
+    store.apply(Position::Dropped, Some(indexed(&documents)));
+    drop(store.commit("failed to commit index"));
+    let mut closed = store.closed();
+    drop(store);
+    while closed.changed().await.is_ok() {}
+    let restored = redb::ReadOnlyDatabase::open(&*path).map(drop);
+    assert!(restored.is_ok(), "{restored:?}");
+    let (_, restored) = open(&path);
+    assert_eq!(restored.map(|index| index.num_docs()), Some(2000));
+}

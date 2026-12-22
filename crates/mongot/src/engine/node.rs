@@ -89,6 +89,8 @@ pub struct Boolean<'a> {
     /// are kept from window to window because filling them takes time.
     found: Hits,
     sums: Vec<(f64, f64)>,
+    /// The clauses that are not optional, cheapest first, as `docs` asks them.
+    order: Vec<usize>,
 }
 
 impl<'a> Node<'a> {
@@ -111,6 +113,15 @@ impl<'a> Node<'a> {
         }
         combine(&mut found, accept, |a, b| a & b);
         found
+    }
+
+    /// The matches in a window that may score above `floor`, with their scores, as [`Node::hits`]
+    /// gives them, but without all the other matches, which are not counted.
+    pub fn best(&mut self, window: usize, accept: &Mask, floor: f64, hits: &mut Hits) {
+        match self {
+            Self::Boolean(boolean) => boolean.best(window, accept, floor, hits),
+            _ => self.hits(window, accept, floor, hits),
+        }
     }
 
     /// Fills `hits` with the matching documents in a window that `accept` has, and the score of
@@ -219,7 +230,7 @@ impl<'a> Node<'a> {
             Self::Phrase(phrase) => f64::from(phrase.scorer.weight),
             Self::Near(near) => f64::from(near.boost),
             Self::Function(..) => f64::INFINITY,
-            Self::Boolean(boolean) => boolean.bounds(window).iter().sum::<f64>() * ROUNDING,
+            Self::Boolean(boolean) => boolean.bound(window) * ROUNDING,
             Self::DisMax(nodes, tie_breaker) => {
                 let bounds = nodes.iter().map(|node| node.bound(window).max(0.0));
                 let (best, others) = bounds.fold((0.0, 0.0), |(best, others), bound| (bound.max(best), others + bound.min(best)));
@@ -309,7 +320,10 @@ impl<'a> Boolean<'a> {
             });
             *node = Node::Nothing;
         }
-        Self { clauses, minimum, rare, found: Hits::default(), sums: Vec::new() }
+        let mut order: Vec<usize> =
+            (0..clauses.len()).filter(|clause| clauses.get(*clause).is_some_and(|(occur, _)| *occur != Occur::Should)).collect();
+        order.sort_by_cached_key(|clause| clauses.get(*clause).map(|(_, node)| node.cost()));
+        Self { clauses, minimum, rare, found: Hits::default(), sums: Vec::new(), order }
     }
 
     fn rare(&self, window: usize) -> &[Rare] {
@@ -318,9 +332,8 @@ impl<'a> Boolean<'a> {
 
     fn docs(&self, window: usize, accept: &Mask) -> Mask {
         let mut docs = *accept;
-        let mut clauses: Vec<&(Occur, Node<'_>)> = self.clauses.iter().filter(|(occur, _)| *occur != Occur::Should).collect();
-        clauses.sort_by_key(|(_, node)| node.cost());
-        for (occur, node) in &clauses {
+        let clauses = || self.order.iter().filter_map(|clause| self.clauses.get(*clause));
+        for (occur, node) in clauses() {
             let found = node.docs(window, &docs);
             docs = found_or_not(*occur, &docs, &found);
             if is_empty(&docs) {
@@ -328,7 +341,7 @@ impl<'a> Boolean<'a> {
             }
         }
         let optional = || self.clauses.iter().filter(|(occur, _)| *occur == Occur::Should).map(|(_, node)| node.docs(window, &docs));
-        let required = clauses.iter().any(|(occur, _)| *occur != Occur::MustNot);
+        let required = clauses().any(|(occur, _)| *occur != Occur::MustNot);
         match self.minimum.max(u32::from(!required)) {
             0 => docs,
             1 => {
@@ -351,6 +364,15 @@ impl<'a> Boolean<'a> {
                 enough
             }
         }
+    }
+
+    /// The sum of [`Boolean::bounds`], added in the same order.
+    fn bound(&self, window: usize) -> f64 {
+        let bound = |(clause, (occur, node)): (usize, &(Occur, Node<'_>))| {
+            let own = if matches!(occur, Occur::Must | Occur::Should) { node.bound(window).max(0.0) } else { 0.0 };
+            self.rare_of(window, clause).iter().fold(own, |bound, rare| bound.max(f64::from(rare.score)))
+        };
+        self.clauses.iter().enumerate().map(bound).sum()
     }
 
     /// The bounds of the clauses; 0 for those that do not score.
@@ -420,6 +442,20 @@ impl<'a> Boolean<'a> {
     fn hits(&mut self, window: usize, accept: &Mask, floor: f64, hits: &mut Hits) {
         hits.docs = self.docs(window, accept);
         hits.scored = self.candidates(window, &hits.docs, floor);
+        self.score(window, hits);
+    }
+
+    /// The same scores, of only the matches that may score above `floor`: the candidates are
+    /// found first, and only they are matched against every clause.
+    fn best(&mut self, window: usize, accept: &Mask, floor: f64, hits: &mut Hits) {
+        let candidates = self.candidates(window, accept, floor);
+        hits.docs = self.docs(window, &candidates);
+        hits.scored = hits.docs;
+        self.score(window, hits);
+    }
+
+    /// Scores the documents of `hits.scored`.
+    fn score(&mut self, window: usize, hits: &mut Hits) {
         if is_empty(&hits.scored) {
             return;
         }
