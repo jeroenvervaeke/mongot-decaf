@@ -94,7 +94,7 @@ impl<'a> Presenter<'a> {
         id.map_or_else(Document::new, |id| doc! {"$searchRootDocumentId": id})
     }
 
-    pub fn root_id(&self, hit: &Hit) -> Option<&'a bson::Bson> {
+    pub fn root_id(&self, hit: &Hit) -> Option<bson::Bson> {
         self.engine.id_of(self.engine.root_of(hit.doc))
     }
 }

@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, ensure};
-use bson::Bson;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -365,49 +364,6 @@ pub fn sorted<S: serde::Serializer, K: Ord + Serialize, V: Serialize>(map: &Hash
     let mut entries: Vec<(&K, &V)> = map.iter().collect();
     entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
     serializer.collect_map(entries)
-}
-
-/// The `_id`s of a segment, each as a BSON document, because the files have no self-describing
-/// format to hold a BSON value.
-pub mod values {
-    use super::*;
-
-    pub fn serialize<S: serde::Serializer>(values: &[Option<Bson>], serializer: S) -> Result<S::Ok, S::Error> {
-        let encode = |value: &Bson| bson::serialize_to_vec(&bson::doc! {"": value}).map_err(serde::ser::Error::custom);
-        let encoded: Vec<Option<Vec<u8>>> = values.iter().map(|value| value.as_ref().map(encode).transpose()).collect::<Result<_, _>>()?;
-        encoded.serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Option<Bson>>, D::Error> {
-        let encoded = Vec::<Option<Value>>::deserialize(deserializer)?;
-        Ok(encoded.into_iter().map(|value| value.map(|Value(value)| value)).collect())
-    }
-
-    /// A value read straight from its BSON bytes. Reading a whole document around each one took
-    /// most of the time of a restore.
-    struct Value(Bson);
-
-    impl<'de> Deserialize<'de> for Value {
-        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            deserializer.deserialize_bytes(ValueVisitor)
-        }
-    }
-
-    struct ValueVisitor;
-
-    impl serde::de::Visitor<'_> for ValueVisitor {
-        type Value = Value;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-            formatter.write_str("a value as a BSON document")
-        }
-
-        fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Value, E> {
-            let document = bson::RawDocument::from_bytes(bytes).map_err(E::custom)?;
-            let value = document.get("").map_err(E::custom)?.ok_or_else(|| E::custom("an _id without its value"))?;
-            Bson::try_from(value).map(Value).map_err(E::custom)
-        }
-    }
 }
 
 #[cfg(test)]

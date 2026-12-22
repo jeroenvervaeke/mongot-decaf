@@ -132,7 +132,7 @@ fn answer(input: &serde_json::Value) -> String {
     let run = |query: &Bson| {
         let operator = super::parse_operator(&Context::root(), query.as_document().unwrap()).map_err(|e| e.to_string())?;
         let hit = |(doc, score): (u32, f32)| {
-            let id = engine.id_of(doc).map_or_else(|| format!("?{doc}"), |id| id.clone().into_relaxed_extjson().to_string());
+            let id = engine.id_of(doc).map_or_else(|| format!("?{doc}"), |id| id.into_relaxed_extjson().to_string());
             format!("{id}:{:x}", score.to_bits())
         };
         Ok(operator.query(&engine)?.run(&engine).into_iter().map(hit).collect::<Vec<_>>().join(" "))

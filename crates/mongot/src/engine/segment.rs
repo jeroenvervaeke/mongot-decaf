@@ -13,6 +13,7 @@ use rustc_hash::{FxHashMap, FxHasher};
 use serde::{Deserialize, Serialize};
 
 use super::field::Field;
+use super::ids::Ids;
 use super::mappings::Definition;
 use super::positions::write;
 use super::sources::Sources;
@@ -26,8 +27,7 @@ use crate::definition::Norms;
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Segment {
     /// The `_id` of every document; an embedded document has none.
-    #[serde(with = "super::saved::values")]
-    pub ids: Vec<Option<Bson>>,
+    pub ids: Ids,
     /// The documents ordered by the hash of their `_id`.
     by_id: Vec<(u32, DocId)>,
     /// The documents that are not embedded in another one, as a bit set.
@@ -64,7 +64,7 @@ impl Segment {
         for document in documents {
             if let Some(id) = document.get("_id") {
                 let source = definition.is_search().then(|| bson::serialize_to_vec(document).unwrap_or_default());
-                let doc = draft.add_document(Some(id.clone()), &source.unwrap_or_default());
+                let doc = draft.add_document(Some(id), &source.unwrap_or_default());
                 document.iter().for_each(|(key, value)| draft.gather(doc, key, value, Arity::Single));
             }
         }
@@ -79,7 +79,7 @@ impl Segment {
     pub fn with_id(&self, id: &Id) -> impl Iterator<Item = DocId> {
         let from = self.by_id.partition_point(|(hash, _)| *hash < id.hash);
         let same_hash = self.by_id.get(from..).unwrap_or_default().iter().take_while(|(hash, _)| *hash == id.hash);
-        let is_same = |doc: &DocId| self.ids.get(at(*doc)).and_then(Option::as_ref).is_some_and(|own| Id::new(own).bytes == id.bytes);
+        let is_same = |doc: &DocId| self.ids.key(at(*doc)) == Some(id.bytes.as_slice());
         same_hash.map(|(_, doc)| *doc).filter(is_same)
     }
 
@@ -127,7 +127,7 @@ impl Segment {
 
     /// Orders the documents by `_id`, once all are there.
     pub fn index_ids(&mut self) {
-        let own = (0..).zip(&self.ids).filter_map(|(doc, id)| Some((Id::new(id.as_ref()?).hash, doc)));
+        let own = (0..).zip(self.ids.keys()).filter_map(|(doc, key)| Some((id_hash(key?), doc)));
         self.by_id = own.collect();
         self.by_id.sort_unstable();
         self.roots = bit_set(self.ids.len());
@@ -151,11 +151,20 @@ pub struct Id {
 
 impl Id {
     pub fn new(id: &Bson) -> Self {
-        let bytes = id_key(id);
-        let mut hasher = FxHasher::default();
-        bytes.hash(&mut hasher);
-        Self { hash: u32::try_from(hasher.finish() >> 32).unwrap_or_default(), bytes }
+        Self::of_key(id_key(id))
     }
+
+    /// The `_id` with the bytes that [`id_key`] gives.
+    pub fn of_key(bytes: Vec<u8>) -> Self {
+        Self { hash: id_hash(&bytes), bytes }
+    }
+}
+
+/// The hash of the bytes of an `_id`, by which documents are ordered in `by_id`.
+fn id_hash(bytes: &[u8]) -> u32 {
+    let mut hasher = FxHasher::default();
+    bytes.hash(&mut hasher);
+    u32::try_from(hasher.finish() >> 32).unwrap_or_default()
 }
 
 /// The bits of [`Part::may_hold`] for the `_id`s of `segment`, a power of two of them.
@@ -208,7 +217,7 @@ struct Postings {
 }
 
 impl Draft<'_> {
-    fn add_document(&mut self, id: Option<Bson>, source: &[u8]) -> DocId {
+    fn add_document(&mut self, id: Option<&Bson>, source: &[u8]) -> DocId {
         self.segment.sources.push(source);
         self.segment.ids.push(id);
         narrow(self.segment.ids.len() - 1)

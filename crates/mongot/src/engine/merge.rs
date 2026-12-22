@@ -117,7 +117,7 @@ impl Merge {
         for (number, (index, doc)) in (0..).zip(&places) {
             numbers.get_mut(*index).and_then(|numbers| numbers.get_mut(at(*doc))).into_iter().for_each(|own| *own = Some(number));
             if let Some(Part { segment: source, .. }) = sources.get(*index) {
-                segment.ids.push(source.ids.get(at(*doc)).cloned().flatten());
+                segment.ids.push_key(source.ids.key(at(*doc)));
                 segment.serials.extend(source.serials.get(at(*doc)));
                 segment.sources.push(&source.sources.bytes_to_copy(*doc).unwrap_or_default());
             }
@@ -264,7 +264,8 @@ mod tests {
         fresh.merge(vec![fresh.analyze(&live)]);
         let sorted = |engine: &Engine| {
             let hits = Query::term(&FieldName::path("title"), "heat").run(engine);
-            let mut found: Vec<_> = hits.iter().map(|(doc, score)| (engine.id_of(*doc).and_then(Bson::as_i32), score.to_bits())).collect();
+            let mut found: Vec<_> =
+                hits.iter().map(|(doc, score)| (engine.id_of(*doc).as_ref().and_then(Bson::as_i32), score.to_bits())).collect();
             found.sort_unstable();
             found
         };

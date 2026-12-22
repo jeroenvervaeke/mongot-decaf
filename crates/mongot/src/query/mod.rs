@@ -384,7 +384,7 @@ mod tests {
         let operator = parse_operator(&Context::root(), &query).map_err(|e| e.to_string())?;
         operator.validate(None)?;
         let hits = operator.query(&engine)?.run(&engine);
-        let ids = hits.iter().filter_map(|(doc, _)| engine.id_of(*doc).and_then(Bson::as_i32));
+        let ids = hits.iter().filter_map(|(doc, _)| engine.id_of(*doc).as_ref().and_then(Bson::as_i32));
         Ok(ids.collect())
     }
 

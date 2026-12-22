@@ -299,7 +299,7 @@ fn row(presenter: &Presenter<'_>, hit: &Hit, sort_values: bool, token: Option<Or
         row.insert("$searchSortValues", aggregate::numbered(&hit.sort_values));
     }
     if let Some(order) = token {
-        row.insert("$searchSequenceToken", Token::of(hit, presenter.root_id(hit)?, order));
+        row.insert("$searchSequenceToken", Token::of(hit, &presenter.root_id(hit)?, order));
     }
     row.extend(presenter.root(hit));
     encode(&row).ok()

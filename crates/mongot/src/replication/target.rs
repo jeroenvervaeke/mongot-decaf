@@ -381,7 +381,7 @@ pub(super) mod tests {
     fn titles(index: &LiveIndex, word: &str) -> Vec<Bson> {
         let engine = index.engine.read().unwrap();
         let hits = Query::term(&FieldName::path("title"), word).run(&engine);
-        hits.iter().filter_map(|(doc, _)| engine.id_of(*doc).cloned()).collect()
+        hits.iter().filter_map(|(doc, _)| engine.id_of(*doc)).collect()
     }
 
     fn upsert(id: i32, title: &str) -> Change {

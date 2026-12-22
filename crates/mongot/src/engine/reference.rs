@@ -460,7 +460,7 @@ mod tests {
             for doc in window::slots(&part.segment.roots) {
                 reference.upsert(&part.segment.sources.document(window::narrow(doc)).unwrap());
                 if window::contains(&part.deleted, doc) {
-                    reference.delete(part.segment.ids[doc].as_ref().unwrap());
+                    reference.delete(&part.segment.ids.get(doc).unwrap());
                 }
             }
         }

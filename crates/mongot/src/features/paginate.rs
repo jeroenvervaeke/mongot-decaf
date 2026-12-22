@@ -166,7 +166,7 @@ impl Position {
     /// Whether a document is the one at the position. A changed document gets a new place in the
     /// index, and must not show twice.
     pub fn is_at(&self, engine: &Engine, doc: DocId) -> bool {
-        engine.id_of(engine.root_of(doc)) == self.id.as_ref()
+        engine.id_of(engine.root_of(doc)) == self.id
     }
 }
 

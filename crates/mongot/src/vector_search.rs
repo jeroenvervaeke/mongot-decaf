@@ -213,7 +213,7 @@ fn search(app: &App, index: &LiveIndex, envelope: &Envelope, query: &VectorQuery
     let shows = envelope.explain.as_ref().is_none_or(|explain| explain.verbosity.shows_results(app.mongod_version));
     if let (Some(found), true) = (&found, shows) {
         let result = |(score, doc): &Hit| {
-            let mut result = doc! {"_id": engine.id_of(*doc)?.clone(), "$vectorSearchScore": f64::from(*score)};
+            let mut result = doc! {"_id": engine.id_of(*doc)?, "$vectorSearchScore": f64::from(*score)};
             if query.criteria.return_stored_source {
                 result.insert("storedSource", engine.stored(*doc)?);
             }

@@ -139,7 +139,7 @@ fn a_damaged_page_of_vectors_is_never_a_hit_and_cannot_be_saved_again() {
     assert!(!files.is_damaged(None));
 
     let lost = |engine: &Engine, hits: &[crate::engine::vector::Hit]| {
-        hits.iter().filter(|(_, doc)| engine.id_of(*doc).and_then(bson::Bson::as_i32).is_some_and(|id| id < 128)).count()
+        hits.iter().filter(|(_, doc)| engine.id_of(*doc).as_ref().and_then(bson::Bson::as_i32).is_some_and(|id| id < 128)).count()
     };
     for id in [3, 50, 100, 127, 1180] {
         let vector = crate::engine::vector::Vector::Float(
@@ -393,42 +393,29 @@ fn vector_query_latency() {
     run(&engine, "from files, third");
 }
 
-#[derive(Serialize, Deserialize)]
-struct Ids(#[serde(with = "values")] Vec<Option<Bson>>);
-
-/// The `_id`s come back as they were, whatever their type, and as the decoding through a whole
-/// document that the files were written for gives them.
+/// After a restore, each `_id` still replaces and deletes exactly its own document, also next to
+/// `_id`s that are equal as numbers or hold the same fields in another order.
 #[test]
-fn ids_of_every_type_are_read_back_unchanged() {
-    use bson::spec::BinarySubtype;
-    let ids = vec![
-        Some(Bson::Int32(-7)),
-        None,
-        Some(Bson::Int64(i64::MAX)),
-        Some(Bson::Double(-0.0)),
-        Some(Bson::Double(f64::NAN)),
-        Some(Bson::String("$café".into())),
-        Some(Bson::ObjectId(bson::oid::ObjectId::from_bytes([7; 12]))),
-        Some(Bson::DateTime(bson::DateTime::from_millis(-1))),
-        Some(Bson::Timestamp(bson::Timestamp { time: 1, increment: 2 })),
-        Some(Bson::Binary(bson::Binary { subtype: BinarySubtype::Generic, bytes: vec![0, 255] })),
-        Some(Bson::Binary(bson::Binary { subtype: BinarySubtype::Uuid, bytes: vec![1; 16] })),
-        Some(Bson::Binary(bson::Binary { subtype: BinarySubtype::BinaryOld, bytes: vec![2, 3] })),
-        Some(Bson::Decimal128(bson::Decimal128::from_bytes([9; 16]))),
-        Some(Bson::Document(doc! {"b": 1, "a": [1, "x", {"c": null}]})),
-        Some(Bson::Array(vec![Bson::Null, Bson::Boolean(true)])),
-        Some(Bson::Null),
-        Some(Bson::MinKey),
-        Some(Bson::MaxKey),
-        Some(Bson::Symbol("s".into())),
-        Some(Bson::RegularExpression(bson::Regex { pattern: "a.c".try_into().unwrap(), options: "ix".try_into().unwrap() })),
-        Some(Bson::JavaScriptCode("f()".into())),
-    ];
-    let bytes = postcard::to_stdvec(&Ids(ids.clone())).unwrap();
-    let Ids(read) = postcard::from_bytes(&bytes).unwrap();
-    let through_documents = |bytes: Vec<u8>| bson::deserialize_from_slice::<Document>(&bytes).unwrap().get("").cloned();
-    let encoded: Vec<Option<Vec<u8>>> = postcard::from_bytes(&bytes).unwrap();
-    let expected: Vec<Option<Bson>> = encoded.into_iter().map(|bytes| bytes.and_then(through_documents)).collect();
-    assert_eq!(format!("{read:?}"), format!("{expected:?}"));
-    assert_eq!(format!("{read:?}"), format!("{ids:?}"));
+fn every_id_is_replaced_and_deleted_after_a_restore() {
+    let ids = super::super::ids::tests::of_every_type();
+    let path = directory("ids");
+    let mut engine = Engine::new("i", &texts());
+    add(&mut engine, &ids.iter().map(|id| doc! {"_id": id.clone(), "n": 1}).collect::<Vec<_>>());
+    let saved = Files::new(path.to_path_buf()).save(&engine).unwrap();
+    let mut restored = Files::new(path.to_path_buf()).restore(&saved, Engine::new("i", &texts())).unwrap();
+    let live = |engine: &Engine| {
+        (0..window::narrow(engine.parts.iter().map(|part| part.segment.len()).sum::<usize>()))
+            .filter_map(|doc| engine.id_of(doc))
+            .map(|id| format!("{id:?}"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(live(&restored), ids.iter().map(|id| format!("{id:?}")).collect::<Vec<_>>());
+    for id in &ids {
+        add(&mut restored, &[doc! {"_id": id.clone(), "n": 2}]);
+        assert_eq!(restored.num_docs(), ids.len() as u64, "replacing {id:?}");
+    }
+    for (deleted, id) in ids.iter().enumerate() {
+        restored.delete(id);
+        assert_eq!(restored.num_docs(), (ids.len() - deleted - 1) as u64, "deleting {id:?}");
+    }
 }

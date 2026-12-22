@@ -23,7 +23,7 @@ fn indexed(documents: &[Document]) -> Engine {
 
 /// The `_id`s of the documents of `index`, which has nothing deleted, in the order of their numbers.
 fn ids(index: &Engine) -> Vec<Bson> {
-    (0..).map_while(|doc| index.id_of(doc).cloned()).collect()
+    (0..).map_while(|doc| index.id_of(doc)).collect()
 }
 
 #[test]
@@ -169,7 +169,7 @@ fn a_commit_over_damaged_vectors_forgets_the_saved_index() {
     std::fs::write(&chunk, bytes).unwrap();
     let query = crate::engine::vector::Vector::Float(vec![0.0; 8]);
     let search = crate::engine::vector::Search { field: 0, vector: &query, candidates: None, limit: 5, filter: None, average: false };
-    assert!(index.nearest(&search).iter().all(|(_, doc)| index.id_of(*doc).and_then(Bson::as_i32).is_some_and(|id| id >= 128)));
+    assert!(index.nearest(&search).iter().all(|(_, doc)| index.id_of(*doc).as_ref().and_then(Bson::as_i32).is_some_and(|id| id >= 128)));
 
     store.position = Some(Position::Steady("movies".into(), doc! {"_data": "83"}));
     store.index = Some(index);

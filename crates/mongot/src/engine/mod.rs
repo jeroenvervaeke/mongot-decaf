@@ -10,6 +10,7 @@ mod field;
 mod found;
 mod fuzzy;
 mod graph;
+mod ids;
 mod inspect;
 pub mod load;
 mod mappings;
@@ -314,8 +315,8 @@ impl Engine {
         self.vectors.append(&vectors, first);
         let mut part = Part::new(segment);
         let mut deleted = Vec::new();
-        for (doc, id) in (0..).zip(&part.segment.clone().ids) {
-            if let Some(id) = id.as_ref().map(Id::new) {
+        for (doc, key) in (0..).zip(part.segment.clone().ids.keys()) {
+            if let Some(id) = key.map(|key| Id::of_key(key.to_vec())) {
                 self.parts.iter_mut().for_each(|earlier| deleted.extend(earlier.delete_id(&id)));
                 let same = part.segment.clone();
                 for other in same.with_id(&id).filter(|other| *other < doc) {
@@ -365,10 +366,10 @@ impl Engine {
     }
 
     /// The `_id` of a live document.
-    pub fn id_of(&self, doc: DocId) -> Option<&Bson> {
+    pub fn id_of(&self, doc: DocId) -> Option<Bson> {
         let (part, own) = self.part(doc)?;
         let own = window::at(own);
-        part.segment.ids.get(own).filter(|_| !window::contains(&part.deleted, own))?.as_ref()
+        part.segment.ids.get(own).filter(|_| !window::contains(&part.deleted, own))
     }
 
     /// The part a document is in, and its number there.
@@ -455,7 +456,7 @@ mod tests {
     }
 
     fn ids(engine: &Engine, term: &str) -> Vec<Bson> {
-        Query::term(&title(), term).run(engine).iter().filter_map(|(doc, _)| engine.id_of(*doc).cloned()).collect()
+        Query::term(&title(), term).run(engine).iter().filter_map(|(doc, _)| engine.id_of(*doc)).collect()
     }
 
     fn title() -> FieldName {
