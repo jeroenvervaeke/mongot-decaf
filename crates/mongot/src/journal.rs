@@ -285,8 +285,8 @@ mod tests {
 
     use super::*;
 
-    fn scratch(name: &str, journal: Option<&str>) -> std::path::PathBuf {
-        let directory = std::env::temp_dir().join(format!("mongot-journal-{name}-{}", std::process::id()));
+    fn scratch(name: &str, journal: Option<&str>) -> crate::scratch::Scratch {
+        let directory = crate::scratch::Scratch::new(&format!("journal-{name}"));
         std::fs::create_dir_all(&directory).unwrap();
         journal.inspect(|content| std::fs::write(directory.join(CONFIG_JOURNAL), content).unwrap());
         directory

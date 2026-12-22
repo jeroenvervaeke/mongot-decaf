@@ -10,10 +10,8 @@ fn open(path: &Path) -> (Durable, Vec<Document>) {
     (durable, documents)
 }
 
-fn scratch(name: &str) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!("durable-{name}-{}", std::process::id()));
-    drop(std::fs::remove_file(&path));
-    path
+fn scratch(name: &str) -> crate::scratch::Scratch {
+    crate::scratch::Scratch::new(&format!("durable-{name}"))
 }
 
 fn upsert(document: Document) -> Write {
@@ -74,10 +72,8 @@ fn dynamic() -> Engine {
 }
 
 /// Commits two documents with the index they make, and reopens the store.
-fn reopened_with_an_index(name: &str, spoil: impl FnOnce(&Path)) -> (Option<Engine>, Vec<Document>) {
-    let path = scratch(name);
-    drop(std::fs::remove_dir_all(path.with_extension("segments")));
-    let (mut store, _) = open(&path);
+fn reopened_with_an_index(path: &Path, spoil: impl FnOnce(&Path)) -> (Option<Engine>, Vec<Document>) {
+    let (mut store, _) = open(path);
     let mut index = dynamic();
     let documents = [doc! {"_id": 1, "text": "a"}, doc! {"_id": 2, "text": "b"}];
     documents.iter().for_each(|document| index.upsert(document));
@@ -87,17 +83,18 @@ fn reopened_with_an_index(name: &str, spoil: impl FnOnce(&Path)) -> (Option<Engi
     drop(store);
     spoil(&path.with_extension("segments"));
     let mut loaded = Vec::new();
-    let (_, restored) = Durable::open(&path, "index".to_owned(), dynamic(), |mut documents| loaded.append(&mut documents)).unwrap();
+    let (_, restored) = Durable::open(path, "index".to_owned(), dynamic(), |mut documents| loaded.append(&mut documents)).unwrap();
     (restored, loaded)
 }
 
 #[test]
 fn reopening_reads_the_saved_index_instead_of_the_documents_and_deletes_files_no_commit_names() {
-    let directory = scratch("saved").with_extension("segments");
+    let scratch = scratch("saved");
+    let directory = scratch.with_extension("segments");
     let crashed = |directory: &Path| {
         ["0123.segment.tmp", "4567.vectors"].iter().for_each(|name| std::fs::write(directory.join(name), b"x").unwrap());
     };
-    let (restored, loaded) = reopened_with_an_index("saved", crashed);
+    let (restored, loaded) = reopened_with_an_index(&scratch, crashed);
     assert_eq!((restored.map(|index| index.num_docs()), loaded), (Some(2), vec![]));
     let left: Vec<String> = std::fs::read_dir(directory).unwrap().map(|file| file.unwrap().file_name().into_string().unwrap()).collect();
     assert!(
@@ -109,8 +106,8 @@ fn reopening_reads_the_saved_index_instead_of_the_documents_and_deletes_files_no
 
 #[test]
 fn the_files_of_a_commit_are_synced_before_the_commit_names_them() {
-    let directory = scratch("synced").with_extension("segments");
-    drop(std::fs::remove_dir_all(&directory));
+    let scratch = scratch("synced");
+    let directory = scratch.with_extension("segments");
     let disk = Disk { memory: redb::backends::InMemoryBackend::new(), is_full: Arc::default() };
     let database = Database::builder().create_with_backend(disk).unwrap();
     let (files, mut index) = (Files::new(directory.clone()), dynamic());
@@ -152,7 +149,7 @@ fn opened_with_damage(name: &str, damage: fn(&mut Vec<u8>)) {
             std::fs::write(path, bytes).unwrap();
         }
     };
-    let (restored, loaded) = reopened_with_an_index(name, spoil);
+    let (restored, loaded) = reopened_with_an_index(&scratch(name), spoil);
     println!("restored {} loaded {}", restored.is_some(), loaded.len());
 }
 

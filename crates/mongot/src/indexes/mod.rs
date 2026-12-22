@@ -329,7 +329,7 @@ async fn follow_view(
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     use bson::{Document, doc};
 
@@ -360,9 +360,8 @@ mod tests {
         Indexes::new(store, Replicator::new(SyncSource::none(), Settings::of_tests(), data), None, Journal::new(data), last_run)
     }
 
-    fn data_directory(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("indexes-{name}-{}", std::process::id()));
-        std::fs::remove_dir_all(&path).ok();
+    fn data_directory(name: &str) -> crate::scratch::Scratch {
+        let path = crate::scratch::Scratch::new(&format!("indexes-{name}"));
         std::fs::create_dir_all(&path).unwrap();
         path
     }

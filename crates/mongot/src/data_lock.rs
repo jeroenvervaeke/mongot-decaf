@@ -28,7 +28,7 @@ mod tests {
 
     #[test]
     fn a_second_lock_fails_until_the_first_is_dropped() {
-        let directory = std::env::temp_dir().join(format!("mongot-lock-{}", bson::oid::ObjectId::new()));
+        let directory = crate::scratch::Scratch::new("lock");
         std::fs::create_dir_all(&directory).expect("temp dir");
 
         let first = lock(&directory).expect("first lock");
@@ -39,7 +39,5 @@ mod tests {
         );
         drop(first);
         assert!(lock(&directory).is_ok());
-
-        std::fs::remove_dir_all(&directory).expect("cleanup");
     }
 }

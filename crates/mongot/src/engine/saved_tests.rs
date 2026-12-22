@@ -8,11 +8,10 @@ use super::super::window;
 use super::*;
 use crate::definition::{IndexKind, parse_stored};
 use crate::engine::vector::Schema;
+use crate::scratch::Scratch;
 
-fn directory(name: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("saved-{name}-{}", std::process::id()));
-    drop(std::fs::remove_dir_all(&path));
-    path
+fn directory(name: &str) -> Scratch {
+    Scratch::new(&format!("saved-{name}"))
 }
 
 fn texts() -> Document {
@@ -81,9 +80,10 @@ fn chunk_files(saved: &Saved) -> Vec<String> {
 fn a_saved_index_reads_back_the_same() {
     let path = directory("same");
     let engine = text_engine();
-    let mut files = Files::new(path.clone());
+    let mut files = Files::new(path.to_path_buf());
     let saved = files.save(&engine).unwrap();
-    let restored = Files::new(path).restore(&Saved::decode(&saved.encode().unwrap()).unwrap(), Engine::new("i", &texts())).unwrap();
+    let restored =
+        Files::new(path.to_path_buf()).restore(&Saved::decode(&saved.encode().unwrap()).unwrap(), Engine::new("i", &texts())).unwrap();
     let (restored_parts, parts) = (encoded(&restored), encoded(&engine));
     assert_eq!(restored_parts.len(), parts.len());
     for (place, (restored, part)) in restored_parts.iter().zip(&parts).enumerate() {
@@ -99,8 +99,8 @@ fn a_saved_index_reads_back_the_same() {
 fn saved_vectors_read_back_the_same() {
     let path = directory("vectors");
     let (engine, empty) = vector_engine();
-    let saved = Files::new(path.clone()).save(&engine).unwrap();
-    let restored = Files::new(path).restore(&saved, empty).unwrap();
+    let saved = Files::new(path.to_path_buf()).save(&engine).unwrap();
+    let restored = Files::new(path.to_path_buf()).restore(&saved, empty).unwrap();
     assert_eq!(encoded(&restored), encoded(&engine));
     assert_eq!(restored.vectors.schema.fields.len(), 1);
 }
@@ -109,7 +109,7 @@ fn saved_vectors_read_back_the_same() {
 fn a_commit_writes_only_the_new_vectors_until_a_copy_without_the_deleted_ones_starts_anew() {
     let path = directory("chunks");
     let (mut engine, empty) = vector_engine();
-    let mut files = Files::new(path.clone());
+    let mut files = Files::new(path.to_path_buf());
     let first = files.save(&engine).unwrap();
     assert_eq!(chunk_ends(&first), [[1200]]);
 
@@ -126,7 +126,7 @@ fn a_commit_writes_only_the_new_vectors_until_a_copy_without_the_deleted_ones_st
     let third = files.save(&engine).unwrap();
     assert_eq!(chunk_ends(&third), [[1200, 1400]]);
     files.sweep(Some(&third));
-    let restored = Files::new(path.clone()).restore(&third, empty).unwrap();
+    let restored = Files::new(path.to_path_buf()).restore(&third, empty).unwrap();
     assert_eq!(encoded(&restored), encoded(&engine));
 
     (0..1100).for_each(|id| engine.delete(&bson::Bson::Int32(id)));
@@ -136,7 +136,7 @@ fn a_commit_writes_only_the_new_vectors_until_a_copy_without_the_deleted_ones_st
     let fourth = files.save(&engine).unwrap();
     assert_eq!(chunk_ends(&fourth), [[300]]);
     assert!(chunk_files(&third).iter().all(|file| !chunk_files(&fourth).contains(file)));
-    let restored = Files::new(path).restore(&fourth, vector_engine().1).unwrap();
+    let restored = Files::new(path.to_path_buf()).restore(&fourth, vector_engine().1).unwrap();
     assert_eq!(encoded(&restored), encoded(&engine));
 }
 
@@ -144,7 +144,7 @@ fn a_commit_writes_only_the_new_vectors_until_a_copy_without_the_deleted_ones_st
 fn a_segment_is_written_once_and_merged_ones_are_swept() {
     let path = directory("once");
     let mut engine = Engine::new("i", &texts());
-    let mut files = Files::new(path.clone());
+    let mut files = Files::new(path.to_path_buf());
     add(&mut engine, &documents(10));
     let first = files.save(&engine).unwrap();
     add(&mut engine, &documents(5));
@@ -169,12 +169,12 @@ fn a_bad_file_is_not_read(#[case] spoil: fn(&mut Vec<u8>), #[case] reason: &str)
     let path = directory(reason.replace(' ', "-").as_str());
     let mut engine = Engine::new("i", &texts());
     add(&mut engine, &documents(3));
-    let saved = Files::new(path.clone()).save(&engine).unwrap();
+    let saved = Files::new(path.to_path_buf()).save(&engine).unwrap();
     let file = path.join(&saved.parts[0].file);
     let mut bytes = std::fs::read(&file).unwrap();
     spoil(&mut bytes);
     std::fs::write(&file, bytes).unwrap();
-    let error = Files::new(path).restore(&saved, Engine::new("i", &texts())).unwrap_err();
+    let error = Files::new(path.to_path_buf()).restore(&saved, Engine::new("i", &texts())).unwrap_err();
     assert!(format!("{error:#}").contains(reason), "{error:#}");
 }
 
@@ -202,7 +202,7 @@ fn bytes_written_per_commit() {
     }
     super::super::compact(&engine);
     let path = directory("per-commit");
-    let mut files = Files::new(path.clone());
+    let mut files = Files::new(path.to_path_buf());
     let mut written: std::collections::HashSet<String> = std::collections::HashSet::new();
     for commit in 0..=20 {
         if commit > 0 {

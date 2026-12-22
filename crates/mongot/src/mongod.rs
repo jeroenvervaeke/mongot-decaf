@@ -355,7 +355,7 @@ mod tests {
     #[case(0o644, false)]
     #[case(0o640, false)]
     fn a_secret_must_be_readable_by_its_owner_only(#[case] mode: u32, #[case] accepted: bool) {
-        let path = std::env::temp_dir().join(format!("mongot-secret-{mode:o}-{}", std::process::id()));
+        let path = crate::scratch::Scratch::new(&format!("secret-{mode:o}"));
         std::fs::write(&path, " secret\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
         assert_eq!(read_secret(path.to_str().unwrap()).ok(), accepted.then(|| "secret".to_owned()));

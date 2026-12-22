@@ -352,8 +352,7 @@ pub(super) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_restart_finds_what_was_committed_in_the_same_order() {
-        let path = std::env::temp_dir().join(format!("target-restart-{}", std::process::id()));
-        drop(std::fs::remove_file(&path));
+        let path = crate::scratch::Scratch::new("target-restart");
         let steady = Position::Steady("movies".into(), doc! {"_data": "82"});
         let mut target = IndexTarget::open(&path, index(), None).await.unwrap();
         target.apply(vec![upsert(3, "heat"), upsert(1, "heat"), upsert(2, "ronin")], steady.clone()).await.unwrap();
@@ -377,8 +376,7 @@ pub(super) mod tests {
     #[case::rebuilt("rebuilt")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_restart_serves_the_index_only_once_it_is_whole(#[case] from: &str) {
-        let path = std::env::temp_dir().join(format!("target-whole-{from}-{}", std::process::id()));
-        drop((std::fs::remove_file(&path), std::fs::remove_dir_all(path.with_extension("segments"))));
+        let path = crate::scratch::Scratch::new(&format!("target-whole-{from}"));
         let mut target = IndexTarget::open(&path, index(), None).await.unwrap();
         let steady = Position::Steady("movies".into(), doc! {"_data": "82"});
         target.apply((0..20_000).map(|id| upsert(id, "heat")).collect(), steady).await.unwrap();
@@ -411,7 +409,7 @@ pub(super) mod tests {
     #[case::foreign(b"a file of something else")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_without_a_whole_store_becomes_an_empty_one(#[case] content: &[u8]) {
-        let path = std::env::temp_dir().join(format!("target-unreadable-{}-{}", content.len(), std::process::id()));
+        let path = crate::scratch::Scratch::new(&format!("target-unreadable-{}", content.len()));
         std::fs::write(&path, content).unwrap();
         let index = index();
         let mut target = IndexTarget::open(&path, index.clone(), None).await.unwrap();
@@ -422,8 +420,7 @@ pub(super) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_store_that_is_in_use_is_left_alone() {
-        let path = std::env::temp_dir().join(format!("target-in-use-{}", std::process::id()));
-        drop(std::fs::remove_file(&path));
+        let path = crate::scratch::Scratch::new("target-in-use");
         let mut target = IndexTarget::open(&path, index(), None).await.unwrap();
         assert!(IndexTarget::open(&path, index(), None).await.is_err());
         target.apply(vec![upsert(1, "heat")], Position::Dropped).await.unwrap();

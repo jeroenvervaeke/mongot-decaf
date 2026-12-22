@@ -235,11 +235,12 @@ fn append(mut file: File, document: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn ftdc(megabytes: u64) -> Ftdc {
-        let path = std::env::temp_dir().join(format!("mongot-ftdc-{}", bson::oid::ObjectId::new()));
+    /// An `Ftdc` in a scratch folder, which goes when the returned `Scratch` is dropped.
+    fn ftdc(megabytes: u64) -> (crate::scratch::Scratch, Ftdc) {
+        let path = crate::scratch::Scratch::new("ftdc");
         let mut ftdc = Ftdc::initialize(&path, &config::Ftdc::default(), doc! {"serverId": "x"}).unwrap();
         ftdc.directory_size = megabytes << 20;
-        ftdc
+        (path, ftdc)
     }
 
     #[test]
@@ -263,7 +264,7 @@ mod tests {
 
     #[test]
     fn a_chunk_has_the_first_sample_and_the_packed_differences() {
-        let mut ftdc = ftdc(1);
+        let (_scratch, mut ftdc) = ftdc(1);
         add(&mut ftdc, SAMPLES_PER_CHUNK, "a");
         let archive = documents(&ftdc.archive);
         assert_eq!(archive[0].get_document("doc").unwrap().get_str("type").unwrap(), "mongot");
@@ -278,12 +279,11 @@ mod tests {
         let minus_307 = [0xCD, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
         let expected = [&[3, 0, 0, 0, 49, 0, 0, 0][..], &[1; 49], &[0, 48], &[0, 1], &minus_307, &[0, 45]].concat();
         assert_eq!(rest, expected);
-        std::fs::remove_dir_all(ftdc.directory.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn new_meters_start_a_new_chunk_and_a_restart_keeps_the_interim_one() {
-        let mut first = ftdc(1);
+        let (_scratch, mut first) = ftdc(1);
         add(&mut first, 12, "a");
         assert_eq!(documents(&first.interim()).len(), 1);
         add(&mut first, 10, "c");
@@ -292,12 +292,11 @@ mod tests {
         let second = Ftdc::initialize(&path, &config::Ftdc::default(), doc! {}).unwrap();
         assert_eq!(documents(&second.archive).len(), 2);
         assert!(!second.interim().exists() && second.archive != first.archive);
-        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
     fn a_full_archive_is_rotated_and_the_oldest_files_go_when_the_directory_is_full() {
-        let mut ftdc = ftdc(0);
+        let (_scratch, mut ftdc) = ftdc(0);
         let oldest = ftdc.archive.clone();
         ftdc.file_size = 0;
         add(&mut ftdc, SAMPLES_PER_CHUNK, "a");
@@ -305,6 +304,5 @@ mod tests {
         ftdc.directory_size = 1 << 20;
         add(&mut ftdc, SAMPLES_PER_CHUNK, "a");
         assert_eq!(std::fs::read_dir(&ftdc.directory).unwrap().count(), 2);
-        std::fs::remove_dir_all(ftdc.directory.parent().unwrap()).unwrap();
     }
 }

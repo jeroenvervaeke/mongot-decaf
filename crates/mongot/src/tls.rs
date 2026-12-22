@@ -144,7 +144,7 @@ mod tests {
 
     /// Writes the certificate with the key at `at`, and the password file, and reads them back.
     fn load(at: usize, password: Option<&str>) -> Result<String, TlsError> {
-        let directory = std::env::temp_dir().join(format!("mongot-key-{}", bson::oid::ObjectId::new()));
+        let directory = crate::scratch::Scratch::new("key");
         std::fs::create_dir(&directory).unwrap();
         let path = |name: &str| directory.join(name).to_str().unwrap().to_owned();
         std::fs::write(path("pem"), format!("{CERTIFICATE}{}", key(at))).unwrap();
@@ -153,9 +153,7 @@ mod tests {
             std::fs::set_permissions(path("password"), std::fs::Permissions::from_mode(0o600)).unwrap();
             path("password")
         });
-        let loaded = certificate_and_key(&path("pem"), password_file.as_deref());
-        std::fs::remove_dir_all(directory).unwrap();
-        loaded
+        certificate_and_key(&path("pem"), password_file.as_deref())
     }
 
     #[rstest]

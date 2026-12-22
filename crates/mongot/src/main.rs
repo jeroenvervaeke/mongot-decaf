@@ -35,6 +35,8 @@ mod panics;
 mod query;
 mod replication;
 mod scoped;
+#[cfg(test)]
+mod scratch;
 mod search;
 mod server;
 mod server_state;
