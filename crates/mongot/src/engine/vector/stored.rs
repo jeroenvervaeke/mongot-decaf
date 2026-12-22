@@ -7,7 +7,8 @@
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Write};
-use std::ops::Deref;
+use std::ops::{Deref, Range};
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -20,6 +21,10 @@ use crate::engine::pages::{self, Caching};
 /// The bytes a page of rows holds at most, unless one row is larger: searches read rows at random,
 /// so a page is about what the disk reads at once.
 const PAGE_BYTES: usize = 4096;
+/// The pages that a scan reads at once past the cache.
+const RUN_PAGES: usize = 64;
+/// A run of which fewer than one page in this many has accepted rows is read through the cache.
+const FEW: usize = 4;
 
 /// The values of rows, `width` per row. A clone is cheap and does not see later changes.
 #[derive(Debug, Clone)]
@@ -41,8 +46,9 @@ pub struct Damaged;
 #[derive(Debug)]
 pub struct ChunkFile {
     file: File,
-    /// The key of its pages in the cache.
+    /// The key of its pages in the cache, and of its runs of pages, which scans keep there.
     id: u64,
+    runs: u64,
     /// Where the body starts.
     body: u64,
     width: usize,
@@ -121,6 +127,38 @@ impl<T: Element> Vectors<T> {
             }
             Some(Block::Disk(extents)) => page_of(extents, row % BLOCK, Caching::Keep).unwrap_or(RowRef::Memory(&[])),
             None => RowRef::Memory(&[]),
+        }
+    }
+
+    /// Visits the accepted rows of `range` with their values, in order. A row whose values cannot
+    /// be read is left out. Rows in files come a page at a time: from the cache when all of their
+    /// file fits in it, else read past the cache in runs of pages, so that a scan of more rows than
+    /// the cache holds neither looks up every row nor pushes out what other searches read.
+    pub fn scan(&self, range: Range<usize>, accepted: impl Fn(usize) -> bool, mut visit: impl FnMut(usize, &[T])) {
+        let mut row = range.start;
+        while row < range.end {
+            let (first, end) = (row - row % BLOCK, (row - row % BLOCK + BLOCK).min(range.end));
+            match self.blocks.get(row / BLOCK) {
+                Some(Block::Disk(extents)) => {
+                    for (number, extent) in extents.iter().enumerate() {
+                        let until = extents.get(number + 1).map_or(BLOCK, |next| next.from);
+                        let own = (row - first).max(extent.from)..(end - first).min(until);
+                        let to_row = |at: usize| first + extent.from + at - extent.row;
+                        let rows = extent.row + own.start.saturating_sub(extent.from)..extent.row + own.end.saturating_sub(extent.from);
+                        let through = Through::of::<T>(&extent.file);
+                        extent.file.scan(rows, through, |at| accepted(to_row(at)), |at, values| visit(to_row(at), values));
+                    }
+                }
+                Some(Block::Memory(_)) | None => {
+                    for row in (row..end).filter(|row| accepted(*row)) {
+                        let values = self.row(row);
+                        if values.len() == self.width {
+                            visit(row, &values);
+                        }
+                    }
+                }
+            }
+            row = end;
         }
     }
 
@@ -227,7 +265,7 @@ pub fn body_bytes<T: Element>(width: usize, rows: usize) -> u64 {
 impl ChunkFile {
     /// A file whose body, from `body` on, holds `rows` rows of `width` values.
     pub fn new(file: File, body: u64, width: usize, rows: usize) -> Arc<Self> {
-        Arc::new(Self { file, id: pages::file_id(), body, width, rows, damaged: false.into() })
+        Arc::new(Self { file, id: pages::file_id(), runs: pages::file_id(), body, width, rows, damaged: false.into() })
     }
 
     /// Whether a page of the file could not be read.
@@ -237,6 +275,93 @@ impl ChunkFile {
 
     pub fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// Visits the accepted rows of `rows` with their values, as [`Vectors::scan`] does.
+    fn scan<T: Element>(&self, rows: Range<usize>, through: Through, accepted: impl Fn(usize) -> bool, mut visit: impl FnMut(usize, &[T])) {
+        let (per_page, width) = (page_rows::<T>(self.width), self.width);
+        let in_pages = |pages: Range<usize>| (pages.start * per_page).max(rows.start)..(pages.end * per_page).min(rows.end);
+        // Visits the accepted rows of `rows` in `values`, which start at the row `first`.
+        let mut visit_rows = |first: usize, values: &[T], rows: Range<usize>| {
+            for row in rows.filter(|row| accepted(*row)) {
+                let at = (row - first) * width;
+                values.get(at..at + width).into_iter().for_each(|values| visit(row, values));
+            }
+        };
+        let pages = rows.start / per_page..rows.end.div_ceil(per_page);
+        let all_pages = self.rows.div_ceil(per_page);
+        let mut buffers = Buffers::default();
+        // Runs start at a multiple of their length, so that each one has a place in the cache.
+        for start in (pages.start - pages.start % RUN_PAGES..pages.end).step_by(RUN_PAGES) {
+            let whole = start..(start + RUN_PAGES).min(all_pages);
+            let run = whole.start.max(pages.start)..whole.end.min(pages.end);
+            if let Some(values) = (through == Through::Cache).then(|| self.cached_run::<T>(whole)).flatten() {
+                visit_rows(start * per_page, &values, in_pages(run));
+                continue;
+            }
+            // Few accepted pages are read through the cache, as single rows are: a filter that
+            // keeps few rows finds them there the next time. Else only the pages with accepted
+            // rows are read, past the cache, those next to each other at once.
+            let wanted: Vec<usize> = run.clone().filter(|page| in_pages(*page..page + 1).any(&accepted)).collect();
+            if wanted.len() * FEW < run.len() {
+                for page in wanted {
+                    let values = self.page::<T>(page, Caching::Keep);
+                    values.into_iter().for_each(|values| visit_rows(page * per_page, &values, in_pages(page..page + 1)));
+                }
+                continue;
+            }
+            for span in wanted.chunk_by(|a, b| a + 1 == *b) {
+                let from = span.first().copied().unwrap_or_default();
+                let mut visit_page = |page: usize, values: &[T]| visit_rows(page * per_page, values, in_pages(page..page + 1));
+                self.run(from..from + span.len(), &mut buffers, &mut visit_page);
+            }
+        }
+    }
+
+    /// The values of a whole run of pages from the cache, read into it if they are not there yet.
+    /// None when a page of the run cannot be read.
+    fn cached_run<T: Element>(&self, run: Range<usize>) -> Option<Arc<[T]>> {
+        let load = || {
+            let (mut values, mut whole) = (Vec::new(), 0);
+            self.run(run.clone(), &mut Buffers::default(), |_, page: &[T]| {
+                values.extend_from_slice(page);
+                whole += 1;
+            });
+            (whole == run.len()).then(|| T::into_page(values)).ok_or(io::ErrorKind::InvalidData.into())
+        };
+        let found = pages::page(self.runs, u64::try_from(run.start).unwrap_or(u64::MAX), Caching::Keep, load);
+        found.ok().and_then(|page| T::from_page(&page))
+    }
+
+    /// Visits the pages of a run that can be read, read past the cache at once.
+    fn run<T: Element>(&self, pages: Range<usize>, buffers: &mut Buffers<T>, mut visit_page: impl FnMut(usize, &[T])) {
+        let per_page = page_rows::<T>(self.width);
+        let stride = per_page * self.width * T::SIZE + 4;
+        let end = (pages.end * per_page).min(self.rows);
+        let len = (end.saturating_sub(pages.start * per_page)) * self.width * T::SIZE + pages.len() * 4;
+        buffers.bytes.resize(len, 0);
+        let offset = self.body + u64::try_from(stride * pages.start).unwrap_or(u64::MAX);
+        if let Err(e) = self.file.read_exact_at(&mut buffers.bytes, offset) {
+            self.warn(&e);
+            return;
+        }
+        for (page, checked) in pages.zip(buffers.bytes.chunks(stride)) {
+            let (bytes, sum) = checked.split_at(checked.len().saturating_sub(4));
+            if sum == crc32fast::hash(bytes).to_le_bytes() {
+                buffers.values.clear();
+                T::extend_le(bytes, &mut buffers.values);
+                visit_page(page, &buffers.values);
+            } else {
+                self.warn(&io::Error::new(io::ErrorKind::InvalidData, "the checksum of a page does not match"));
+            }
+        }
+    }
+
+    /// Logs the first page of the file that cannot be read.
+    fn warn(&self, e: &io::Error) {
+        if !self.damaged.swap(true, Ordering::Relaxed) {
+            crate::warn!("com.xgen.mongot.index.lucene", "Failed to read vectors from the disk", "error" => e.to_string());
+        }
     }
 
     /// A page of values, read and checked once and then kept in the cache while it is used.
@@ -252,10 +377,7 @@ impl ChunkFile {
         match found {
             Ok(page) => T::from_page(&page),
             Err(e) => {
-                if self.damaged.swap(true, Ordering::Relaxed) {
-                    return None;
-                }
-                crate::warn!("com.xgen.mongot.index.lucene", "Failed to read vectors from the disk", "error" => e.to_string());
+                self.warn(&e);
                 None
             }
         }
@@ -293,6 +415,32 @@ impl<'de, T: Element + Deserialize<'de>> Deserialize<'de> for Vectors<T> {
         values.chunks(width.max(1)).take(rows).for_each(|row| vectors.push(row));
         (vectors.rows..rows).for_each(|_| vectors.push(&[]));
         Ok(vectors)
+    }
+}
+
+/// What reads past the cache reuse.
+struct Buffers<T> {
+    bytes: Vec<u8>,
+    values: Vec<T>,
+}
+
+impl<T> Default for Buffers<T> {
+    fn default() -> Self {
+        Self { bytes: Vec::new(), values: Vec::new() }
+    }
+}
+
+/// How a scan reads the pages of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Through {
+    Cache,
+    /// Past the cache, in runs of pages.
+    Runs,
+}
+
+impl Through {
+    fn of<T: Element>(file: &ChunkFile) -> Self {
+        if pages::fits(body_bytes::<T>(file.width, file.rows)) { Self::Cache } else { Self::Runs }
     }
 }
 

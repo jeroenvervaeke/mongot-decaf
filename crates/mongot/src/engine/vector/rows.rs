@@ -323,16 +323,41 @@ impl<T: Element> Upkeep<T> {
 /// The `count` accepted rows that `near` finds nearest, in no order. When other queries run, the
 /// rows are shared out over fewer threads.
 pub fn scan(rows: std::ops::Range<usize>, accepted: Option<&[u64]>, count: usize, near: impl Fn(usize) -> f32 + Sync) -> Vec<Near> {
-    let parts = load::threads().min(rows.len() / SCAN).max(1);
-    let part = |part: usize| {
-        let of = |part: usize| rows.start + rows.len() * part / parts;
+    in_parts(rows, |part| {
         let mut nearest = Nearest::new(count);
-        for row in (of(part)..of(part + 1)).filter(|row| accepted.is_none_or(|accepted| bit(accepted, *row))) {
+        for row in part.filter(|row| accepted.is_none_or(|accepted| bit(accepted, *row))) {
             nearest.add(Near(near(row), Row::try_from(row).unwrap_or(Row::MAX)));
         }
         nearest.into_sorted()
-    };
-    if parts == 1 { part(0) } else { (0..parts).into_par_iter().flat_map_iter(part).collect() }
+    })
+}
+
+/// What [`scan`] finds when `near` scores the values of rows: they are read in the order they
+/// are stored ([`Vectors::scan`]). A row whose values cannot be read is left out.
+pub fn scan_values<T: Element>(
+    data: &Vectors<T>,
+    rows: std::ops::Range<usize>,
+    accepted: Option<&[u64]>,
+    count: usize,
+    near: impl Fn(usize, &[T]) -> f32 + Sync,
+) -> Vec<Near> {
+    in_parts(rows, |part| {
+        let mut nearest = Nearest::new(count);
+        let is_accepted = |row: usize| accepted.is_none_or(|accepted| bit(accepted, row));
+        data.scan(part, is_accepted, |row, values| nearest.add(Near(near(row, values), Row::try_from(row).unwrap_or(Row::MAX))));
+        nearest.into_sorted()
+    })
+}
+
+/// What `part` finds in each part of `rows`, a part per thread that is free.
+fn in_parts(rows: std::ops::Range<usize>, part: impl Fn(std::ops::Range<usize>) -> Vec<Near> + Sync) -> Vec<Near> {
+    let parts = load::threads().min(rows.len() / SCAN).max(1);
+    let of = |part: usize| rows.start + rows.len() * part / parts;
+    if parts == 1 {
+        part(rows.clone())
+    } else {
+        (0..parts).into_par_iter().flat_map_iter(|number| part(of(number)..of(number + 1))).collect()
+    }
 }
 
 #[inline]

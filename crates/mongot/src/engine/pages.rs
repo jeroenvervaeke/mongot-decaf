@@ -46,6 +46,12 @@ pub fn page(id: u64, number: u64, caching: Caching, read: impl FnOnce() -> io::R
     }
 }
 
+/// Whether `bytes` of pages take at most half of the cache, so that reading them all through it
+/// leaves room for others.
+pub fn fits(bytes: u64) -> bool {
+    bytes <= cache().capacity() / 2
+}
+
 /// Whether the cache holds the page `number` of the file `id`.
 #[cfg(test)]
 pub fn is_cached(id: u64, number: u64) -> bool {

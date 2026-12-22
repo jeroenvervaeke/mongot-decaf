@@ -14,7 +14,14 @@ pub trait Element: Copy + Default + Send + Sync + 'static {
     /// Its values as they are in a file, little-endian.
     fn write_le(values: &[Self], out: &mut Vec<u8>);
 
-    fn read_le(bytes: &[u8]) -> Vec<Self>;
+    fn read_le(bytes: &[u8]) -> Vec<Self> {
+        let mut values = Vec::with_capacity(bytes.len() / Self::SIZE);
+        Self::extend_le(bytes, &mut values);
+        values
+    }
+
+    /// Adds the values of `bytes` to `values`.
+    fn extend_le(bytes: &[u8], values: &mut Vec<Self>);
 
     fn into_page(values: Vec<Self>) -> Page;
 
@@ -43,8 +50,8 @@ impl Element for f32 {
         values.iter().for_each(|value| out.extend_from_slice(&value.to_le_bytes()));
     }
 
-    fn read_le(bytes: &[u8]) -> Vec<Self> {
-        bytes.chunks_exact(4).filter_map(|value| <[u8; 4]>::try_from(value).ok()).map(Self::from_le_bytes).collect()
+    fn extend_le(bytes: &[u8], values: &mut Vec<Self>) {
+        values.extend(bytes.chunks_exact(4).filter_map(|value| <[u8; 4]>::try_from(value).ok()).map(Self::from_le_bytes));
     }
 
     fn into_page(values: Vec<Self>) -> Page {
@@ -83,8 +90,8 @@ impl Element for i8 {
         out.extend(values.iter().map(|value| value.cast_unsigned()));
     }
 
-    fn read_le(bytes: &[u8]) -> Vec<Self> {
-        bytes.iter().map(|byte| byte.cast_signed()).collect()
+    fn extend_le(bytes: &[u8], values: &mut Vec<Self>) {
+        values.extend(bytes.iter().map(|byte| byte.cast_signed()));
     }
 
     fn into_page(values: Vec<Self>) -> Page {
@@ -117,8 +124,8 @@ impl Element for u8 {
         out.extend_from_slice(values);
     }
 
-    fn read_le(bytes: &[u8]) -> Vec<Self> {
-        bytes.to_vec()
+    fn extend_le(bytes: &[u8], values: &mut Vec<Self>) {
+        values.extend_from_slice(bytes);
     }
 
     fn into_page(values: Vec<Self>) -> Page {

@@ -55,11 +55,12 @@ pub fn store_cache_bytes() -> usize {
 }
 
 /// The cache of pages of vectors read from files, which every index shares: a 16th of the
-/// limit, from 16 to 256 MB.
+/// limit, at least 16 MB, and a quarter of what the limit has above 4 GB. Exact searches read
+/// every row, so with memory to spare the rows had better all fit.
 pub fn page_cache_bytes() -> usize {
-    let bytes = (limit() / 16.0).clamp(16.0 * MEGABYTE, 256.0 * MEGABYTE);
-    // In range by the clamp.
-    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::as_conversions, reason = "clamped above")]
+    let bytes = (limit() / 16.0 + (limit() - 4096.0 * MEGABYTE).max(0.0) / 4.0).max(16.0 * MEGABYTE);
+    // Positive, and far below the largest usize.
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::as_conversions, reason = "at least 16 MB")]
     let bytes = bytes as usize;
     bytes
 }

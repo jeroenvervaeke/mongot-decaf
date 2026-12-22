@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::blocks::Blocks;
 use super::quantize::{Quantized, Quantizer};
-use super::rows::{Element, Rows, Serial, Upkeep, index, scan};
+use super::rows::{Element, Rows, Serial, Upkeep, index, scan, scan_values};
 use super::schema::Field;
 use super::{Search, Vector, kernels};
 use crate::definition::{Quantization, VectorSimilarity};
@@ -169,12 +169,14 @@ impl Column {
         match search.vector {
             Vector::Float(query) => self.search_floats(field, query, search, matching),
             Vector::Int8(query) => {
-                let score = |row| score_bytes(field.similarity, query, &self.bytes.data.row(row));
-                documents(field, search, &self.bytes, find(field, search, &self.bytes, query, matching, score), score)
+                let near = |_, values: &[i8]| score_bytes(field.similarity, query, values);
+                let found = find(field, search, &self.bytes, query, matching, near, Reads::Values);
+                documents(field, search, &self.bytes, found, |row| near(row, &self.bytes.data.row(row)))
             }
             Vector::Bit(query) => {
-                let score = |row| score_bits(query, &self.bits.data.row(row));
-                documents(field, search, &self.bits, find(field, search, &self.bits, query, matching, score), score)
+                let near = |_, values: &[u8]| score_bits(query, values);
+                let found = find(field, search, &self.bits, query, matching, near, Reads::Values);
+                documents(field, search, &self.bits, found, |row| near(row, &self.bits.data.row(row)))
             }
             Vector::Float16(_) => Vec::new(),
         }
@@ -186,15 +188,17 @@ impl Column {
         let (rows, query_norm) = (&self.floats, f32::norm(query));
         let raw = |row: &[f32], norm: f32| score_floats(field.similarity, query, query_norm, row, norm);
         let bulk_norm = kernels::simd::bulk_dot(query, query);
-        let bulk = |row: usize| score_in_bulk(field.similarity, query, bulk_norm, &rows.data.row(row));
-        let score = |row: usize| raw(&rows.data.row(row), rows.norms.get(row).copied().unwrap_or_default());
+        let bulk_near = |_, values: &[f32]| score_in_bulk(field.similarity, query, bulk_norm, values);
+        let near = |row: usize, values: &[f32]| raw(values, rows.norms.get(row).copied().unwrap_or_default());
+        let bulk = |row: usize| bulk_near(row, &rows.data.row(row));
+        let score = |row: usize| near(row, &rows.data.row(row));
         match (field.quantization, search.candidates) {
             (Quantization::None, Some(_)) => {
-                let found = find(field, search, rows, query, matching, bulk);
+                let found = find(field, search, rows, query, matching, bulk_near, Reads::Values);
                 // An average is computed after the search, one vector at a time.
                 if search.average { documents(field, search, rows, found, score) } else { documents(field, search, rows, found, bulk) }
             }
-            (_, None) => documents(field, search, rows, find(field, search, rows, query, matching, score), score),
+            (_, None) => documents(field, search, rows, find(field, search, rows, query, matching, near, Reads::Values), score),
             (Quantization::Scalar, Some(_)) => {
                 let queries: Vec<OnceLock<Quantized>> = self.quantizers.iter().map(|_| OnceLock::new()).collect();
                 let score = |row: usize| {
@@ -205,7 +209,8 @@ impl Column {
                     });
                     found.unwrap_or(f32::MIN)
                 };
-                documents(field, search, rows, find(field, search, rows, query, matching, score), score)
+                let found = find(field, search, rows, query, matching, |row, _| score(row), Reads::Nothing);
+                documents(field, search, rows, found, score)
             }
             // `BinaryQuantizedVectorRescorer`: the nearest by the sign of every value, then the
             // best of those against the signs as vectors of +1 and -1, then against the vectors.
@@ -217,8 +222,8 @@ impl Column {
                 if let Some(nearest) = walk(field, rows, query, candidates, accepted.as_deref(), score) {
                     return documents(field, search, rows, best(nearest, keep), score);
                 }
-                let by_signs = |row: usize| score_bits(&query_signs, &signs(&rows.data.row(row)));
-                let nearest = best(all(rows, accepted.as_deref(), candidates, by_signs), candidates);
+                let by_signs = |_, values: &[f32]| score_bits(&query_signs, &signs(values));
+                let nearest = best(all(rows, accepted.as_deref(), candidates, by_signs, Reads::Values), candidates);
                 let dequantized = |(_, row): &Scored| {
                     let vector: Vec<f32> = rows.data.row(*row).iter().map(|value| if *value > 0.0 { 1.0 } else { -1.0 }).collect();
                     (raw(&vector, f32::norm(&vector)), *row)
@@ -239,13 +244,25 @@ fn find<T: Element>(
     rows: &Rows<T>,
     query: &[T],
     matching: Option<&[u64]>,
-    score: impl Fn(usize) -> f32 + Sync,
+    score: impl Fn(usize, &[T]) -> f32 + Sync,
+    reads: Reads,
 ) -> Vec<Scored> {
     let accepted = rows.accepted(matching);
     let keep = search.candidates.unwrap_or(if field.nested { usize::MAX } else { search.limit });
-    let walked = search.candidates.and_then(|count| walk(field, rows, query, count, accepted.as_deref(), &score));
-    let found = walked.unwrap_or_else(|| all(rows, accepted.as_deref(), keep, score));
+    let of_row = |row: usize| match reads {
+        Reads::Values => score(row, &rows.data.row(row)),
+        Reads::Nothing => score(row, &[]),
+    };
+    let walked = search.candidates.and_then(|count| walk(field, rows, query, count, accepted.as_deref(), of_row));
+    let found = walked.unwrap_or_else(|| all(rows, accepted.as_deref(), keep, score, reads));
     best(found, keep)
+}
+
+/// Whether a score reads the values of the rows, or only other columns.
+#[derive(Debug, Clone, Copy)]
+enum Reads {
+    Values,
+    Nothing,
 }
 
 /// What the graph finds among the accepted rows, if it is of use (`Rows::nearest`).
@@ -262,8 +279,18 @@ fn walk<T: Element>(
 }
 
 /// The accepted rows that score highest, `keep` per thread.
-fn all<T: Element>(rows: &Rows<T>, accepted: Option<&[u64]>, keep: usize, score: impl Fn(usize) -> f32 + Sync) -> Vec<Scored> {
-    scan(0..rows.len(), accepted, keep, score).iter().map(|near| (near.0, index(near.1))).collect()
+fn all<T: Element>(
+    rows: &Rows<T>,
+    accepted: Option<&[u64]>,
+    keep: usize,
+    score: impl Fn(usize, &[T]) -> f32 + Sync,
+    reads: Reads,
+) -> Vec<Scored> {
+    let found = match reads {
+        Reads::Values => scan_values(&rows.data, 0..rows.len(), accepted, keep, score),
+        Reads::Nothing => scan(0..rows.len(), accepted, keep, |row| score(row, &[])),
+    };
+    found.iter().map(|near| (near.0, index(near.1))).collect()
 }
 
 /// The documents of rows, best first. In Lucene's block join, a parent scores as the best or the

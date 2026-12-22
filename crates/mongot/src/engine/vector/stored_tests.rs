@@ -117,3 +117,27 @@ fn a_damaged_page_gives_no_values_and_the_others_still_read() {
     assert_eq!(&*restored.row(3), values(3).as_slice());
     assert_eq!(&*restored.row(35), values(35).as_slice());
 }
+
+#[test]
+fn a_scan_gives_the_accepted_rows_in_files_and_in_memory_in_order() {
+    let all = vectors(1_300);
+    let mut restored = Vectors::<f32>::new(WIDTH);
+    restored.push_file(&chunk(&all, (0, 700), |_| ()));
+    restored.push_file(&chunk(&all, (700, 1_200), |_| ()));
+    (1_200..1_300).for_each(|row| restored.push(&values(row)));
+    let mut seen = Vec::new();
+    restored.scan(3..1_290, |row| row % 2 == 0, |row, values| seen.push((row, values.to_vec())));
+    let expected: Vec<_> = (3..1_290).filter(|row| row % 2 == 0).map(|row| (row, values(row))).collect();
+    assert_eq!(seen, expected);
+}
+
+#[rstest::rstest]
+fn a_scan_of_a_file_leaves_out_the_rows_of_a_damaged_page(#[values(Through::Cache, Through::Runs)] through: Through) {
+    // More pages than a run, and the second page damaged.
+    let all = vectors(2_000);
+    let file = chunk(&all, (0, 2_000), |bytes| bytes[6 + 16 * WIDTH * 4 + 4 + 1] ^= 1);
+    let mut seen = Vec::new();
+    file.scan::<f32>(5..1_990, through, |row| row % 3 != 0, |row, values| seen.push((row, values.to_vec())));
+    let expected: Vec<_> = (5..1_990).filter(|row| row % 3 != 0 && !(16..32).contains(row)).map(|row| (row, values(row))).collect();
+    assert_eq!(seen, expected);
+}
