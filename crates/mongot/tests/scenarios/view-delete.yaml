@@ -1,0 +1,50 @@
+# What is left of the materialized view of a deleted index, in the format of the
+# conformance suite. `view-lease.yaml` says how to run it.
+area: vector
+description: The view of a deleted index.
+scenarios:
+
+- id: vector.view.write-under-way-when-the-index-is-deleted
+  title: A write that is under way when the index is deleted does not bring the view back
+  source:
+  - src/main/java/com/xgen/mongot/replication/mongodb/autoembedding/MaterializedViewManager.java
+  tags: [replication, fault, needs-hook]
+  setup: &setup
+    files:
+    - {path: "<secretsDir>/query.key", content: "test-query-key", mode: "0600"}
+    - {path: "<secretsDir>/indexing.key", content: "test-indexing-key", mode: "0600"}
+    mongot:
+      config:
+        embedding: &embedding
+          providerEndpoint: "<embeddingUrl>"
+          queryKeyFile: "<secretsDir>/query.key"
+          indexingKeyFile: "<secretsDir>/indexing.key"
+          isAutoEmbeddingViewWriter: true
+    embedding: {model: voyage-4, dimensions: 256, vector: hash}
+    mongod:
+      collections:
+      - ns: test.products
+        uuid: &products "09000000-0000-4000-8000-0000000000a1"
+        generate: {count: 150, doc: {description: "a red bicycle"}}
+    indexes:
+    - ns: test.products
+      name: ae
+      type: vectorSearch
+      definition: &definition
+        fields: [{type: autoEmbed, path: description, model: voyage-4, modality: text, numDimensions: 256, similarity: euclidean}]
+  steps:
+  - mongod: {find: {db: __mdb_internal_search, collection: auto_embedding_leases, filter: {}}}
+    capture: {view: docs.0._id}
+  - mongod: {mark: held}
+  - mongod: {fault: {match: {command: update, update: {$$ref: view}}, times: always, delayMs: 8000}}
+  - mongod: {insert: {ns: test.products, docs: [{_id: 1000, description: "a late car"}]}}
+  - wait:
+      until: {mongod: {expectReceived: {since: held, match: {command: update, update: {$$ref: view}}, count: {$$gte: 1}}}}
+      timeoutMs: 30000
+  - client: {stream: m, method: manage, send: {manageSearchIndex: products, collectionUUID: {$uuid: *products}, $db: test, userCommand: {dropSearchIndex: products, name: ae}}}
+    expect: {reply: {ok: 1}}
+  - wait: {ms: 16000}
+  - mongod: {find: {db: __mdb_internal_search, collection: {$$ref: view}, filter: {}}}
+    expect: {docs: []}
+  - mongod: {find: {db: __mdb_internal_search, collection: auto_embedding_leases, filter: {}}}
+    expect: {docs: []}

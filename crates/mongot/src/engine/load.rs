@@ -1,0 +1,67 @@
+//! The threads of the engine: queries share one pool, and indexing has another. In one pool, a
+//! query would wait until the work before it is done, and building a graph is long work.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{LazyLock, OnceLock};
+
+use rayon::{ThreadPool, ThreadPoolBuilder};
+
+/// `numIndexingThreads` of the configuration. Without it there is one thread per CPU core.
+pub static INDEXING_THREADS: OnceLock<usize> = OnceLock::new();
+
+/// How many threads index documents.
+pub fn indexing_threads() -> usize {
+    let cores = || std::thread::available_parallelism().map_or(1, usize::from);
+    INDEXING_THREADS.get().copied().unwrap_or_else(cores)
+}
+
+/// `None` when the system refuses the threads; indexing then shares those of the queries.
+static INDEXING: LazyLock<Option<ThreadPool>> = LazyLock::new(|| ThreadPoolBuilder::new().num_threads(indexing_threads()).build().ok());
+
+/// One thread, for indexing while memory is short: each thread holds a batch of its own.
+static ONE: LazyLock<Option<ThreadPool>> = LazyLock::new(|| ThreadPoolBuilder::new().num_threads(1).build().ok());
+
+static NARROW: AtomicBool = AtomicBool::new(false);
+
+/// How many documents go in one segment when a batch is indexed. One thread makes segments 16
+/// times as large: a small segment has every term of its documents again, which takes memory.
+pub fn per_segment(documents: usize) -> usize {
+    if NARROW.load(Ordering::Relaxed) { documents * 16 } else { documents }
+}
+
+/// Makes indexing use one thread while `narrow` holds, and its own threads after.
+pub fn set_narrow(narrow: bool) {
+    NARROW.store(narrow, Ordering::Relaxed);
+}
+
+/// Runs work of indexing, on the threads for that.
+pub fn indexing<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    let pool = if NARROW.load(Ordering::Relaxed) { &*ONE } else { &*INDEXING };
+    match pool {
+        Some(pool) => pool.install(work),
+        None => work(),
+    }
+}
+
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts a query as running while it is held.
+pub struct Running;
+
+impl Running {
+    pub fn start() -> Self {
+        RUNNING.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The share of the threads that one of the running queries has.
+pub fn threads() -> usize {
+    (rayon::current_num_threads() / RUNNING.load(Ordering::Relaxed).max(1)).max(1)
+}

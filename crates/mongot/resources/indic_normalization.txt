@@ -1,0 +1,75 @@
+# Lucene's IndicNormalizer: the letters a script writes in two ways. Each line is the first, second and
+# third unit (- when there is none, FF for a zero width joiner) and what they become, as offsets from
+# the start of the script's block, then the scripts the line holds for. Lines are tried in order.
+05 3E 45 11 devanagari gujarati
+05 3E 46 12 devanagari
+05 3E 47 13 devanagari gujarati
+05 3E 48 14 devanagari gujarati
+05 3E - 06 devanagari bengali gurmukhi gujarati oriya
+05 45 - 72 devanagari
+05 45 - 0D gujarati
+05 46 - 04 devanagari
+05 47 - 0F gujarati
+05 48 - 10 gurmukhi gujarati
+05 49 - 11 devanagari gujarati
+05 4A - 12 devanagari
+05 4B - 13 devanagari gujarati
+05 4C - 14 devanagari gurmukhi gujarati
+06 45 - 11 devanagari gujarati
+06 46 - 12 devanagari
+06 47 - 13 devanagari gujarati
+06 48 - 14 devanagari gujarati
+07 57 - 08 malayalam
+09 41 - 0A devanagari
+09 57 - 0A tamil malayalam
+0E 46 - 10 malayalam
+0F 45 - 0D devanagari
+0F 46 - 0E devanagari
+0F 47 - 10 devanagari
+0F 57 - 10 oriya
+12 3E - 13 malayalam
+12 4C - 14 telugu kannada
+12 55 - 13 telugu
+12 57 - 14 tamil malayalam
+13 57 - 14 oriya
+15 3C - 58 devanagari
+16 3C - 59 devanagari gurmukhi
+17 3C - 5A devanagari gurmukhi
+1C 3C - 5B devanagari gurmukhi
+21 3C - 5C devanagari bengali oriya
+22 3C - 5D devanagari bengali oriya
+23 4D FF 7A malayalam
+24 4D FF 4E bengali
+28 3C - 29 devanagari
+28 4D FF 7B malayalam
+2B 3C - 5E devanagari gurmukhi
+2F 3C - 5F devanagari bengali
+2C 41 41 0B telugu
+30 3C - 31 devanagari
+30 4D FF 7C malayalam
+32 4D FF 7D malayalam
+33 3C - 34 devanagari
+33 4D FF 7E malayalam
+35 41 - 2E telugu
+3E 45 - 49 devanagari gujarati
+3E 46 - 4A devanagari
+3E 47 - 4B devanagari gujarati
+3E 48 - 4C devanagari gujarati
+3F 55 - 40 kannada
+41 41 - 42 gurmukhi
+46 3E - 4A tamil malayalam
+46 42 55 4B kannada
+46 42 - 4A kannada
+46 46 - 48 malayalam
+46 55 - 47 telugu kannada
+46 56 - 48 telugu kannada
+46 57 - 4C tamil malayalam
+47 3E - 4B bengali oriya tamil malayalam
+47 57 - 4C bengali oriya
+4A 55 - 4B kannada
+72 3F - 07 gurmukhi
+72 40 - 08 gurmukhi
+72 47 - 0F gurmukhi
+73 41 - 09 gurmukhi
+73 42 - 0A gurmukhi
+73 4B - 13 gurmukhi

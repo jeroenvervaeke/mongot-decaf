@@ -128,7 +128,7 @@ impl Run<'_, '_> {
         let timeout = self.scaled(expect.timeout_ms.unwrap_or(EXIT_TIMEOUT_MS));
         let mongot = self.mongot_mut()?;
         mongot.set_args(args);
-        mongot.start().await.map_err(infra)?;
+        mongot.start_without_ports().await.map_err(infra)?;
         let code = mongot
             .wait_exit(timeout)
             .await

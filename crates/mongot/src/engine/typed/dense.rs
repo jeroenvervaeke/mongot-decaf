@@ -1,0 +1,144 @@
+//! A numeric range that holds most of a column, read in document order rather than in value order.
+
+use std::ops::RangeInclusive;
+
+use super::Predicate;
+use super::columns::{Column, Columns, Layout, Selected};
+use super::numbers;
+use crate::engine::DocId;
+use crate::engine::window::at;
+
+/// A numeric range that checks the documents it is asked about, in place of finding them all:
+/// the doc values side of `IndexOrDocValuesQuery`.
+pub struct Checked<'a> {
+    columns: &'a Columns,
+    path: &'a str,
+    predicate: &'a Predicate,
+    keys: Vec<(&'a Column, RangeInclusive<i64>)>,
+    entries: usize,
+}
+
+impl<'a> Checked<'a> {
+    /// A range of numbers at a path whose other values are all out of the range, which a
+    /// document holds when one of its numbers is in it.
+    pub fn new(columns: &'a Columns, path: &'a str, predicate: &'a Predicate) -> Option<Self> {
+        let Predicate::Range(lower, upper) = predicate else {
+            return None;
+        };
+        let mut keys = Vec::new();
+        for column in columns.of(path) {
+            match numbers_between(column, predicate) {
+                Some(range) => keys.push((column, range)),
+                None if column.between(lower, upper).is_empty() => {}
+                None => return None,
+            }
+        }
+        let entries = keys.iter().map(|(column, keys)| column.with_keys(keys).len()).sum();
+        Some(Self { columns, path, predicate, keys, entries })
+    }
+
+    /// The values in the range, which is what Lucene's points estimate.
+    pub fn cost(&self) -> usize {
+        self.entries
+    }
+
+    pub fn holds(&self, doc: DocId) -> bool {
+        self.keys.iter().any(|(column, keys)| column.entries(doc).any(|entry| column.keys.get(entry).is_some_and(|key| keys.contains(key))))
+    }
+
+    /// Every document in the range, as the index side finds them.
+    pub fn select(&self, boost: f32, docs: usize) -> Selected<'a> {
+        self.columns.select(self.path, self.predicate, boost, docs)
+    }
+}
+
+impl Column {
+    /// Adds the documents of the entries with a key in `keys`, the same ones [`Column::with_keys`]
+    /// gives, reading the column in document order.
+    pub(super) fn insert_with_keys(&self, keys: &RangeInclusive<i64>, found: &mut [u64]) {
+        let mut flush = |(index, bits): (usize, u64)| found.get_mut(index).into_iter().for_each(|word| *word |= bits);
+        // The word of the current documents stays in a register: an or into memory per entry
+        // waits for the one before it.
+        let mut word = (usize::MAX, 0);
+        let (docs, values) = (self.docs.chunks(64), self.keys.chunks(64));
+        for (docs, values) in docs.zip(values) {
+            // 64 entries that are the 64 documents of a word: their bits without a branch.
+            if let (Some(first), Some(last), Ok(values)) = (docs.first(), docs.last(), <&[i64; 64]>::try_from(values))
+                && at(*first).is_multiple_of(64)
+                && at(*last) == at(*first) + 63
+            {
+                flush((at(*first) / 64, inside(values, keys)));
+                continue;
+            }
+            for (doc, key) in docs.iter().zip(values) {
+                let (index, slot) = (at(*doc) / 64, at(*doc) % 64);
+                if index != word.0 {
+                    flush(std::mem::replace(&mut word, (index, 0)));
+                }
+                word.1 |= u64::from(keys.contains(key)) << slot;
+            }
+        }
+        flush(word);
+    }
+}
+
+/// One bit per key that `keys` holds. The comparisons fill a byte each, and a multiplication moves
+/// the low bits of 8 bytes into one byte.
+fn inside(values: &[i64; 64], keys: &RangeInclusive<i64>) -> u64 {
+    const GATHER: u64 = 0x0102_0408_1020_4080;
+    let (lower, upper) = (*keys.start(), *keys.end());
+    let mut flags = [0_u8; 64];
+    for (flag, key) in flags.iter_mut().zip(values) {
+        *flag = u8::from((lower <= *key) & (*key <= upper));
+    }
+    let eights = flags.chunks_exact(8).filter_map(|eight| <[u8; 8]>::try_from(eight).ok());
+    eights.rev().fold(0, |bits, eight| (bits << 8) | (u64::from_le_bytes(eight).wrapping_mul(GATHER) >> 56))
+}
+
+/// Above this share of the entries a numeric range reads the whole column: on 1M entries an entry
+/// cost about 2.5 ns looked up in value order and 1 ns read in document order.
+pub(super) const DENSE: (usize, usize) = (2, 5);
+
+/// The keys of a numeric range on a numeric column.
+pub(super) fn numbers_between(column: &Column, predicate: &Predicate) -> Option<RangeInclusive<i64>> {
+    match predicate {
+        Predicate::Range(lower, upper) if matches!(column.layout, Layout::Long | Layout::Double) => {
+            numbers::keys(column.layout, lower, upper)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Bound;
+
+    use super::*;
+    use crate::engine::DocId;
+    use crate::engine::typed::{Arity, Value};
+    use crate::engine::window::{bit_set, insert};
+
+    /// A range that holds most of a column reads it in document order, and finds what a range
+    /// that holds few finds.
+    #[rstest::rstest]
+    #[case::most_of_the_longs(vec![Value::Long(1), Value::Long(5), Value::NanInteger, Value::Long(-2)], 2, Value::Long(-5), Value::Long(5))]
+    #[case::a_nan_integer_is_zero(vec![Value::NanInteger, Value::Long(3)], 2, Value::Long(0), Value::Long(0))]
+    #[case::doubles_over_words(vec![Value::Double(-0.0), Value::Double(0.5), Value::Double(f64::NAN), Value::Double(2.0)], 50, Value::Double(0.0), Value::Double(2.0))]
+    #[case::whole_words((0..300).map(|n| Value::Long(n % 7)).collect(), 1, Value::Long(2), Value::Long(4))]
+    fn a_dense_range_finds_what_a_sparse_one_finds(
+        #[case] values: Vec<Value>,
+        #[case] step: DocId,
+        #[case] lower: Value,
+        #[case] upper: Value,
+    ) {
+        // One value per document with a step of 1, else two values every `step` documents.
+        let per = if step == 1 { 1 } else { 2 };
+        let entries = (0..).zip(values).map(|(entry, value): (DocId, _)| (entry / per * step, Arity::Multiple, value)).collect();
+        let column = Column::new(entries);
+        let keys = numbers::keys(column.layout, &Bound::Included(lower), &Bound::Included(upper)).unwrap();
+        let (mut dense, mut sparse) = (bit_set(320), bit_set(320));
+        column.insert_with_keys(&keys, &mut dense);
+        column.with_keys(&keys).iter().for_each(|entry| insert(&mut sparse, at(column.docs[at(*entry)])));
+        assert_eq!(dense, sparse);
+    }
+}

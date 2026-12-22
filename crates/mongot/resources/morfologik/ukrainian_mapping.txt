@@ -1,0 +1,15 @@
+# The characters that Lucene's UkrainianMorfologikAnalyzer rewrites before it tokenizes
+# (its NORMALIZER_MAP): a code point, then the code point it becomes. Without a second one the
+# character is removed.
+# Apostrophes
+2019 0027
+2018 0027
+02BC 0027
+0060 0027
+00B4 0027
+# The combining acute accent and the soft hyphen
+0301
+00AD
+# Ghe with upturn
+0491 0433
+0490 0413

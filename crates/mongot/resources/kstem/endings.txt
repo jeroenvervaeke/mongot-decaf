@@ -1,0 +1,72 @@
+# The rules of KStemmer, read by analysis/kstem.rs. The steps, with `--` between them, run in order
+# until one leaves a word of the dictionary. In a step the first line that fits the word is applied:
+#   N:context+ending tries
+# The word ends in the context and the ending, has at least one letter before the ending, and at least
+# N letters. Each try stands for what comes before the context and the ending, followed by the letters of
+# the try: `-` for no letters, `%` with a doubled last consonant made single. The first try that is in the
+# dictionary ends the rule. The word becomes the last try when none is; `=` before a try only says that
+# it was tried before or is not looked up.
+# `verb` is the rule for -ed and -ing, which is code. The line `known` looks up the word as it is.
++ies ie y
+ss+es ss sse
++es e - =e
++ous =ous
+s+s =ss
+4:+s -
+--
+5:+ied ie y
+5:+ed verb
+--
+6:+ing verb
+--
+il+ity il ile le
+iv+ity iv ive
+al+ity al ale al
++ity - e ity -
+--
+i+ness y
++ness -
+--
++ization ize
++ition e ite it =ition
++ication icate ice ic y icat =ication
++ation ate e - at =ation
++ion e - =ion
+--
++izer ize
+i+er y ie i =ier
+i+or y ie i =ior
+e+er - ee e =eer
+e+or - eo e ee =eor
++er % e - =er
++or % o - e =or
+--
+al+ly alle al
+ab+ly able ab =able
+i+ly ile i y =i
++ly le -
+--
+4:ic+al ic ice icum - y ic
+4:i+al i ie ium - ial
+4:+al - % e um =al
+--
+known
+at+ive at ate e - ation =ative
++ive - e ion =ive
+--
++ize - % e =ize
+--
++ment - =ment
+--
+a+ble - % e ate =able
+i+ble - % e ate =ible
+--
++ism -
+--
++ic ical y e - =ic
+--
+e+ncy ent ence
+a+ncy ant ance
+--
+e+nce e - =ence
+a+nce e - =ance

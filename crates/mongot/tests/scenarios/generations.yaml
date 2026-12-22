@@ -1,0 +1,189 @@
+# What a restart does with the builds of an index whose definition is changed, in the format of the
+# conformance suite. `view-lease.yaml` says how to run it.
+area: index-management
+description: An index answers queries while its changed definition is built, also after a crash.
+scenarios:
+- id: index-management.restart.kill-during-update
+  title: The old definition serves after a kill during an update
+  source: [src/main/java/com/xgen/mongot/config/manager/ConfigInitializer.java]
+  tags: [replication, restart, fault]
+  setup:
+    mongot: {flags: ["--internalListAllIndexesForTesting"]}
+    mongod:
+      topology: replicaSet
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, a: red, b: blue, c: green}, {_id: 2, a: red, b: blue, c: green}, {_id: 3, a: red, b: blue, c: green}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: false, fields: {a: {type: string}}}}}
+  steps:
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {path: a, query: red}}, cursorOptions: {batchSize: 100}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: double}}, {_id: 2, $searchScore: {$$type: double}}, {_id: 3, $searchScore: {$$type: double}}]}}}}}}
+      timeoutMs: 30000
+  - mongod: {fault: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, times: always, delayMs: 120000}}
+  - mongod: {fault: {match: {command: aggregate, ns: test.movies, hint: {_id: 1}}, times: always, delayMs: 120000}}
+  - client: {method: manage, send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {updateSearchIndex: movies, name: default, definition: {mappings: {dynamic: false, fields: {b: {type: string}}}}}}}
+    expect: {reply: {ok: 1}}
+  - wait: {until: {mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, hint: {$$any: true}}, count: {$$gte: 2}}}}, timeoutMs: 60000}
+  - mongot: kill
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {path: a, query: red}}, cursorOptions: {batchSize: 100}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: double}}, {_id: 2, $searchScore: {$$type: double}}, {_id: 3, $searchScore: {$$type: double}}]}}}}}}
+      timeoutMs: 30000
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {path: b, query: blue}}, cursorOptions: {batchSize: 100}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$unordered: []}}}}}}
+      timeoutMs: 30000
+  - mongod: {insert: {ns: test.movies, docs: [{_id: 4, a: red, b: blue, c: green}]}}
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {path: a, query: red}}, cursorOptions: {batchSize: 100}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: double}}, {_id: 2, $searchScore: {$$type: double}}, {_id: 3, $searchScore: {$$type: double}}, {_id: 4, $searchScore: {$$type: double}}]}}}}}}
+      timeoutMs: 30000
+  - wait:
+      until:
+        client: {method: manage, send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {$listSearchIndexes: {name: default}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {status: BUILDING, queryable: true, latestDefinitionVersion: {$$partial: {version: 1}}}}]}}}}}
+      timeoutMs: 90000
+  - mongod: {clearFaults: true}
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {path: b, query: blue}}, cursorOptions: {batchSize: 100}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: double}}, {_id: 2, $searchScore: {$$type: double}}, {_id: 3, $searchScore: {$$type: double}}, {_id: 4, $searchScore: {$$type: double}}]}}}}}}
+      timeoutMs: 90000
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {path: a, query: red}}, cursorOptions: {batchSize: 100}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$unordered: []}}}}}}
+      timeoutMs: 30000
+  - wait:
+      until:
+        client: {method: manage, send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {$listSearchIndexes: {name: default}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {status: READY, queryable: true, latestDefinitionVersion: {$$partial: {version: 1}}}}]}}}}}
+      timeoutMs: 90000
+  - mongot: kill
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {path: b, query: blue}}, cursorOptions: {batchSize: 100}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: double}}, {_id: 2, $searchScore: {$$type: double}}, {_id: 3, $searchScore: {$$type: double}}, {_id: 4, $searchScore: {$$type: double}}]}}}}}}
+      timeoutMs: 30000
+- id: index-management.restart.updated-again
+  title: Updated again after the kill
+  source: [src/main/java/com/xgen/mongot/config/manager/ConfigInitializer.java]
+  tags: [replication, restart, fault]
+  setup:
+    mongot: {flags: ["--internalListAllIndexesForTesting"]}
+    mongod:
+      topology: replicaSet
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, a: red, b: blue, c: green}, {_id: 2, a: red, b: blue, c: green}, {_id: 3, a: red, b: blue, c: green}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: false, fields: {a: {type: string}}}}}
+  steps:
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {path: a, query: red}}, cursorOptions: {batchSize: 100}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: double}}, {_id: 2, $searchScore: {$$type: double}}, {_id: 3, $searchScore: {$$type: double}}]}}}}}}
+      timeoutMs: 30000
+  - mongod: {fault: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, times: always, delayMs: 120000}}
+  - mongod: {fault: {match: {command: aggregate, ns: test.movies, hint: {_id: 1}}, times: always, delayMs: 120000}}
+  - client: {method: manage, send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {updateSearchIndex: movies, name: default, definition: {mappings: {dynamic: false, fields: {b: {type: string}}}}}}}
+    expect: {reply: {ok: 1}}
+  - wait: {until: {mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, hint: {$$any: true}}, count: {$$gte: 2}}}}, timeoutMs: 60000}
+  - mongot: kill
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {path: a, query: red}}, cursorOptions: {batchSize: 100}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: double}}, {_id: 2, $searchScore: {$$type: double}}, {_id: 3, $searchScore: {$$type: double}}]}}}}}}
+      timeoutMs: 30000
+  - client: {method: manage, send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {updateSearchIndex: movies, name: default, definition: {mappings: {dynamic: false, fields: {c: {type: string}}}}}}}
+    expect: {reply: {ok: 1}}
+  - wait:
+      until:
+        client: {method: manage, send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {$listSearchIndexes: {name: default}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {status: BUILDING, queryable: true, latestDefinitionVersion: {$$partial: {version: 2}}}}]}}}}}
+      timeoutMs: 90000
+  - mongot: kill
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {path: a, query: red}}, cursorOptions: {batchSize: 100}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: double}}, {_id: 2, $searchScore: {$$type: double}}, {_id: 3, $searchScore: {$$type: double}}]}}}}}}
+      timeoutMs: 30000
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {path: c, query: green}}, cursorOptions: {batchSize: 100}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$unordered: []}}}}}}
+      timeoutMs: 30000
+  - mongod: {clearFaults: true}
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {path: c, query: green}}, cursorOptions: {batchSize: 100}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: double}}, {_id: 2, $searchScore: {$$type: double}}, {_id: 3, $searchScore: {$$type: double}}]}}}}}}
+      timeoutMs: 90000
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {path: b, query: blue}}, cursorOptions: {batchSize: 100}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$unordered: []}}}}}}
+      timeoutMs: 30000
+  - wait:
+      until:
+        client: {method: manage, send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {$listSearchIndexes: {name: default}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {status: READY, queryable: true, latestDefinitionVersion: {$$partial: {version: 2}}}}]}}}}}
+      timeoutMs: 90000
+- id: index-management.restart.updated-while-down
+  title: Updated again while the server is down, and the second one is the old definition
+  source: [src/main/java/com/xgen/mongot/config/manager/ConfigInitializer.java]
+  tags: [replication, restart, fault]
+  setup:
+    mongot: {flags: ["--internalListAllIndexesForTesting"]}
+    mongod:
+      topology: replicaSet
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, a: red, b: blue, c: green}, {_id: 2, a: red, b: blue, c: green}, {_id: 3, a: red, b: blue, c: green}]
+    indexes:
+    - {ns: test.movies, name: default, type: search, definition: {mappings: {dynamic: false, fields: {a: {type: string}}}}}
+  steps:
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {path: a, query: red}}, cursorOptions: {batchSize: 100}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: double}}, {_id: 2, $searchScore: {$$type: double}}, {_id: 3, $searchScore: {$$type: double}}]}}}}}}
+      timeoutMs: 30000
+  - mongod: {fault: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, times: always, delayMs: 120000}}
+  - mongod: {fault: {match: {command: aggregate, ns: test.movies, hint: {_id: 1}}, times: always, delayMs: 120000}}
+  - client: {method: manage, send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {updateSearchIndex: movies, name: default, definition: {mappings: {dynamic: false, fields: {b: {type: string}}}}}}}
+    expect: {reply: {ok: 1}}
+  - wait: {until: {mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, hint: {$$any: true}}, count: {$$gte: 2}}}}, timeoutMs: 60000}
+  - client: {method: manage, send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {updateSearchIndex: movies, name: default, definition: {mappings: {dynamic: false, fields: {a: {type: string}}}}}}}
+    expect: {reply: {ok: 1}}
+  - mongot: kill
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {path: a, query: red}}, cursorOptions: {batchSize: 100}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: double}}, {_id: 2, $searchScore: {$$type: double}}, {_id: 3, $searchScore: {$$type: double}}]}}}}}}
+      timeoutMs: 30000
+  - mongod: {insert: {ns: test.movies, docs: [{_id: 4, a: red, b: blue, c: green}]}}
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {path: a, query: red}}, cursorOptions: {batchSize: 100}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: double}}, {_id: 2, $searchScore: {$$type: double}}, {_id: 3, $searchScore: {$$type: double}}, {_id: 4, $searchScore: {$$type: double}}]}}}}}}
+      timeoutMs: 30000
+  - mongod: {clearFaults: true}
+  - wait:
+      until:
+        client: {method: manage, send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {$listSearchIndexes: {name: default}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {status: READY, queryable: true, latestDefinitionVersion: {$$partial: {version: 2}}}}]}}}}}
+      timeoutMs: 90000
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {path: a, query: red}}, cursorOptions: {batchSize: 100}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: double}}, {_id: 2, $searchScore: {$$type: double}}, {_id: 3, $searchScore: {$$type: double}}, {_id: 4, $searchScore: {$$type: double}}]}}}}}}
+      timeoutMs: 30000

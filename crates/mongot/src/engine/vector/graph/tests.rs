@@ -1,0 +1,49 @@
+use std::time::Duration;
+
+use super::*;
+
+#[test]
+fn a_frozen_graph_has_the_links_of_the_moment_it_was_taken_while_rows_join() {
+    let points: Vec<(f32, f32)> = (0..30_000_u64).map(|row| (unit(mix(row)), unit(mix(!row)))).collect();
+    let point = |row: Row| points.get(index(row)).copied().unwrap_or_default();
+    let near = |a: Row, b: Row, _: Precision| {
+        let (a, b) = (point(a), point(b));
+        -((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2))
+    };
+    let mut live = Graph::new(8, 32);
+    live.extend(6_000, &near);
+    let at_start = links(&live);
+    let mut joining = live.clone();
+    let (mut saves, mut changed_meanwhile) = (0, false);
+    std::thread::scope(|scope| {
+        let upkeep = scope.spawn(|| joining.extend(points.len(), &near));
+        while !upkeep.is_finished() {
+            let unlocked = links(&live);
+            std::thread::sleep(Duration::from_millis(2));
+            changed_meanwhile |= links(&live) != unlocked;
+
+            let guards = live.hold();
+            let at_save = links(&live);
+            std::thread::sleep(Duration::from_millis(2));
+            let saved = live.copy();
+            drop(guards);
+            assert_eq!(links(&saved), at_save, "save {saves}");
+            saves += 1;
+        }
+    });
+    assert!(saves > 0);
+    assert!(changed_meanwhile, "the rows that join change the links of the saved rows while there is no lock");
+    assert_ne!(links(&live), at_start);
+    assert_eq!(links(&live.frozen()), links(&live));
+}
+
+/// The links of every row in every layer, as a graph with `len()` rows sees them.
+fn links(graph: &Graph) -> Vec<Vec<Row>> {
+    let rows = (0..graph.len()).filter_map(|row| Row::try_from(row).ok());
+    rows.flat_map(|row| (0..=graph.top_layer(row)).map(move |layer| graph.neighbours(row, layer).collect())).collect()
+}
+
+#[expect(clippy::cast_precision_loss, clippy::as_conversions, reason = "a random number in [0, 1)")]
+fn unit(hash: u64) -> f32 {
+    (hash >> 40) as f32 / (1_u64 << 24) as f32
+}

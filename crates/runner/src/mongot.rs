@@ -225,6 +225,13 @@ impl Mongot {
 
     /// Starts mongot in a new container with the current arguments and the root files.
     pub async fn start(&mut self) -> Result<Ports, DockerError> {
+        self.start_without_ports().await?;
+        self.read_ports().await
+    }
+
+    /// Starts the container without reading its published ports. A mongot that is expected to
+    /// fail at startup can have exited already, and an exited container publishes no ports.
+    pub async fn start_without_ports(&mut self) -> Result<(), DockerError> {
         if self.created {
             self.end().await?;
             docker::run(&["rm", "-f", &self.spec.name]).await?;
@@ -243,7 +250,7 @@ impl Mongot {
             self.copy_in("/", &self.root_files).await?;
         }
         docker::run(&["start", &self.spec.name]).await?;
-        self.read_ports().await
+        Ok(())
     }
 
     /// Starts the image the way a user does: its own entrypoint, no arguments, and `config` at

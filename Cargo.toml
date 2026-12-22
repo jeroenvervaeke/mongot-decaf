@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["target"]
 
 [workspace.package]
 edition = "2024"
@@ -15,7 +16,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_norway = "0.9"
 bson = { version = "3", features = ["serde", "serde_json-1", "uuid-1"] }
-mongodb = { version = "3", default-features = false, features = ["bson-3", "compat-3-3-0", "rustls-tls", "dns-resolver"] }
+mongodb = { version = "=3.11.0", default-features = false, features = ["bson-3", "compat-3-3-0", "rustls-tls", "dns-resolver"] }
 tonic = "0.14"
 tonic-health = "0.14"
 regex = "1"
@@ -27,3 +28,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 rstest = "0.26"
+
+# scripts/driver.sh puts the patched driver there; see patches/README.md.
+[patch.crates-io]
+mongodb = { path = "target/driver/mongodb" }

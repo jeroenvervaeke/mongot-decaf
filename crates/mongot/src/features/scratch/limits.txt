@@ -1,0 +1,75 @@
+# The scenarios that the in-process harness in scratch.rs cannot pass, by reason.
+
+# It has the default config and no feature flags, and these set one.
+operators.compound.too-many-clauses
+query.embedded.error.scoped-facet-disabled
+query.embedded.error.scoped-facet-token-faceting-disabled
+query.embedded.error.scoped-facet-with-drill-sideways
+query.embedded.error.scoped-sort-disabled
+query.explain.index-sort-range
+query.explain.optimizer-rules-fired
+query.facet.drill-sideways-on
+query.facet.dsw-shape.generic-with-flag
+query.facet.error.token-faceting-disabled
+
+# It starts at the query: it has no lookup of the index and no checks of the command around the query.
+query.envelope.default-index-name
+query.envelope.missing-index-empty-cursor
+query.explain.error.bad-verbosity
+query.paginate.error.vectorsearch-sequence-token-option
+query.toplevel.error.index-empty
+
+# It has `search` and `getMore` only. These use other commands, and a view needs one to be created.
+analyzers.stock.stop-direct
+query.agg.plan.errors
+query.agg.plan.metrics-and-nesting
+query.mql.boolean-and-uuid-open-ranges
+query.mql.error.geo-point-range-value
+query.mql.error.nin-mixed-types
+query.mql.materialize-echoes-filter
+query.mql.materialize-parent-filter
+query.numeric.error.both-false
+query.optimizer.vector-filter-optimizer-only
+query.optimizer.vector-filter-range-merge
+query.typeset.error.undefined-reference
+query.view.empty-pipeline
+query.view.error.addfields-id
+query.view.error.cluster-time-and-user-roles
+query.view.error.current-override
+query.view.error.function-operator
+query.view.error.match-expr-plus-field
+query.view.error.now-in-match-expr
+query.view.error.rand-nested-in-match
+query.view.error.unsupported-stages
+query.view.insert-and-delete
+query.view.match-filters-documents
+query.view.match-then-set
+query.view.set-derived-field
+query.view.set-follows-source-updates
+query.view.source-collection-without-view-name
+query.view.update-moves-document-in
+query.view.update-moves-document-out
+query.view.wrong-view-name-empty
+vector.partition.merge-binary-ids
+vector.partition.merge-mixed-id-types
+
+# Documents and synonyms do not change after the start.
+analyzers.synonyms.invalid.bad-mappingtype
+analyzers.synonyms.invalid.blank-synonym
+analyzers.synonyms.invalid.empty-synonyms
+analyzers.synonyms.invalid.explicit-no-input
+analyzers.synonyms.invalid.missing-mappingtype
+analyzers.synonyms.invalid.recovers
+analyzers.synonyms.invalid.stopword-synonym
+analyzers.synonyms.invalid.synonym-type
+analyzers.synonyms.update.drop
+analyzers.synonyms.update.insert
+query.sort-index.multi-type-asc
+query.sort-index.multi-type-desc
+query.stored.follows-updates
+
+# It cannot compare a golden value inside `$$unordered`, or in the reply to a getMore.
+analyzers.highlight.offsets.htmlstrip
+analyzers.highlight.offsets.standard
+analyzers.highlight.offsets.worddelimiter
+query.highlight.on-getmore

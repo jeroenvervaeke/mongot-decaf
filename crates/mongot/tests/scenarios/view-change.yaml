@@ -1,0 +1,51 @@
+# An update of an index while the server writes a changed view to its catalog row, in the format of
+# the conformance suite. `view-lease.yaml` says how to run it. The server writes the changed view by
+# `_id` alone, as the reference does, so the update is lost: see fault 3 in docs/java-mongot-bugs.md.
+area: index-management
+description: A changed view and an updated definition at the same time.
+scenarios:
+
+- id: index-management.view.update-while-the-view-is-written
+  title: An update that arrives while the server compares the view is undone, as in the reference
+  source:
+  - src/main/java/com/xgen/mongot/config/provider/community/CommunityConfigUpdater.java
+  tags: [replication, fault]
+  setup:
+    mongot: {flags: ["--internalListAllIndexesForTesting"]}
+    mongod:
+      collections:
+      - ns: test.movies
+        uuid: "c0ffee00-0000-4000-8000-000000000001"
+        docs: [{_id: 1, a: red, b: blue}]
+      views:
+      - {ns: test.tagged, viewOn: movies, pipeline: [{$addFields: {tag: real}}]}
+  steps:
+  # The view that the index is created on is not what mongod says it is, so the server corrects it.
+  - mongod: {fault: {match: {command: listCollections, $db: test, filter: {$$absent: true}}, times: always, delayMs: 60000}}
+  - mongod: {mark: compared}
+  - client: {method: manage, send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, view: {name: tagged, effectivePipeline: [{$addFields: {tag: old}}]}, userCommand: {createSearchIndexes: tagged, indexes: [{name: default, definition: {mappings: {dynamic: false, fields: {a: {type: string}, tag: {type: string}}}}}]}}}
+    expect: {reply: {$$partial: {ok: 1}}}
+  - wait:
+      until: {mongod: {expectReceived: {since: compared, match: {command: listCollections, $db: test, filter: {$$absent: true}}, count: {$$gte: 1}}}}
+      timeoutMs: 30000
+  - client: {method: manage, send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, view: {name: tagged, effectivePipeline: [{$addFields: {tag: old}}]}, userCommand: {updateSearchIndex: tagged, name: default, definition: {mappings: {dynamic: false, fields: {b: {type: string}, tag: {type: string}}}}}}}
+    expect: {reply: {ok: 1}}
+  - mongod: {clearFaults: true}
+  - wait:
+      until:
+        mongod: {find: {db: __mdb_internal_search, collection: indexCatalog, filter: {}}}
+        expect: {docs: [{$$partial: {definition: {$$partial: {view: {$$partial: {effectivePipeline: [{$addFields: {tag: real}}]}}}}}}]}
+      timeoutMs: 30000
+  - mongod: {find: {db: __mdb_internal_search, collection: indexCatalog, filter: {}}}
+    expect:
+      docs:
+      - _id: {$$any: true}
+        indexId: {$$type: objectId}
+        schemaVersion: 1
+        definition: {$$partial: {definitionVersion: {$numberLong: "0"}, mappings: {$$partial: {fields: {$$partial: {a: {$$any: true}, b: {$$absent: true}}}}}, view: {name: tagged, effectivePipeline: [{$addFields: {tag: real}}], exists: true}}}
+        customerDefinition: {mappings: {dynamic: false, fields: {b: {type: string}, tag: {type: string}}}}
+  - wait:
+      until:
+        client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, viewName: tagged, query: {index: default, compound: {must: [{text: {path: a, query: red}}, {text: {path: tag, query: real}}]}}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: [{_id: 1, $searchScore: {$$type: double}}]}}}}}
+      timeoutMs: 30000

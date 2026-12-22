@@ -1,0 +1,204 @@
+//! Distances between two vectors, computed in the operation order of Lucene's Panama kernels
+//! (`PanamaVectorUtilSupport`) so that scores are equal to the reference's bit for bit.
+
+pub mod simd;
+
+/// The dot product of two int8 vectors.
+#[inline(always)]
+pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
+    a.iter().zip(b).map(|(x, y)| i32::from(*x) * i32::from(*y)).sum()
+}
+
+/// The squared distance of two int8 vectors.
+#[inline(always)]
+pub fn square_distance_i8(a: &[i8], b: &[i8]) -> i32 {
+    a.iter().zip(b).map(|(x, y)| (i32::from(*x) - i32::from(*y)).pow(2)).sum()
+}
+
+/// The number of bits that differ between two packed bit vectors.
+#[inline(always)]
+pub fn hamming(a: &[u8], b: &[u8]) -> u32 {
+    a.iter().zip(b).map(|(x, y)| (x ^ y).count_ones()).sum()
+}
+
+#[inline(always)]
+fn dot_step(x: f32, y: f32, sum: f32) -> f32 {
+    x.mul_add(y, sum)
+}
+
+#[inline(always)]
+fn square_distance_step(x: f32, y: f32, sum: f32) -> f32 {
+    let difference = x - y;
+    difference.mul_add(difference, sum)
+}
+
+/// Sums `step` over the elements as the reference does on a CPU with `L` float lanes: vectors
+/// longer than two registers, or any with a full one if `U` is 1, go through `U` accumulators of `L` lanes (four, two in the
+/// cosine kernel, or one when it scores vectors in bulk), a vector tail into the first accumulator, a pairwise reduction of the
+/// accumulators, `reduce` over the lanes, and then the scalar tail.
+#[inline(always)]
+fn accumulate<const L: usize, const U: usize>(
+    a: &[f32],
+    b: &[f32],
+    step: impl Fn(f32, f32, f32) -> f32,
+    reduce: impl Fn([f32; L]) -> f32,
+) -> f32 {
+    let vectorized = if U == 1 || a.len() > 2 * L { a.len() - a.len() % L } else { 0 };
+    let (Some((body_a, tail_a)), Some((body_b, tail_b))) = (a.split_at_checked(vectorized), b.split_at_checked(vectorized)) else {
+        return f32::NAN;
+    };
+    let mut sums = [[0.0_f32; L]; U];
+    let add = |sums: &mut [f32; L], x: &[f32], y: &[f32]| sums.iter_mut().zip(x).zip(y).for_each(|((sum, x), y)| *sum = step(*x, *y, *sum));
+    let (unrolled_a, unrolled_b) = (body_a.chunks_exact(U * L), body_b.chunks_exact(U * L));
+    let rest = unrolled_a.remainder().chunks_exact(L).zip(unrolled_b.remainder().chunks_exact(L));
+    for (x, y) in unrolled_a.zip(unrolled_b) {
+        sums.iter_mut().zip(x.chunks_exact(L).zip(y.chunks_exact(L))).for_each(|(sums, (x, y))| add(sums, x, y));
+    }
+    if let Some(first) = sums.first_mut() {
+        rest.for_each(|(x, y)| add(first, x, y));
+    }
+    let lane = |lane: usize| sums.chunks(2).map(|pair| pair.iter().filter_map(|sums| sums.get(lane)).sum::<f32>()).sum::<f32>();
+    let body = reduce(std::array::from_fn(lane));
+    tail_a.iter().zip(tail_b).fold(body, |sum, (x, y)| step(*x, *y, sum))
+}
+
+#[inline(always)]
+fn in_order<const L: usize>(lanes: [f32; L]) -> f32 {
+    lanes.into_iter().fold(0.0, |sum, lane| sum + lane)
+}
+
+/// How the JVM compiles the sum of the lanes for NEON (`reduce_add4F_neon`).
+#[inline(always)]
+fn in_pairs([a, b, c, d]: [f32; 4]) -> f32 {
+    (a + b) + (c + d)
+}
+
+/// A code per value of a vector, the value range from `min` to `max` mapped on 0 to 127, and the
+/// correction for dot products of the codes. Lucene sums that by lane where registers have 8 lanes
+/// or more (`PanamaVectorUtilSupport.minMaxScalarQuantize`).
+#[inline(always)]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::as_conversions,
+    reason = "a code is a rounded value from 0 to 127"
+)]
+fn quantize<const L: usize>(vector: &[f32], min: f32, max: f32) -> (Vec<u8>, f32) {
+    let (alpha, scale) = ((max - min) / 127.0, 127.0 / (max - min));
+    let by_lane = vector.chunks_exact(if L < 8 { usize::MAX } else { L });
+    let tail = by_lane.remainder();
+    let (mut sums, mut codes) = ([0.0_f32; L], Vec::with_capacity(vector.len()));
+    for values in by_lane {
+        let mut own = [0_u8; L];
+        for ((value, sum), code) in values.iter().zip(&mut sums).zip(&mut own) {
+            let rounded = (value.min(max).max(min) - min).mul_add(scale, 0.5) as i32;
+            let restored = rounded as f32 * alpha;
+            *sum = (value - min / 2.0).mul_add(min, (value - min - restored).mul_add(restored, *sum));
+            *code = rounded as u8;
+        }
+        codes.extend(own);
+    }
+    let mut correction = 0.0;
+    for value in tail {
+        let rounded = (scale * (value.min(max).max(min) - min) + 0.5).floor();
+        let restored = rounded * alpha;
+        correction += min * (value - min / 2.0) + (value - min - restored) * restored;
+        codes.push(rounded as u8);
+    }
+    (codes, in_order(sums) + correction)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The kernels without vector instructions, with the lane count the CPU makes `simd` use.
+    fn scalar(a: &[f32], b: &[f32], step: fn(f32, f32, f32) -> f32) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            return accumulate::<16, 4>(a, b, step, in_order);
+        } else if std::arch::is_x86_feature_detected!("avx2") {
+            return accumulate::<8, 4>(a, b, step, in_order);
+        }
+        simd::without_avx::<4>(*simd::SVE, a, b, step)
+    }
+
+    fn vector(seed: u32, length: usize) -> Vec<f32> {
+        let mut state = seed;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            f32::from(u16::try_from(state >> 16).unwrap()) / 65_536.0 - 0.5
+        };
+        (0..length).map(|_| next()).collect()
+    }
+
+    #[rstest::rstest]
+    fn the_simd_kernels_return_what_the_scalar_kernels_return(#[values(0, 1, 2, 7, 8, 16, 17, 31, 33, 64, 100, 257, 1536)] length: usize) {
+        let (a, b) = (vector(1, length), vector(2, length));
+        assert_eq!(simd::dot(&a, &b).to_bits(), scalar(&a, &b, dot_step).to_bits());
+        assert_eq!(simd::square_distance(&a, &b).to_bits(), scalar(&a, &b, square_distance_step).to_bits());
+    }
+
+    #[test]
+    fn short_vectors_are_summed_in_order() {
+        assert_eq!(simd::dot(&[0.6, 0.8], &[0.0, 1.0]), 0.8);
+        let expected = 0.1_f32.mul_add(0.1, (0.9_f32 - 1.0) * (0.9 - 1.0));
+        assert_eq!(simd::square_distance(&[0.9, 0.1], &[1.0, 0.0]).to_bits(), expected.to_bits());
+    }
+
+    #[rstest::rstest]
+    fn each_register_width_sums_as_lucene_does(
+        #[values(None, Some(16), Some(32), Some(64))] sve: Option<usize>,
+        #[values(17, 33, 40, 100, 257, 1536)] length: usize,
+    ) {
+        let (a, b) = (vector(3, length), vector(4, length));
+        let lanes = sve.unwrap_or(16) / 4;
+        let body = match (lanes, lucene_dot::<4>(&a, &b)) {
+            _ if length <= 2 * lanes => 0.0,
+            (4, [a, b, c, d]) if sve.is_none() && cfg!(target_arch = "aarch64") => (a + b) + (c + d),
+            (4, in_order) => in_order.iter().sum(),
+            (8, _) => lucene_dot::<8>(&a, &b).iter().sum(),
+            _ => lucene_dot::<16>(&a, &b).iter().sum(),
+        };
+        let tail = if length <= 2 * lanes { 0 } else { length - length % lanes };
+        let expected: f32 = (tail..length).fold(body, |sum, at| a[at].mul_add(b[at], sum));
+        assert_eq!(simd::without_avx::<4>(sve, &a, &b, dot_step).to_bits(), expected.to_bits());
+    }
+
+    /// `MemorySegmentBulkVectorOps`: one accumulator, whatever the length.
+    #[test]
+    fn bulk_kernels_sum_every_register_into_one() {
+        let (a, b) = (vector(3, 21), vector(4, 21));
+        let lane = |lane: usize| a[8 + lane].mul_add(b[8 + lane], a[lane].mul_add(b[lane], 0.0));
+        let expected = (16..21).fold((0..8).map(lane).sum::<f32>(), |sum, at| a[at].mul_add(b[at], sum));
+        assert_eq!(accumulate::<8, 1>(&a, &b, dot_step, in_order).to_bits(), expected.to_bits());
+    }
+
+    /// The lanes after Lucene's `dotProductBody` written out: blocks of four registers into four
+    /// accumulators, the remaining registers into the first.
+    fn lucene_dot<const L: usize>(a: &[f32], b: &[f32]) -> [f32; L] {
+        let mut sums = [[0.0_f32; L]; 4];
+        for register in 0..a.len() / L {
+            let accumulator = if register < a.len() / (4 * L) * 4 { register % 4 } else { 0 };
+            for (lane, sum) in sums[accumulator].iter_mut().enumerate() {
+                let at = register * L + lane;
+                *sum = a[at].mul_add(b[at], *sum);
+            }
+        }
+        std::array::from_fn(|lane| (sums[0][lane] + sums[1][lane]) + (sums[2][lane] + sums[3][lane]))
+    }
+
+    #[test]
+    fn integer_kernels_count_exactly() {
+        assert_eq!(dot_i8(&[1, -2, 127], &[3, 4, 127]), 3 - 8 + 16129);
+        assert_eq!(square_distance_i8(&[-128, 0], &[127, 1]), 255 * 255 + 1);
+        assert_eq!(hamming(&[0b1000_0000, 0xFF], &[0b1000_0001, 0x00]), 9);
+        let bytes = |seed| -> Vec<i8> { vector(seed, 300).iter().map(|value| (value * 255.0) as i8).collect() };
+        let (a, b) = (bytes(5), bytes(6));
+        assert_eq!(simd::dot_i8(&a, &b), dot_i8(&a, &b));
+        assert_eq!(simd::square_distance_i8(&a, &b), square_distance_i8(&a, &b));
+        let unsigned = |vector: &[i8]| -> Vec<u8> { vector.iter().map(|value| value.cast_unsigned()).collect() };
+        assert_eq!(simd::hamming(&unsigned(&a), &unsigned(&b)), hamming(&unsigned(&a), &unsigned(&b)));
+    }
+}

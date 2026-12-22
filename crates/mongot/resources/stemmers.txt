@@ -1,0 +1,136 @@
+# Light stemmers and normalizers of Lucene 10.4 as rule tables, read by analysis/rules.rs.
+#
+# `== name` starts a table. Its lines run in order on a word:
+#   min N        stop when the word has fewer than N characters
+#   map ab>c     every a and b becomes c (or is removed when c is empty)
+#   sub ab>c     every occurrence of the text ab becomes c
+#   first RULES  the first rule that matches is applied
+#   each RULES   every rule that matches is applied, in order
+#   stop RULES   as `first`, and a match skips the lines up to the next `---`
+#   repeat RULES as `first`, again and again while the word gets shorter
+#   words N LIST one of these words, in any case, loses its last N characters and skips the lines up to
+#                the next `---`
+#   dedupe       repeated letters become one; `undouble` does so at the end of the word only
+#   vowels abc   the vowels that the `/V` of a rule counts
+# A rule is `N/V:suffix>replacement`: the word has at least N characters, more than V vowels, and
+# ends with the suffix. `N` and `/V` are optional. `^` before the suffix makes it a prefix. A `.`
+# stands for any character and is copied to the `.` of the replacement. `=` before the suffix makes
+# it the whole word. After `!` come exceptions, separated by commas: the rule leaves a word alone that
+# ends with one of them, or that is one of them when it starts with `=`.
+#
+# `galician` is Lucene's galician.rslp in this format.
+#
+# The `_elision` tables are Lucene's ElisionFilter with the articles of the language, in lower case,
+# capitalized and in upper case.
+#
+# Each table gives the same stems as the Lucene class it stands for on 6000 words of the language.
+== spanish
+min 5
+map àáâä>a òóôö>o èéêë>e ùúûü>u ìíîï>i
+first o> a> e> eses>es ces>z os> as> es>
+== italian
+min 6
+map àáâä>a òóôö>o èéêë>e ùúûü>u ìíîï>i
+first ie> he> e> hi> ii> i> ia> a> io> o>
+== german
+map äàáâ>a öòóô>o ïìíî>i üùúû>u
+first 6:ern> 5:em> 5:en> 5:er> 5:es> 4:e> 4:bs>b 4:ds>d 4:fs>f 4:gs>g 4:hs>h 4:ks>k 4:ls>l 4:ms>m 4:ns>n 4:ts>t
+first 6:est> 5:er> 5:en> 5:bst>b 5:dst>d 5:fst>f 5:gst>g 5:hst>h 5:kst>k 5:lst>l 5:mst>m 5:nst>n 5:tst>t
+== bulgarian
+min 4
+stop 6:ища>
+first 7:ият> 6:ът> 6:то> 6:те> 6:та> 6:ия> 5:ят>
+first 7:овци>о 7:ове>о 7:еве>й 6:ища> 6:та> 6:ци>к 6:зи>г 6:е.и>я. 5:си>х 5:и>
+first 4:ая> 4:оя> 4:ея> 4:я> 4:а> 4:о> 4:е>
+first 5:ен>н
+first 6:ъ.>.
+== arabic_normalize
+map آأإ>ا ى>ي ة>ه ـًٌٍَُِّْ>
+== arabic
+first ^4:ال> ^5:وال> ^5:بال> ^5:كال> ^5:فال> ^4:لل> ^4:و>
+each 4:ها> 4:ان> 4:ات> 4:ون> 4:ين> 4:يه> 4:ية> 3:ه> 3:ة> 3:ي>
+== persian_normalize
+map یے>ي ک>ك ۀہ>ه ٔ>
+== persian
+each 4:ات> 4:ان> 6:ترين> 4:تر> 4:يي> 3:ي> 4:ها> 3:‌>
+== czech
+first 8:atech> 7:ětem> 7:etem> 7:atům> 6:ech> 6:ich> 6:ích> 6:ého> 6:ěmi> 6:emi> 6:ému> 6:ěte> 6:ete> 6:ěti> 6:eti> 6:ího> 6:iho> 6:ími> 6:ímu> 6:imu> 6:ách> 6:ata> 6:aty> 6:ých> 6:ama> 6:ami> 6:ové> 6:ovi> 6:ými> 5:em> 5:es> 5:ém> 5:ím> 5:ům> 5:at> 5:ám> 5:os> 5:us> 5:ým> 5:mi> 5:ou> 4:a> 4:e> 4:i> 4:o> 4:u> 4:ů> 4:y> 4:á> 4:é> 4:í> 4:ý> 4:ě>
+first 6:ov> 6:in> 6:ův>
+first čt>ck št>sk c>k č>k z>h ž>h 2:e.>. 3:ů.>o.
+== hindi
+first 7:ाएंगी> 7:ाएंगे> 7:ाऊंगी> 7:ाऊंगा> 7:ाइयाँ> 7:ाइयों> 7:ाइयां> 6:ाएगी> 6:ाएगा> 6:ाओगी> 6:ाओगे> 6:एंगी> 6:ेंगी> 6:एंगे> 6:ेंगे> 6:ूंगी> 6:ूंगा> 6:ातीं> 6:नाओं> 6:नाएं> 6:ताओं> 6:ताएं> 6:ियाँ> 6:ियों> 6:ियां> 5:ाकर> 5:ाइए> 5:ाईं> 5:ाया> 5:ेगी> 5:ेगा> 5:ोगी> 5:ोगे> 5:ाने> 5:ाना> 5:ाते> 5:ाती> 5:ाता> 5:तीं> 5:ाओं> 5:ाएं> 5:ुओं> 5:ुएं> 5:ुआं> 4:कर> 4:ाओ> 4:िए> 4:ाई> 4:ाए> 4:ने> 4:नी> 4:ना> 4:ते> 4:ीं> 4:ती> 4:ता> 4:ाँ> 4:ां> 4:ों> 4:ें> 3:ो> 3:े> 3:ू> 3:ु> 3:ी> 3:ि> 3:ा>
+== sorani
+first 6:دا> 5:نا>ن 7:ەوە>
+first 7:مان> 7:یان> 7:تان>
+stop 7:ێکی> 8:یەکی> 6:ێک> 7:یەک> 7:ەکە> 6:کە> 8:ەکان> 7:کان> 8:یانی> 7:انی> 7:یان> 6:ان> 8:یانە> 7:انە> 6:ایە>ا 6:ەیە>ە 5:ە> 5:ی>
+== latvian
+vowels aeiouāīēū
+first 8/3:ajiem> 7/3:ajai> 7/2:ajam> 7/2:ajām> 7/2:ajos> 7/2:ajās> 6/2:pjiem>p 6/2:bjiem>b 6/2:mjiem>m 6/2:vjiem>v 6/2:šņiem>sn 6/2:žņiem>zn 6/2:šļiem>sl 6/2:žļiem>zl 6/2:ļņiem>ln 6/2:ļļiem>ll 6/2:čiem>c 6/2:ļiem>l 6/2:ņiem>n 6/2:iem> 6/2:ajā> 6/2:ais> 5/2:ai> 5/2:ei> 5/1:ām> 5/1:am> 5/1:ēm> 5/1:īm> 5/1:im> 5/1:um> 5/1:kšus>kst 5/1:ņņus>nn 5/1:pjus>p 5/1:bjus>b 5/1:mjus>m 5/1:vjus>v 5/1:šņus>sn 5/1:žņus>zn 5/1:šļus>sl 5/1:žļus>zl 5/1:ļņus>ln 5/1:ļļus>ll 5/1:čus>c 5/1:ļus>l 5/1:ņus>n 5/1:us> 5/1:as> 5/1:ās> 5/1:es> 5/1:pjos>p 5/1:bjos>b 5/1:mjos>m 5/1:vjos>v 5/1:šņos>sn 5/1:žņos>zn 5/1:šļos>sl 5/1:žļos>zl 5/1:ļņos>ln 5/1:ļļos>ll 5/1:čos>c 5/1:ļos>l 5/1:ņos>n 5/1:os> 5/1:ij> 5/1:īs> 5/1:ēs> 5/1:is> 5/1:ie> 4/1:kšu>kst 4/1:ņņu>nn 4/1:pju>p 4/1:bju>b 4/1:mju>m 4/1:vju>v 4/1:šņu>sn 4/1:žņu>zn 4/1:šļu>sl 4/1:žļu>zl 4/1:ļņu>ln 4/1:ļļu>ll 4/1:ču>c 4/1:ļu>l 4/1:ņu>n 4/1:u> 4/1:pja>p 4/1:bja>b 4/1:mja>m 4/1:vja>v 4/1:šņa>sn 4/1:žņa>zn 4/1:šļa>sl 4/1:žļa>zl 4/1:ļņa>ln 4/1:ļļa>ll 4/1:ča>c 4/1:ļa>l 4/1:ņa>n 4/1:a> 4/1:pji>p 4/1:bji>b 4/1:mji>m 4/1:vji>v 4/1:šņi>sn 4/1:žņi>zn 4/1:šļi>sl 4/1:žļi>zl 4/1:ļņi>ln 4/1:ļļi>ll 4/1:či>c 4/1:ļi>l 4/1:ņi>n 4/1:i> 4/1:e> 4/1:ā> 4/1:ē> 4/1:ī> 4/1:ū> 4/1:o> 4/0:s> 4/0:š>
+== portuguese
+min 4
+first 5:res>r 5:ses>s 5:les>l 5:zes>z 4:ns>m 5:eis>el 5:éis>el 5:ais>al 5:óis>ol 5:is>il 4:ões>ão 4:ães>ão 7:mente> 4:s>
+first 8:inha>inho 8:iaca>iaco 8:eira>eiro 7:osa>oso 7:ica>ico 7:ida>ido 7:ada>ado 7:iva>ivo 7:ama>amo 7:ona>ão 7:ora>or 7:esa>ês 7:na>no
+first 5:e> 5:a> 5:o>
+map àáâäã>a òóôöõ>o èéêë>e ùúûü>u ìíîï>i ç>c
+== french
+first 6:eaux>eau 6:aux>al 6:x>
+first 4:x>
+first 4:s>
+stop 10:issement>ir 9:issant>ir 8:ivement>if 7:ement>e 12:ficatrice>fier 11:ficateur>fier 10:catrice>quer 9:cateur>quer 9:atrice>er 8:ateur>er
+first 7:trice>teur
+stop 6:ième> 8:teuse>ter 7:teur>ter 6:euse>eu 9:ère>er 8:ive>if 5:folle>fou 5:molle>mou 10:nnelle>n 10:nnel>n
+first 5:ète>et
+first 9:ique>
+stop 9:esse>e 8:inage>in 13:ualisation>uel 10:isation> 10:isateur> 9:ation> 9:ition>
+---
+min 5
+map àáâ>a ô>o èéê>e ùû>u î>i ç>c
+dedupe
+first 5:ie>
+min 5
+first r>
+first e>
+first e>
+undouble
+== hindi_normalize
+sub न्>ं
+map ँ>ं ऩ>न ऱ>र ऴ>ळ क़>क ख़>ख ग़>ग ज़>ज ड़>ड ढ़>ढ फ़>फ य़>य ॅॆै>े ॉॊौ>ो ऍऎऐ>ए ऑऒऔ>ओ ॲआ>अ ई>इ ऊ>उ ॠ>ऋ ॡ>ऌ ी>ि ू>ु ॄ>ृ ॣ>ॢ ़‍‌्>
+== greek_lower_normalize
+map ά>α έ>ε ή>η ΐίϊ>ι ό>ο ΰϋύ>υ ώ>ω ς>σ
+== bengali
+first 10:িয়াছিলাম> 10:িতেছিলাম> 10:িতেছিলেন> 10:ইতেছিলেন> 10:িয়াছিলেন> 10:ইয়াছিলেন> 9:িতেছিলি> 9:িতেছিলে> 9:িয়াছিলা> 9:িয়াছিলে> 9:িতেছিলা> 9:িয়াছিলি> 9:য়েদেরকে> 8:িতেছিস> 8:িতেছেন> 8:িয়াছিস> 8:িয়াছেন> 8:েছিলাম> 8:েছিলেন> 8:েদেরকে> 7:িতেছি> 7:িতেছা> 7:িতেছে> 7:ছিলাম> 7:ছিলেন> 7:িয়াছি> 7:িয়াছা> 7:িয়াছে> 7:েছিলে> 7:েছিলা> 7:য়েদের> 7:দেরকে> 6:িলাম> 6:িলেন> 6:িতাম> 6:িতেন> 6:িবেন> 6:ছিলি> 6:ছিলে> 6:ছিলা> 6:তেছে> 6:িতেছ> 6:খানা> 6:খানি> 6:গুলো> 6:গুলি> 6:য়েরা> 6:েদের> 5:লাম> 5:িলি> 5:ইলি> 5:িলে> 5:ইলে> 5:লেন> 5:িলা> 5:ইলা> 5:তাম> 5:িতি> 5:ইতি> 5:িতে> 5:ইতে> 5:তেন> 5:িতা> 5:িবা> 5:ইবা> 5:িবি> 5:ইবি> 5:বেন> 5:িবে> 5:ইবে> 5:ছেন> 5:য়োন> 5:য়ের> 5:েরা> 5:দের> 4:িস> 4:েন> 4:লি> 4:লে> 4:লা> 4:তি> 4:তে> 4:তা> 4:বি> 4:বে> 4:বা> 4:ছি> 4:ছা> 4:ছে> 4:ুন> 4:ুক> 4:টা> 4:টি> 4:নি> 4:ের> 4:তে> 4:রা> 4:কে> 3:ি> 3:ী> 3:া> 3:ো> 3:ে> 3:ব> 3:ত>
+== english_possessive
+first 's> 'S> ’s> ’S> ＇s> ＇S>
+== english_minimal
+first 3:us>us 3:ss>ss 4:aies>aies 4:eies>eies 4:ies>y 3:ies>ies 3:aes>aes 3:oes>oes 3:ees>ees 3:s>
+== decimal_digits
+# Lucene's DecimalDigitFilter: every decimal digit of Unicode 15, which is what the Java 21 of the reference knows.
+map ٠۰߀०০੦૦୦௦౦೦൦෦๐໐༠၀႐០᠐᥆᧐᪀᪐᭐᮰᱀᱐꘠꣐꤀꧐꧰꩐꯰０𐒠𐴰𑁦𑃰𑄶𑇐𑋰𑑐𑓐𑙐𑛀𑜰𑣠𑥐𑱐𑵐𑶠𑽐𖩠𖫀𖭐𝟎𝟘𝟢𝟬𝟶𞅀𞋰𞓰𞥐🯰>0 ١۱߁१১੧૧୧௧౧೧൧෧๑໑༡၁႑១᠑᥇᧑᪁᪑᭑᮱᱁᱑꘡꣑꤁꧑꧱꩑꯱１𐒡𐴱𑁧𑃱𑄷𑇑𑋱𑑑𑓑𑙑𑛁𑜱𑣡𑥑𑱑𑵑𑶡𑽑𖩡𖫁𖭑𝟏𝟙𝟣𝟭𝟷𞅁𞋱𞓱𞥑🯱>1 ٢۲߂२২੨૨୨௨౨೨൨෨๒໒༢၂႒២᠒᥈᧒᪂᪒᭒᮲᱂᱒꘢꣒꤂꧒꧲꩒꯲２𐒢𐴲𑁨𑃲𑄸𑇒𑋲𑑒𑓒𑙒𑛂𑜲𑣢𑥒𑱒𑵒𑶢𑽒𖩢𖫂𖭒𝟐𝟚𝟤𝟮𝟸𞅂𞋲𞓲𞥒🯲>2 ٣۳߃३৩੩૩୩௩౩೩൩෩๓໓༣၃႓៣᠓᥉᧓᪃᪓᭓᮳᱃᱓꘣꣓꤃꧓꧳꩓꯳３𐒣𐴳𑁩𑃳𑄹𑇓𑋳𑑓𑓓𑙓𑛃𑜳𑣣𑥓𑱓𑵓𑶣𑽓𖩣𖫃𖭓𝟑𝟛𝟥𝟯𝟹𞅃𞋳𞓳𞥓🯳>3 ٤۴߄४৪੪૪୪௪౪೪൪෪๔໔༤၄႔៤᠔᥊᧔᪄᪔᭔᮴᱄᱔꘤꣔꤄꧔꧴꩔꯴４𐒤𐴴𑁪𑃴𑄺𑇔𑋴𑑔𑓔𑙔𑛄𑜴𑣤𑥔𑱔𑵔𑶤𑽔𖩤𖫄𖭔𝟒𝟜𝟦𝟰𝟺𞅄𞋴𞓴𞥔🯴>4 ٥۵߅५৫੫૫୫௫౫೫൫෫๕໕༥၅႕៥᠕᥋᧕᪅᪕᭕᮵᱅᱕꘥꣕꤅꧕꧵꩕꯵５𐒥𐴵𑁫𑃵𑄻𑇕𑋵𑑕𑓕𑙕𑛅𑜵𑣥𑥕𑱕𑵕𑶥𑽕𖩥𖫅𖭕𝟓𝟝𝟧𝟱𝟻𞅅𞋵𞓵𞥕🯵>5 ٦۶߆६৬੬૬୬௬౬೬൬෬๖໖༦၆႖៦᠖᥌᧖᪆᪖᭖᮶᱆᱖꘦꣖꤆꧖꧶꩖꯶６𐒦𐴶𑁬𑃶𑄼𑇖𑋶𑑖𑓖𑙖𑛆𑜶𑣦𑥖𑱖𑵖𑶦𑽖𖩦𖫆𖭖𝟔𝟞𝟨𝟲𝟼𞅆𞋶𞓶𞥖🯶>6 ٧۷߇७৭੭૭୭௭౭೭൭෭๗໗༧၇႗៧᠗᥍᧗᪇᪗᭗᮷᱇᱗꘧꣗꤇꧗꧷꩗꯷７𐒧𐴷𑁭𑃷𑄽𑇗𑋷𑑗𑓗𑙗𑛇𑜷𑣧𑥗𑱗𑵗𑶧𑽗𖩧𖫇𖭗𝟕𝟟𝟩𝟳𝟽𞅇𞋷𞓷𞥗🯷>7 ٨۸߈८৮੮૮୮௮౮೮൮෮๘໘༨၈႘៨᠘᥎᧘᪈᪘᭘᮸᱈᱘꘨꣘꤈꧘꧸꩘꯸８𐒨𐴸𑁮𑃸𑄾𑇘𑋸𑑘𑓘𑙘𑛈𑜸𑣨𑥘𑱘𑵘𑶨𑽘𖩨𖫈𖭘𝟖𝟠𝟪𝟴𝟾𞅈𞋸𞓸𞥘🯸>8 ٩۹߉९৯੯૯୯௯౯೯൯෯๙໙༩၉႙៩᠙᥏᧙᪉᪙᭙᮹᱉᱙꘩꣙꤉꧙꧹꩙꯹９𐒩𐴹𑁯𑃹𑄿𑇙𑋹𑑙𑓙𑙙𑛉𑜹𑣩𑥙𑱙𑵙𑶩𑽙𖩩𖫉𖭙𝟗𝟡𝟫𝟵𝟿𞅉𞋹𞓹𞥙🯹>9
+== romanian_normalize
+map ş>ș ţ>ț
+== irish_normalize
+first ^nA>n-a ^nE>n-e ^nI>n-i ^nO>n-o ^nU>n-u ^nÁ>n-á ^nÉ>n-é ^nÍ>n-í ^nÓ>n-ó ^nÚ>n-ú ^tA>t-a ^tE>t-e ^tI>t-i ^tO>t-o ^tU>t-u ^tÁ>t-á ^tÉ>t-é ^tÍ>t-í ^tÓ>t-ó ^tÚ>t-ú
+== spanish_plural
+min 4
+map àáâä>a òóôö>o èéêë>e ùúûü>u ìíîï>i
+words 0 abrebotellas abrecartas abrelatas afueras albatros albricias aledaños alexis alicates analisis andurriales antitesis añicos apendicitis apocalipsis arcoiris aries bilis boletus boris brindis cactus canutas caries cascanueces cascarrabias ciempies cifosis cortaplumas corpus cosmos cosquillas creces crisis cuatrocientas cuatrocientos cuelgacapas cuentacuentos cuentapasos cumpleaños doscientas doscientos dosis enseres entonces esponsales estatus exequias fauces forceps fotosintesis gafas gafotas gargaras gris honorarios ictus jueves lapsus lavacoches lavaplatos limpiabotas lunes maitines martes mondadientes novecientas novecientos nupcias ochocientas ochocientos pais paris parabrisas paracaidas parachoques paraguas pararrayos pisapapeles piscis portaaviones portamaletas portamantas quinientas quinientos quitamanchas recogepelotas rictus rompeolas sacacorchos sacapuntas saltamontes salvavidas seis seiscientas seiscientos setecientas setecientos sintesis tenis tifus trabalenguas vacaciones venus versus viacrucis virus viveres volandas
+words 2 yoes noes sies clubes faralaes albalaes itemes albumes sandwiches relojes bojes contrarreloj carcajes
+first q..s>q.. guis>gui gues>gue ares>ar eres>er ires>ir ores>or ures>ur ades>ad ales>al anes>an axes>ax edes>ed eles>el enes>en exes>ex ides>id iles>il ines>in ixes>ix odes>od oles>ol ones>on oxes>ox udes>ud ules>ul unes>un uxes>ux yes>y ues>u uies>ui lies>li ries>ri ties>ti nies>ni ses>s ais>ay eis>ey iis>iy ois>oy uis>uy dis>dy ces>z s>
+== catalan_elision
+first ^l'> ^l’> ^L'> ^L’> ^d'> ^d’> ^D'> ^D’> ^s'> ^s’> ^S'> ^S’> ^t'> ^t’> ^T'> ^T’> ^n'> ^n’> ^N'> ^N’> ^m'> ^m’> ^M'> ^M’>
+== french_elision
+first ^quoiqu'> ^quoiqu’> ^Quoiqu'> ^Quoiqu’> ^QUOIQU'> ^QUOIQU’> ^lorsqu'> ^lorsqu’> ^Lorsqu'> ^Lorsqu’> ^LORSQU'> ^LORSQU’> ^puisqu'> ^puisqu’> ^Puisqu'> ^Puisqu’> ^PUISQU'> ^PUISQU’> ^jusqu'> ^jusqu’> ^Jusqu'> ^Jusqu’> ^JUSQU'> ^JUSQU’> ^qu'> ^qu’> ^Qu'> ^Qu’> ^QU'> ^QU’> ^l'> ^l’> ^L'> ^L’> ^d'> ^d’> ^D'> ^D’> ^c'> ^c’> ^C'> ^C’> ^s'> ^s’> ^S'> ^S’> ^t'> ^t’> ^T'> ^T’> ^n'> ^n’> ^N'> ^N’> ^m'> ^m’> ^M'> ^M’> ^j'> ^j’> ^J'> ^J’>
+== irish_elision
+first ^b'> ^b’> ^B'> ^B’> ^m'> ^m’> ^M'> ^M’> ^d'> ^d’> ^D'> ^D’>
+== italian_elision
+first ^nell'> ^nell’> ^Nell'> ^Nell’> ^NELL'> ^NELL’> ^negl'> ^negl’> ^Negl'> ^Negl’> ^NEGL'> ^NEGL’> ^dell'> ^dell’> ^Dell'> ^Dell’> ^DELL'> ^DELL’> ^pell'> ^pell’> ^Pell'> ^Pell’> ^PELL'> ^PELL’> ^sugl'> ^sugl’> ^Sugl'> ^Sugl’> ^SUGL'> ^SUGL’> ^coll'> ^coll’> ^Coll'> ^Coll’> ^COLL'> ^COLL’> ^sull'> ^sull’> ^Sull'> ^Sull’> ^SULL'> ^SULL’> ^dall'> ^dall’> ^Dall'> ^Dall’> ^DALL'> ^DALL’> ^dagl'> ^dagl’> ^Dagl'> ^Dagl’> ^DAGL'> ^DAGL’> ^degl'> ^degl’> ^Degl'> ^Degl’> ^DEGL'> ^DEGL’> ^agl'> ^agl’> ^Agl'> ^Agl’> ^AGL'> ^AGL’> ^all'> ^all’> ^All'> ^All’> ^ALL'> ^ALL’> ^gl'> ^gl’> ^Gl'> ^Gl’> ^GL'> ^GL’> ^un'> ^un’> ^Un'> ^Un’> ^UN'> ^UN’> ^c'> ^c’> ^C'> ^C’> ^v'> ^v’> ^V'> ^V’> ^m'> ^m’> ^M'> ^M’> ^l'> ^l’> ^L'> ^L’> ^d'> ^d’> ^D'> ^D’> ^s'> ^s’> ^S'> ^S’> ^t'> ^t’> ^T'> ^T’>
+== galician
+first 3:ns>n!=luns,=furatapóns,=furatapons 5:ós>ón 6:ões>ón 4:ães>ão!=mães,=magalhães 5:ais>al!=cais,=tais,=mais,=pais,=ademais 5:áis>al!=cáis,=táis,=máis,=páis,=ademáis 5:éis>el 5:eis>el 5:óis>ol!=escornabóis 5:ois>ol!=escornabois 4:ís>il!=país 4:is>il!=menfis,=pais,=kinguis 5:les>l!=ingles,=marselles,=montreales,=senegales,=manizales,=móstoles,=nápoles 6:res>r!=petres,=henares,=cáceres,=baleares,=linares,=londres,=mieres,=miraflores,=mércores,=venres,=pires 5:ces>z 5:zes>z 7:ises>z 3:ás>al!=más 5:ses>s 3:s>!=barbadés,=barcelonés,=cantonés,=gabonés,=llanés,=medinés,=escocés,=escocês,=francês,=barcelonês,=cantonês,=macramés,=reves,=barcelones,=cantones,=gabones,=llanes,=magallanes,=medines,=escoces,=frances,=xoves,=martes,=aliás,=pires,=lápis,=cais,=mais,=mas,=menos,=férias,=pêsames,=crúcis,=país,=cangas,=atenas,=asturias,=canarias,=filipinas,=honduras,=molucas,=caldas,=mascareñas,=micenas,=covarrubias,=psoas,=óculos,=nupcias,=xoves,=martes,=llanes
+first 11:íssimo>ísimo 11:íssima>ísima 7:aço>azo 7:aça>aza 7:uça>uza 6:lhar>llar 6:lher>ller 6:lhor>llor 4:lho>llo 6:nhar>ñar 6:nhor>ñor 4:nho>ño 4:nha>ña 7:ário>ario 7:ária>aria 6:able>ábel 6:ável>ábel 6:ible>íbel 6:ível>íbel 5:çom>ción 6:agem>axe 5:age>axe 5:ão>ón 3:ao>án 3:au>án 5:om>ón 3:m>n
+first 9:mente>!experimente,vehemente,sedimente
+repeat 11:dísimo> 11:dísima> 11:bilísimo> 11:bilísima> 8:ísimo> 8:ísima> 8:ésimo> 8:ésima> 10:érrimo> 10:érrima> 5:ana>!=argana,=banana,=choupana,=espadana,=faciana,=iguana,=lantana,=macana,=membrana,=mesana,=nirvana,=obsidiana,=palangana,=pavana,=persiana,=pestana,=porcelana,=pseudomembrana,=roldana,=sábana,=salangana,=saragana,=ventana 5:án>!=ademán,=bardán,=barregán,=corricán,=curricán,=faisán,=furacán,=fustán,=gabán,=gabián,=galán,=gañán,=lavacán,=mazán,=mourán,=rabadán,=serán,=serrán,=tabán,=titán,=tobogán,=verán,=volcán,=volován 7:azo>!=abrazo,=espazo,=andazo,=bagazo,=balazo,=bandazo,=cachazo,=carazo,=denazo,=engazo,=famazo,=lampreazo,=pantocazo,=pedazo,=preñazo,=regazo,=ribazo,=sobrazo,=terrazo,=trompazo 6:aza>!=alcarraza,=ameaza,=baraza,=broucaza,=burgaza,=cabaza,=cachaza,=calaza,=carpaza,=carraza,=coiraza,=colmaza,=fogaza,=famaza,=labaza,=liñaza,=melaza,=mordaza,=paraza,=pinaza,=rabaza,=rapaza,=trancaza 8:allo>!=traballo 8:alla> 7:arra>!=cigarra,=cinzarra 8:astro>!=balastro,=bimbastro,=canastro,=retropilastro 8:astra>!=banastra,=canastra,=contrapilastra,=piastra,=pilastra 7:ázio>!=topázio 7:elo>!=bacelo,=barrelo,=bicarelo,=biquelo,=boquelo,=botelo,=bouquelo,=cacarelo,=cachelo,=cadrelo,=campelo,=candelo,=cantelo,=carabelo,=carambelo,=caramelo,=cercelo,=cerebelo,=chocarelo,=coitelo,=conchelo,=corbelo,=cotobelo,=couselo,=destelo,=desvelo,=esfácelo,=fandelo,=fardelo,=farelo,=farnelo,=flabelo,=ganchelo,=garfelo,=involucelo,=mantelo,=montelo,=outerelo,=padicelo,=pesadelo,=pinguelo,=piquelo,=rampelo,=rastrelo,=restelo,=tornecelo,=trabelo,=restrelo,=portelo,=ourelo,=zarapelo 6:eta>!=arqueta,=atleta,=avoceta,=baioneta,=baldeta,=banqueta,=barraganeta,=barreta,=borleta,=buceta,=caceta,=calceta,=caldeta,=cambeta,=canaleta,=caneta,=carreta,=cerceta,=chaparreta,=chapeta,=chareta,=chincheta,=colcheta,=cometa,=corbeta,=corveta,=cuneta,=desteta,=espeta,=espoleta,=estafeta,=esteta,=faceta,=falanxeta,=frasqueta,=gaceta,=gabeta,=galleta,=garabeta,=gaveta,=glorieta,=lagareta,=lambeta,=lanceta,=libreta,=maceta,=macheta,=maleta,=malleta,=mareta,=marreta,=meseta,=mofeta,=muleta,=peseta,=planeta,=raqueta,=regreta,=saqueta,=veleta,=vendeta,=viñeta 6:ete>!=alfinete,=ariete,=bacinete,=banquete,=barallete,=barrete,=billete,=binguelete,=birrete,=bonete,=bosquete,=bufete,=burlete,=cabalete,=cacahuete,=cavinete,=capacete,=carrete,=casarete,=casete,=chupete,=clarinete,=colchete,=colete,=capete,=curupete,=disquete,=estilete,=falsete,=ferrete,=filete,=gallardete,=gobelete,=inglete,=machete,=miquelete,=molete,=mosquete,=piquete,=ribete,=rodete,=rolete,=roquete,=sorvete,=vedete,=vendete 6:ica>!=andarica,=botánica,=botica,=dialéctica,=dinámica,=física,=formica,=gráfica,=marica,=túnica 6:ico>!=conico,=acetifico,=acidifico 6:exo>!=arpexo,=arquexo,=asexo,=axexo,=azulexo,=badexo,=bafexo,=bocexo,=bosquexo,=boubexo,=cacarexo,=carrexo,=cascarexo,=castrexo,=convexo,=cotexo,=desexo,=despexo,=forcexo,=gabexo,=gargarexo,=gorgolexo,=inconexo,=manexo,=merexo,=narnexo,=padexo,=patexo,=sopexo,=varexo 6:exa>!=airexa,=bandexa,=carrexa,=envexa,=igrexa,=larexa,=patexa,=presexa,=sobexa 7:idão> 6:iño>o!=camiño,=cariño,=comiño,=golfiño,=padriño,=sobriño,=viciño,=veciño 6:iña>a!=camariña,=campiña,=entreliña,=espiña,=fariña,=moriña,=valiña 6:ito> 6:ita> 7:oide>!=anaroide,=aneroide,=asteroide,=axoide,=cardioide,=celuloide,=coronoide,=discoide,=espermatozoide,=espiroide,=esquizoide,=esteroide,=glenoide,=linfoide,=hemorroide,=melaloide,=sacaroide,=tetraploide,=varioloide 6:ola>!=aixola,=ampola,=argola,=arola,=arteríola,=bandola,=bítola,=bractéola,=cachola,=carambola,=carapola,=carola,=carrandiola,=catrapola,=cebola,=centola,=champola,=chatola,=cirola,=cítola,=consola,=corola,=empola,=escarola,=esmola,=estola,=fitola,=florícola,=garañola,=gárgola,=garxola,=glicocola,=góndola,=mariola,=marola,=michola,=pirola,=rebola,=rupícola,=saxícola,=sémola,=tachola,=tómbola 6:olo>!=arrolo,=babiolo,=cacharolo,=caixarolo,=carolo,=carramolo,=cascarolo,=cirolo,=codrolo,=correolo,=cotrolo,=desconsolo,=rebolo,=repolo,=subsolo,=tixolo,=tómbolo,=torolo,=trémolo,=vacúolo,=xermolo,=zócolo 6:ote>!=aigote,=alcaiote,=barbarote,=balote,=billote,=cachote,=camarote,=capote,=cebote,=chichote,=citote,=cocorote,=escote,=gañote,=garrote,=gavote,=lamote,=lapote,=larapote,=lingote,=lítote,=magote,=marrote,=matalote,=pandote,=paparote,=rebote,=tagarote,=zarrote 6:ota>!=asíntota,=caiota,=cambota,=chacota,=compota,=creosota,=curota,=derrota,=díspota,=gamota,=maniota,=pelota,=picota,=pillota,=pixota,=queirota,=remota 6:cho>!=abrocho,=arrocho,=carocho,=falucho,=bombacho,=borracho,=mostacho 6:cha>!=borracha,=carracha,=estacha,=garnacha,=limacha,=remolacha,=abrocha 7:uco>!=caduco,=estuco,=fachuco,=malluco,=saluco,=trabuco 6:uzo>!=carriñouzo,=fachuzo,=mañuzo,=mestruzo,=tapuzo 6:uza>!=barruza,=chamuza,=chapuza,=charamuza,=conduza,=deduza,=desluza,=entreluza,=induza,=reluza,=seduza,=traduza,=trasluza 6:uxa>!=caramuxa,=carrabouxa,=cartuxa,=coruxa,=curuxa,=gaturuxa,=maruxa,=meruxa,=miruxa,=moruxa,=muruxa,=papuxa,=rabuxa,=trouxa 6:uxo>!=caramuxo,=carouxo,=carrabouxo,=curuxo,=debuxo,=ganduxo,=influxo,=negouxo,=pertuxo,=refluxo 7:ello>!=alborello,=artello,=botello,=cachafello,=calello,=casarello,=cazabello,=cercello,=cocerello,=concello,=consello,=desparello,=escaravello,=espello,=fedello,=fervello,=gagafello,=gorrobello,=nortello,=pendello,=troupello,=trebello 7:ella>!=alborella,=bertorella,=bocatella,=botella,=calella,=cercella,=gadella,=grosella,=lentella,=movella,=nocella,=noitevella,=parella,=pelella,=percebella,=segorella,=sabella
+stop 7:dade>!acridade,calidade 8:ificar> 7:eiro>!agoireiro,bardalleiro,braseiro,barreiro,canteiro,capoeiro,carneiro,carteiro,cinceiro,faroleiro,mareiro,preguiceiro,quinteiro,raposeiro,retranqueiro,regueiro,sineiro,troleiro,ventureiro 7:eira>!cabeleira,canteira,cocheira,folleira,milleira 7:ario>!armario,calcario,lionario,salario 7:aria>!cetaria,coronaria,fumaria,linaria,lunaria,parietaria,saponaria,serpentaria 9:ístico>!balístico,ensaístico 7:ista>!batista,ciclista,fadista,operista,tenista,verista 5:ado>!grado,agrado 5:ato>!agnato 6:ido>!cándido,cândido,consolido,decidido,duvido,marido,rápido 6:ida>!bastida,dúbida,dubida,duvida,ermida,éxida,guarida,lapicida,medida,morida 6:ída> 6:ido> 6:udo>!estudo,escudo 6:uda> 6:ada>!abada,alhada,allada,pitada 7:dela>!cambadela,cavadela,forcadela,erisipidela,mortadela,espadela,fondedela,picadela,arandela,candela,cordela,escudela,pardela 6:ela>!canela,capela,cotela,cubela,curupela,escarapela,esparrela,estela,fardela,flanela,fornela,franela,gabela,gamela,gavela,glumela,granicela,lamela,lapela,malvela,manela,manganela,mexarela,micela,mistela,novela,ourela,panela,parcela,pasarela,patamela,patela,paxarela,pipela,pitela,postela,pubela,restela,sabela,salmonela,secuela,sentinela,soldanela,subela,temoncela,tesela,tixela,tramela,trapela,varela,vitela,xanela,xestela 6:ábel>!afábel,fiábel 6:íbel>!críbel,imposíbel,posíbel,fisíbel,falíbel 6:nte>!alimente,adiante,acrescente,elefante,frequente,freqüente,gigante,instante,oriente,permanente,posante,possante,restaurante 7:ncia> 6:nza> 7:acia>!acracia,audacia,falacia,farmacia 7:icia>!caricia,delicia,ledicia,malicia,milicia,noticia,pericia,presbicia,primicia,regalicia,sevicia,tiricia 6:iza>!alvariza,baliza,cachiza,caniza,cañiza,carbaliza,carriza,chamariza,chapiza,fraguiza,latiza,longaniza,mañiza,nabiza,peliza,preguiza,rabiza 7:exar>!palmexar 7:ación>!aeración 8:ición>!condición,gornición,monición,nutrición,petición,posición,sedición,volición 7:ción>t 7:sión>s!abrasión,alusión 6:azón>!armazón 5:ón>!abalón,acordeón,alción,aldrabón,alerón,aliñón,ambón,bombón,calzón,campón,canalón,cantón,capitón,cañón,centón,ciclón,collón,colofón,copón,cotón,cupón,petón,tirón,tourón,turón,unción,versión,zubón,zurrón 6:ona>!abandona,acetona,aleurona,amazona,anémona,bombona,cambona,carona,chacona,charamona,cincona,condona,cortisona,cretona,cretona,detona,estona,fitohormona,fregona,gerona,hidroquinona,hormona,lesiona,madona,maratona,matrona,metadona,monótona,neurona,pamplona,peptona,poltrona,proxesterona,quinona,quinona,silicona,sulfona 5:oa>!abandoa,madroa,barbacoa,estoa,airoa,eiroa,amalloa,ámboa,améndoa,anchoa,antinéboa,avéntoa,avoa,bágoa,balboa,bisavoa,boroa,canoa,caroa,comadroa,coroa,éngoa,espácoa,filloa,fírgoa,grañoa,lagoa,lanzoa,magoa,mámoa,morzoa,noiteboa,noraboa,parañoa,persoa,queiroa,rañoa,táboa,tataravoa,teiroa 6:aco> 6:aca>!alpaca,barraca,bullaca,buraca,carraca,casaca,cavaca,cloaca,entresaca,ervellaca,espinaca,estaca,farraca,millaca,pastinaca,pataca,resaca,urraca,purraca 6:al>!afinal,animal,estatal,bisexual,bissexual,desleal,fiscal,formal,pessoal,persoal,liberal,postal,virtual,visual,pontual,puntual,homosexual,heterosexual 5:dor>!abaixador 6:tor>!autor,motor,pastor,pintor 4:or>!asesor,assessor,favor,mellor,melhor,redor,rigor,sensor,tambor,tumor 6:ora>!albacora,anáfora,áncora,apisoadora,ardora,ascospora,aurora,avéspora,bitácora,canéfora,cantimplora,catáfora,cepilladora,demora,descalcificadora,diáspora,empacadora,epífora,ecavadora,escora,eslora,espora,fotocompoñedora,fotocopiadora,grampadora,isícora,lavadora,lixadora,macrospora,madrépora,madrágora,masora,mellora,metáfora,microspora,milépora,milpéndora,nécora,oospora,padeadora,pasiflora,pécora,píldora,pólvora,ratinadora,rémora,retroescavadora,sófora,torradora,trémbora,uredospora,víbora,víncora,zoospora 7:aría>!libraría 6:axe>!aluaxe,amaraxe,amperaxe,bagaxe,balaxe,barcaxe,borraxe,bescaxe,cabotaxe,carraxe,cartilaxe,chantaxe,colaxe,coraxe,carruaxe,dragaxe,embalaxe,ensilaxe,epistaxe,fagundaxe,fichaxe,fogaxe,forraxe,fretaxe,friaxe,garaxe,homenaxe,leitaxe,liñaxe,listaxe,maraxe,marcaxe,maridaxe,masaxe,miraxe,montaxe,pasaxe,peaxe,portaxe,ramaxe,rebelaxe,rodaxe,romaxe,sintaxe,sondaxe,tiraxe,vantaxe,vendaxe,viraxe 7:dizo> 6:eza>!alteza,beleza,fereza,fineza,vasteza,vileza 5:ez>!acidez,adultez,adustez,avidez,candidez,mudez,nenez,nudez,pomez 7:engo> 6:ego>!corego,derrego,entrego,lamego,sarego,sartego 6:oso>!afanoso,algoso,caldoso,caloso,cocoso,ditoso,favoso,fogoso,lamoso,mecoso,mocoso,precioso,rixoso,venoso,viroso,xesoso 6:osa>!mucosa,glicosa,baldosa,celulosa,isoglosa,nitrocelulosa,levulosa,ortosa,pectosa,preciosa,sacarosa,serosa,ventosa 6:ume>!agrume,albume,alcume,batume,cacume,cerrume,chorume,churume,costume,curtume,estrume,gafume,legume,perfume,queixume,zarrume 6:ura>!albura,armadura,imatura,costura 7:iñar> 5:il>!abril,alfil,anil,atril,badil,baril,barril,brasil,cadril,candil,cantil,carril,chamil,chancil,civil,cubil,dátil,difícil,dócil,edil,estéril,fácil,fráxil,funil,fusil,grácil,gradil,hábil,hostil,marfil 8:esco> 8:isco> 6:ivo>!pasivo,positivo,passivo,possessivo,posesivo,pexotarivo,relativo
+first 5:aba> 7:abade> 7:ábade> 7:abamo> 7:ábamo> 6:aban> 6:ache> 5:ade> 4:an> 6:ando> 4:ar>!azar,bazar,patamar 7:arade> 7:aramo> 6:arán> 6:aran> 7:árade> 6:aría> 8:ariade> 8:aríade> 7:arian> 8:ariamo> 6:aron> 5:ase> 7:asede> 7:ásede> 7:asemo> 7:ásemo> 6:asen> 6:avan> 8:aríamo> 7:assen> 8:ássemo> 8:eríamo> 8:êssemo> 9:iríamo> 9:íssemo> 7:áramo> 6:árei> 6:aren> 7:aremo> 7:aríei> 7:ássei> 7:ávamo> 6:êramo> 6:eremo> 6:eríei> 6:êssei> 8:íramo> 8:iremo> 8:iríei> 8:íssei> 8:issen> 5:endo> 7:indo> 7:ondo> 6:arde> 6:arei> 6:aria> 6:armo> 6:asse> 6:aste> 6:ávei> 5:erão> 5:erde> 5:erei> 5:êrei> 6:eren> 5:eria> 5:ermo> 5:este>!faroeste,agreste 5:íamo> 5:ian>!enfian,eloxian,ensaian 6:irde> 7:irei>!admirei 7:iren> 7:iria> 7:irmo> 7:isse> 8:iste> 5:iava>!ampliava 5:amo> 7:iona> 5:ara>!arara,prepara 5:ará>!alvará,bacará 5:are>!prepare 5:ava>!agrava 5:emo> 4:era>!acelera,espera 4:erá> 4:ere>!espere 4:íei> 5:in> 6:imo>!reprimo,intimo,íntimo,nimo,queimo,ximo 6:ira>!fronteira,sátira 6:ído> 6:irá> 9:tizar>!alfabetizar 7:izar>!organizar 9:itar>!acreditar,explicitar,estreitar 6:ire>!adquire 6:omo> 4:ai> 7:ear>!alardear,nuclear 6:uei> 8:uía>u 5:ei> 3:er>!éter,pier 3:eu>!chapeu 3:ia>!estória,fatia,acia,praia,elogia,mania,lábia,aprecia,polícia,arredia,cheia,ásia 5:ir> 5:iu> 8:eou> 5:ou> 2:i> 4:ede>!rede,bípede,céspede,parede,palmípede,vostede,hóspede,adrede 5:ei> 4:en> 6:erade> 6:érade> 6:eran> 6:eramo> 6:éramo> 5:erán> 5:ería> 7:eriade> 7:eríade> 7:eriamo> 6:erian> 6:erían> 5:eron> 4:ese> 7:esedes> 7:ésedes> 6:esemo> 6:ésemo> 5:esen> 7:êssede> 3:ía> 5:iade> 5:íade> 5:iamo> 4:ían> 5:iche> 4:ide> 8:irade> 8:írade> 8:iramo> 7:irán> 7:iría> 9:iriade> 9:iríade> 9:iriamo> 8:irian> 8:irían> 7:iron> 6:ise> 8:isede> 8:ísede> 8:isemo> 8:ísemo> 7:isen> 9:íssede> 8:tizar>!alfabetizar 7:ondo>
+---
+first 5:gue>g!azougue,dengue,merengue,nurague,merengue,rengue 5:que>c!alambique,albaricoque,abaroque,alcrique,almadraque,almanaque,arenque,arinque,baduloque,ballestrinque,betoque,bivaque,bloque,bodaque,bosque,breque,buque,cacique,cheque,claque,contradique,coque,croque,dique,duque,enroque,espeque,estoque,estoraque,estraloque,estrinque,milicroque,monicreque,orinque,arinque,palenque,parque,penique,picabeque,pique,psique,raque,remolque,xeque,repenique,roque,sotobosque,tabique,tanque,toque,traque,truque,vivaque,xaque 4:a>!amasadela,cerva 4:e>!marte 4:o>!barro,fado,cabo,libro,cervo 4:â> 4:ã>!amanhã,arapuã,fã,divã,manhã 4:ê> 4:ô> 4:á> 4:é> 4:ó> 4:i>
+map á>a éê>e í>i ó>o ú>u

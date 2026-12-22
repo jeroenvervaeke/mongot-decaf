@@ -1,0 +1,131 @@
+# Vector indexes that need an engine which the community build lacks: those with `indexNamespace`, which
+# divides an index by the value of a field, and those with `engine: custom`. They are not part of the
+# conformance suite, because the two mongots differ after the first reply. These scenarios check only
+# what holds for both, and pass on the official Java image and on the Rust image.
+# - createSearchIndexes: both accept the definition, write the catalog row and reply with
+#   `indexesCreated`. Then Java exits with code 1 when it applies the row, and again at every start
+#   (docs/java-mongot-bugs.md, fault 1). Rust keeps serving its other indexes and reports this one
+#   FAILED with "Invalid definition: Custom vector engine indexes are not supported in the community
+#   build". Only the reply is checked, so the scenarios do not depend on the crash. What Rust does next
+#   holds for Rust only and is covered by its unit tests.
+# - A catalog row of an index that is already served gains `indexNamespace` while mongot is stopped:
+#   after the restart both keep serving the last build and report it READY. Rust also reports a staged
+#   build with the status FAILED ("You are still using your last valid index"). Java has none, because
+#   ConfigManagerChangePlanner.modification compares neither `indexNamespace` nor the engine. The
+#   staged build holds for Rust only and is not checked.
+# To run them, put this file in a copy of the suite:
+#   cp -r conformance /tmp/suite && cp crates/mongot/tests/scenarios/unsupported-engine.yaml /tmp/suite/scenarios
+#   runner check --conformance /tmp/suite --image <image> --file unsupported-engine
+area: vector
+description: Vector indexes of an engine that the community build lacks.
+scenarios:
+
+- id: vector.unsupported-engine.create
+  title: An index with indexNamespace is accepted with indexesCreated
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneIndexFactory.java
+  tags: [error]
+  setup: &setup
+    mongod:
+      topology: replicaSet
+      collections:
+      - ns: test.docs
+        uuid: &docs "c0ffee00-0000-4000-8000-000000000001"
+        docs:
+        - {_id: 1, tenant: a, v: [1.0, 0.0]}
+        - {_id: 2, tenant: b, v: [1.0, 0.1]}
+    indexes:
+    - {ns: test.docs, name: default, type: search, definition: {mappings: {dynamic: true}}}
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: docs
+        $db: test
+        collectionUUID: {$uuid: *docs}
+        userCommand:
+          createSearchIndexes: docs
+          indexes:
+          - name: byTenant
+            type: vectorSearch
+            definition: {fields: [&vector {type: vector, path: v, numDimensions: 2, similarity: euclidean}], indexNamespace: {path: tenant}}
+    expect: {reply: {ok: 1, indexesCreated: [{name: byTenant, id: {$$regex: "^[0-9a-f]{24}$"}}]}}
+
+- id: vector.unsupported-engine.create-custom
+  title: An index with a custom engine is accepted with indexesCreated
+  source:
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneIndexFactory.java
+  tags: [error]
+  setup: *setup
+  steps:
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: docs
+        $db: test
+        collectionUUID: {$uuid: *docs}
+        userCommand:
+          createSearchIndexes: docs
+          indexes:
+          - name: custom
+            type: vectorSearch
+            definition: {fields: [{<<: *vector, engine: custom}]}
+    expect: {reply: {ok: 1, indexesCreated: [{name: custom, id: {$$regex: "^[0-9a-f]{24}$"}}]}}
+
+- id: vector.unsupported-engine.stored
+  title: An index whose catalog row gains indexNamespace keeps serving its last build after a restart
+  source:
+  - src/main/java/com/xgen/mongot/config/manager/ConfigManagerChangePlanner.java
+  tags: [error, restart]
+  setup:
+    <<: *setup
+    indexes:
+    - {ns: test.docs, name: default, type: search, definition: {mappings: {dynamic: true}}}
+    - {ns: test.docs, name: byTenant, type: vectorSearch, definition: {fields: [*vector]}}
+  steps:
+  - mongot: stop
+  - mongod:
+      update:
+        ns: __mdb_internal_search.indexCatalog
+        filter: {_id.indexName: byTenant}
+        update: {$set: {definition.indexNamespace: {path: tenant}}}
+  - mongot: {start: {}}
+  - wait:
+      until:
+        client:
+          stream: m
+          method: manage
+          send:
+            manageSearchIndex: docs
+            $db: test
+            collectionUUID: {$uuid: *docs}
+            userCommand: {$listSearchIndexes: {name: byTenant}}
+        expect:
+          reply:
+            $$partial:
+              cursor:
+                $$partial:
+                  firstBatch:
+                  - $$partial:
+                      status: READY
+                      queryable: true
+                      statusDetail:
+                      - $$partial:
+                          mainIndex: {$$partial: {status: READY, queryable: true}}
+      timeoutMs: 60000
+  - client:
+      stream: v
+      method: vectorSearch
+      send: {vectorSearch: docs, $db: test, collectionUUID: {$uuid: *docs}, index: byTenant, path: v, queryVector: [1.0, 0.0], numCandidates: 10, limit: 5}
+    # The build from before the restart serves the definition without indexNamespace.
+    expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}}}}
+  - wait:
+      until:
+        client:
+          stream: s
+          method: search
+          send: {search: docs, $db: test, collectionUUID: {$uuid: *docs}, query: {index: default, exists: {path: tenant}}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}}}}
+      timeoutMs: 60000

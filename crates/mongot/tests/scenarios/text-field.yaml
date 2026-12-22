@@ -1,0 +1,177 @@
+# Vector indexes with a `text` field and what happens without an embedding provider, in the format
+# of the conformance suite. `view-lease.yaml` says how to run it.
+area: vector
+description: The old text fields of vector indexes, which are embedded without a materialized view.
+scenarios:
+
+- id: vector.text-field.no-provider
+  title: An index with a text field is refused when its model is not known
+  source: [src/main/java/com/xgen/mongot/replication/mongodb/common/EmbeddingIndexingWorkScheduler.java]
+  tags: [error, replication]
+  setup:
+    mongot: {flags: ["--internalListAllIndexesForTesting"]}
+    mongod:
+      collections:
+      - ns: test.products
+        uuid: "09000000-0000-4000-8000-0000000000a1"
+        docs: [{_id: 1, description: "a red bicycle"}]
+  steps:
+  - client: {stream: m, method: manage, send: {manageSearchIndex: products, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}, $db: test, userCommand: {createSearchIndexes: products, indexes: [{name: old, type: vectorSearch, definition: {fields: [{type: text, path: description, model: voyage-4, similarity: euclidean, quantization: none}]}}]}}}
+    expect: {reply: {ok: 0, code: 2, codeName: BadValue, errmsg: "The following embedding model(s) are not supported: voyage-4. Supported models: none (embedding service not configured)."}}
+
+- id: vector.text-field.provider
+  title: With a provider the documents are embedded and found
+  source: [src/main/java/com/xgen/mongot/replication/mongodb/common/EmbeddingIndexingWorkScheduler.java]
+  tags: [replication]
+  setup:
+    files:
+    - {path: "<secretsDir>/query.key", content: "test-query-key", mode: "0600"}
+    - {path: "<secretsDir>/indexing.key", content: "test-indexing-key", mode: "0600"}
+    mongot:
+      config:
+        embedding: &embedding
+          providerEndpoint: "<embeddingUrl>"
+          queryKeyFile: "<secretsDir>/query.key"
+          indexingKeyFile: "<secretsDir>/indexing.key"
+          isAutoEmbeddingViewWriter: true
+    embedding: {model: voyage-4, dimensions: 1024, vector: hash}
+    mongod:
+      collections:
+      - ns: test.products
+        uuid: &products "09000000-0000-4000-8000-0000000000a1"
+        docs: [{_id: 1, description: "a red bicycle"}, {_id: 2, description: "a blue car"}]
+  steps:
+  - client: {stream: m, method: manage, send: {manageSearchIndex: products, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}, $db: test, userCommand: {createSearchIndexes: products, indexes: [{name: old, type: vectorSearch, definition: {fields: [{type: text, path: description, model: voyage-4, similarity: euclidean, quantization: none}]}}]}}}
+    expect: {reply: {$$partial: {ok: 1}}}
+  - wait: {index: {ns: test.products, name: old, status: READY}, timeoutMs: 90000}
+  - client: {stream: q, method: vectorSearch, send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}, index: old, path: description, query: "a red bicycle", limit: 5, exact: true}}
+    expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: [{_id: 1, $vectorSearchScore: 1.0}, {_id: 2, $vectorSearchScore: {$$type: double}}]}}}}}
+
+- id: vector.text-field.provider-gone
+  title: An index with a text field fails when its provider is gone
+  source: [src/main/java/com/xgen/mongot/replication/mongodb/common/EmbeddingIndexingWorkScheduler.java]
+  tags: [replication]
+  setup:
+    files:
+    - {path: "<secretsDir>/query.key", content: "test-query-key", mode: "0600"}
+    - {path: "<secretsDir>/indexing.key", content: "test-indexing-key", mode: "0600"}
+    mongot:
+      config:
+        embedding: &embedding
+          providerEndpoint: "<embeddingUrl>"
+          queryKeyFile: "<secretsDir>/query.key"
+          indexingKeyFile: "<secretsDir>/indexing.key"
+          isAutoEmbeddingViewWriter: true
+    embedding: {model: voyage-4, dimensions: 1024, vector: hash}
+    mongod:
+      collections:
+      - ns: test.products
+        uuid: &products "09000000-0000-4000-8000-0000000000a1"
+        docs: [{_id: 1, description: "a red bicycle"}, {_id: 2, description: "a blue car"}]
+  steps:
+  - client: {stream: m, method: manage, send: {manageSearchIndex: products, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}, $db: test, userCommand: {createSearchIndexes: products, indexes: [{name: old, type: vectorSearch, definition: {fields: [{type: text, path: description, model: voyage-4, similarity: euclidean, quantization: none}]}}]}}}
+    expect: {reply: {$$partial: {ok: 1}}}
+  - wait: {index: {ns: test.products, name: old, status: READY}, timeoutMs: 90000}
+  - mongot: {restartWithConfig: {storage: {dataPath: "<dataDir>/second"}}}
+  - wait:
+      until:
+        client: {stream: m, method: manage, send: {manageSearchIndex: products, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}, $db: test, userCommand: {$listSearchIndexes: {name: old}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {status: FAILED, queryable: false, statusDetail: [{$$partial: {mainIndex: {$$partial: {status: FAILED, message: "replication failed (action=drop): com.xgen.mongot.embedding.exceptions.EmbeddingProviderNonTransientException: CanonicalModel: voyage-4 not registered yet, supported models are: []"}}}}]}}]}}}}}
+      timeoutMs: 60000
+
+- id: vector.text-field.provider-gone-empty
+  title: An index with a text field fails when its provider is gone, also over an empty collection
+  source: [src/main/java/com/xgen/mongot/replication/mongodb/common/EmbeddingIndexingWorkScheduler.java]
+  tags: [replication]
+  setup:
+    files:
+    - {path: "<secretsDir>/query.key", content: "test-query-key", mode: "0600"}
+    - {path: "<secretsDir>/indexing.key", content: "test-indexing-key", mode: "0600"}
+    mongot:
+      config:
+        embedding: &embedding
+          providerEndpoint: "<embeddingUrl>"
+          queryKeyFile: "<secretsDir>/query.key"
+          indexingKeyFile: "<secretsDir>/indexing.key"
+          isAutoEmbeddingViewWriter: true
+    embedding: {model: voyage-4, dimensions: 1024, vector: hash}
+    mongod:
+      collections:
+      - ns: test.products
+        uuid: &products "09000000-0000-4000-8000-0000000000a1"
+        docs: []
+  steps:
+  - client: {stream: m, method: manage, send: {manageSearchIndex: products, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}, $db: test, userCommand: {createSearchIndexes: products, indexes: [{name: old, type: vectorSearch, definition: {fields: [{type: text, path: description, model: voyage-4, similarity: euclidean, quantization: none}]}}]}}}
+    expect: {reply: {$$partial: {ok: 1}}}
+  - wait: {index: {ns: test.products, name: old, status: READY}, timeoutMs: 90000}
+  - mongot: {restartWithConfig: {storage: {dataPath: "<dataDir>/second"}}}
+  - wait:
+      until:
+        client: {stream: m, method: manage, send: {manageSearchIndex: products, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}, $db: test, userCommand: {$listSearchIndexes: {name: old}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {status: FAILED, queryable: false, statusDetail: [{$$partial: {mainIndex: {$$partial: {status: FAILED, message: "replication failed (action=drop): com.xgen.mongot.embedding.exceptions.EmbeddingProviderNonTransientException: CanonicalModel: voyage-4 not registered yet, supported models are: []"}}}}]}}]}}}}}
+      timeoutMs: 60000
+
+- id: vector.text-field.provider-gone-stored
+  title: A stored index goes on with what it has when its provider is gone
+  source: [src/main/java/com/xgen/mongot/replication/mongodb/common/EmbeddingIndexingWorkScheduler.java]
+  tags: [replication]
+  setup:
+    files:
+    - {path: "<secretsDir>/query.key", content: "test-query-key", mode: "0600"}
+    - {path: "<secretsDir>/indexing.key", content: "test-indexing-key", mode: "0600"}
+    mongot:
+      config:
+        embedding: &embedding
+          providerEndpoint: "<embeddingUrl>"
+          queryKeyFile: "<secretsDir>/query.key"
+          indexingKeyFile: "<secretsDir>/indexing.key"
+          isAutoEmbeddingViewWriter: true
+    embedding: {model: voyage-4, dimensions: 1024, vector: hash}
+    mongod:
+      collections:
+      - ns: test.products
+        uuid: &products "09000000-0000-4000-8000-0000000000a1"
+        docs: [{_id: 1, description: "a red bicycle"}, {_id: 2, description: "a blue car"}]
+  steps:
+  - client: {stream: m, method: manage, send: {manageSearchIndex: products, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}, $db: test, userCommand: {createSearchIndexes: products, indexes: [{name: old, type: vectorSearch, definition: {fields: [{type: text, path: description, model: voyage-4, similarity: euclidean, quantization: none}]}}]}}}
+    expect: {reply: {$$partial: {ok: 1}}}
+  - wait: {index: {ns: test.products, name: old, status: READY}, timeoutMs: 90000}
+  - mongot: {restartWithConfig: {server: {name: "second"}}}
+  - wait:
+      until:
+        client: {stream: m, method: manage, send: {manageSearchIndex: products, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}, $db: test, userCommand: {$listSearchIndexes: {name: old}}}}
+        expect: {reply: {$$partial: {cursor: {$$partial: {firstBatch: [{$$partial: {status: STALE, queryable: true, statusDetail: [{$$partial: {mainIndex: {$$partial: {status: STALE, queryable: true, message: "Recovering: The index has encountered an issue and is attempting automatic recovery."}}, stagedIndex: {$$partial: {status: FAILED, queryable: false, message: "replication failed (action=drop): com.xgen.mongot.embedding.exceptions.EmbeddingProviderNonTransientException: CanonicalModel: voyage-4 not registered yet, supported models are: []"}}}}]}}]}}}}}
+      timeoutMs: 90000
+  - client: {stream: q, method: vectorSearch, send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}, index: old, path: description, queryVector: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], limit: 5, exact: true}}
+    expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$len: 2}}}}}}
+
+- id: vector.text-field.stored-source
+  title: The stored source has the text and not the embedding
+  source: [src/main/java/com/xgen/mongot/replication/mongodb/common/EmbeddingIndexingWorkScheduler.java]
+  tags: [replication]
+  setup:
+    files:
+    - {path: "<secretsDir>/query.key", content: "test-query-key", mode: "0600"}
+    - {path: "<secretsDir>/indexing.key", content: "test-indexing-key", mode: "0600"}
+    mongot:
+      config:
+        embedding: &embedding
+          providerEndpoint: "<embeddingUrl>"
+          queryKeyFile: "<secretsDir>/query.key"
+          indexingKeyFile: "<secretsDir>/indexing.key"
+          isAutoEmbeddingViewWriter: true
+    embedding: {model: voyage-4, dimensions: 1024, vector: hash}
+    mongod:
+      # Both mongots refuse returnStoredSource for vector indexes on an older server: "The
+      # returnStoredSource setting requires MongoDB server version 8.2.0 or higher for vector indexes".
+      minVersion: "8.2"
+      collections:
+      - ns: test.products
+        uuid: &products "09000000-0000-4000-8000-0000000000a1"
+        docs: [{_id: 1, description: "a red bicycle"}, {_id: 2, description: "a blue car"}]
+  steps:
+  - client: {stream: m, method: manage, send: {manageSearchIndex: products, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}, $db: test, userCommand: {createSearchIndexes: products, indexes: [{name: old, type: vectorSearch, definition: {storedSource: {exclude: [other]}, fields: [{type: text, path: description, model: voyage-4, similarity: euclidean, quantization: none}]}}]}}}
+    expect: {reply: {$$partial: {ok: 1}}}
+  - wait: {index: {ns: test.products, name: old, status: READY}, timeoutMs: 90000}
+  - client: {stream: q, method: vectorSearch, send: {vectorSearch: products, $db: test, collectionUUID: {$uuid: "09000000-0000-4000-8000-0000000000a1"}, index: old, path: description, query: "a red bicycle", limit: 5, exact: true, returnStoredSource: true}}
+    expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: [{_id: 1, storedSource: {_id: 1, description: "a red bicycle"}, $vectorSearchScore: 1.0}, {_id: 2, storedSource: {_id: 2, description: "a blue car"}, $vectorSearchScore: {$$type: double}}]}}}}}
