@@ -132,7 +132,11 @@ impl<'a> Node<'a> {
         hits.scored = hits.docs;
         match self {
             Self::Nothing | Self::Phrase(_) | Self::Boolean(_) => {}
-            Self::Same(_, _, score) | Self::Check(_, score) | Self::Constant(_, score) => hits.scores.fill(*score),
+            // Only the matching documents are read, and in a clause of a boolean query they are few.
+            Self::Same(_, _, score) | Self::Check(_, score) | Self::Constant(_, score) => {
+                let docs = hits.docs;
+                slots(&docs).for_each(|slot| hits.set(slot, *score));
+            }
             Self::Scored(matches) => in_window(matches, window).for_each(|(slot, score)| hits.set(slot, score)),
             Self::Terms(terms, scorer) => match terms.as_slice() {
                 [term] => {

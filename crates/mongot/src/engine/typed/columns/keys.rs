@@ -66,6 +66,49 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The keys of a segment in which every document has one number, at the place of the document,
+/// so that [`Reader::order_keys`] of a document is one read.
+pub struct DenseKeys<'a> {
+    base: DocId,
+    keys: &'a [i64],
+    double: bool,
+}
+
+impl DenseKeys<'_> {
+    /// The first document of the segment.
+    pub fn base(&self) -> DocId {
+        self.base
+    }
+
+    /// [`Reader::order_keys`] of a document of this segment, which has one key; `None` for a
+    /// document of another segment.
+    pub fn key(&self, doc: DocId) -> Option<u64> {
+        let key = *self.keys.get(usize::try_from(doc.checked_sub(self.base)?).ok()?)?;
+        Some(if self.double && f64::from_bits(sortable(key).cast_unsigned()).is_nan() { 0 } else { order_key(key) })
+    }
+}
+
+impl<'a> Reader<'a> {
+    /// Per segment its [`DenseKeys`], when [`Reader::orders_by_keys`] and in every segment every
+    /// document has exactly one value.
+    pub fn dense_keys(&self) -> Option<Vec<DenseKeys<'a>>> {
+        if !self.orders_by_keys() {
+            return None;
+        }
+        let dense = |part: &PartReader<'a>| match part.columns {
+            // The documents of a unique column are ascending, so the last one at its own place
+            // means every one is.
+            [column]
+                if column.unique && column.docs.last().and_then(|last| usize::try_from(*last).ok()) == column.docs.len().checked_sub(1) =>
+            {
+                Some(DenseKeys { base: part.base, keys: &column.keys, double: column.layout == Layout::Double })
+            }
+            _ => None,
+        };
+        self.parts.iter().map(dense).collect()
+    }
+}
+
 /// Whether a column has nulls and nothing else.
 fn is_nulls(column: &Column) -> bool {
     column.layout == Layout::Distinct && column.distinct.iter().all(|value| *value == Value::Null)

@@ -426,15 +426,20 @@ mod tests {
             assert_eq!(bits(&query.clone().run_in(engine, scope)), bits(&expected), "query {number} in {scope:?}: {query:?}");
             expected.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
             for limit in [1, 10, 1 + random.below(3000) as usize] {
-                let top = query.clone().top(engine, scope, None, limit);
+                let top = query.clone().top(engine, scope, None, limit, usize::MAX);
                 assert_eq!(top.count, expected.len(), "query {number}: {query:?}");
                 // Hits that come after one of the matches.
                 let from = random.below(expected.len() as u64 + 1) as usize;
                 if let Some((doc, score)) = expected.get(from) {
-                    let rest = query.clone().top(engine, scope, Some((*score, *doc)), limit);
+                    let rest = query.clone().top(engine, scope, Some((*score, *doc)), limit, usize::MAX);
                     let expected = &expected[from + 1..expected.len().min(from + 1 + limit)];
                     assert_eq!((rest.count, bits(&rest.hits)), (top.count, bits(expected)), "after {from} of query {number}: {query:?}");
                 }
+                // Counting stops at enough matches; the hits stay the same.
+                let enough = random.below(expected.len() as u64 + 2) as usize;
+                let some = query.clone().top(engine, scope, None, limit, enough);
+                assert!(some.count >= enough.min(expected.len()) && some.count <= expected.len(), "{enough} of query {number}: {query:?}");
+                assert_eq!(bits(&some.hits), bits(&top.hits), "the best {limit} counting {enough} of query {number}: {query:?}");
                 let expected = &expected[..limit.min(expected.len())];
                 assert_eq!(bits(&top.hits), bits(expected), "the best {limit} of query {number}: {query:?}");
             }

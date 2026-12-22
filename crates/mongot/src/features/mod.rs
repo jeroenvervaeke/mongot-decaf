@@ -202,9 +202,13 @@ impl Count {
     /// The count that a reply shows. `lowerBound` stops counting beyond the threshold, or beyond
     /// the first batch if that is larger (`TopScoreDocCollectorManager`), unless `counts_all`.
     fn shown(&self, total: usize, batch: usize, counts_all: bool) -> i64 {
-        let threshold = usize::try_from(self.threshold).unwrap_or(usize::MAX).max(batch).saturating_add(1);
+        i64::try_from(total.min(self.enough(batch, counts_all))).unwrap_or(i64::MAX)
+    }
+
+    /// The number of matches beyond which the count that a reply shows stays the same.
+    fn enough(&self, batch: usize, counts_all: bool) -> usize {
         let exact = self.kind == CountKind::Total || counts_all;
-        i64::try_from(if exact { total } else { total.min(threshold) }).unwrap_or(i64::MAX)
+        if exact { usize::MAX } else { usize::try_from(self.threshold).unwrap_or(usize::MAX).max(batch).saturating_add(1) }
     }
 }
 

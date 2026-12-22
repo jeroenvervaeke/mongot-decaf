@@ -63,15 +63,66 @@ pub fn quantize(vector: &[f32], min: f32, max: f32) -> (Vec<u8>, f32) {
 }
 
 /// The dot product of two int8 vectors.
-#[multiversion(targets("x86_64+avx512bw", "x86_64+avx2"))]
 pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(simd) = pulp::x86::V3::try_new() {
+        return pulp::Simd::vectorize(simd, || int8::pairs(simd, a, b, |x, y| (x, y), super::dot_i8));
+    }
     super::dot_i8(a, b)
 }
 
 /// The squared distance of two int8 vectors.
-#[multiversion(targets("x86_64+avx512bw", "x86_64+avx2"))]
 pub fn square_distance_i8(a: &[i8], b: &[i8]) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(simd) = pulp::x86::V3::try_new() {
+        return pulp::Simd::vectorize(simd, || {
+            int8::pairs(
+                simd,
+                a,
+                b,
+                |x, y| {
+                    let difference = simd.avx2._mm256_sub_epi16(x, y);
+                    (difference, difference)
+                },
+                super::square_distance_i8,
+            )
+        });
+    }
     super::square_distance_i8(a, b)
+}
+
+/// The integer kernels with AVX2. Each pair of bytes is widened to 16 bits, and `vpmaddwd`
+/// multiplies and adds the pairs into 32 bits, which no int8 product or pair can overflow.
+#[cfg(target_arch = "x86_64")]
+mod int8 {
+    use std::arch::x86_64::{__m128i, __m256i};
+
+    use pulp::x86::V3;
+
+    #[inline(always)]
+    pub fn pairs(
+        simd: V3,
+        a: &[i8],
+        b: &[i8],
+        operands: impl Fn(__m256i, __m256i) -> (__m256i, __m256i),
+        rest: fn(&[i8], &[i8]) -> i32,
+    ) -> i32 {
+        let widen = |bytes: &[i8; 16]| simd.avx2._mm256_cvtepi8_epi16(pulp::cast::<[i8; 16], __m128i>(*bytes));
+        let (whole_a, _) = a.as_chunks::<64>();
+        let (whole_b, _) = b.as_chunks::<64>();
+        let mut sums = [simd.avx._mm256_setzero_si256(); 4];
+        for (x, y) in whole_a.iter().zip(whole_b) {
+            let (x, y) = (x.as_chunks::<16>().0, y.as_chunks::<16>().0);
+            for ((sum, x), y) in sums.iter_mut().zip(x).zip(y) {
+                let (x, y) = operands(widen(x), widen(y));
+                *sum = simd.avx2._mm256_add_epi32(*sum, simd.avx2._mm256_madd_epi16(x, y));
+            }
+        }
+        let lanes: [i32; 32] = pulp::cast(sums);
+        let done = whole_a.len().min(whole_b.len()) * 64;
+        let (rest_a, rest_b) = (a.get(done..).unwrap_or_default(), b.get(done..).unwrap_or_default());
+        lanes.iter().sum::<i32>() + rest(rest_a, rest_b)
+    }
 }
 
 /// The number of bits that differ between two packed bit vectors.

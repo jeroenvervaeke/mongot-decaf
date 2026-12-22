@@ -44,6 +44,7 @@ nltk-porter = "0.1"
 strsim = "0.11"
 regex.workspace = true
 multiversion = "0.8"
+pulp = { version = "0.22", default-features = false, features = ["std", "x86-v3"] }
 rayon = "1"
 rustc-hash = "2"
 tikv-jemallocator = { version = "0.6", features = ["background_threads"] }

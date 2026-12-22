@@ -38,7 +38,8 @@ impl Sort {
     }
 
     /// [`Sort::first`] of matches without scores, each hit with a score of 0. A walk in the order
-    /// of the values finds the first hits of many matches; otherwise every match is read.
+    /// of the values finds the first hits of many matches; otherwise every match is ranked, or for
+    /// a sort that has no rank, given its cells.
     pub fn first_found(
         &self,
         engine: &Engine,
@@ -55,8 +56,15 @@ impl Sort {
         if let ([key], [source]) = (self.keys.as_slice(), sources.as_slice()) {
             let flip = key.ascending == reversed;
             let row_of = |doc: DocId| found.contains(doc).then(|| usize::try_from(doc).ok()).flatten();
-            let walked = key.walk(source, row_of, found.len() / FOUND_WALK, flip, limit);
-            let hits = walked.and_then(|rows| key.hits(source, rows, |row| Some((DocId::try_from(row).ok()?, 0.0)), &keep, limit));
+            let rows = key.walk(source, row_of, found.len() / FOUND_WALK, flip, limit).or_else(|| {
+                if let Some(ranked) = key.rank_dense(source, found) {
+                    return Some(lowest(ranked.map(|(rank, row)| (if flip { !rank } else { rank }, row)), limit));
+                }
+                let rank = key.rank(source)?;
+                let ranked = found.docs().filter_map(|doc| Some((rank(doc, 0.0), usize::try_from(doc).ok()?)));
+                Some(lowest(ranked.map(|(rank, row)| (if flip { !rank } else { rank }, row)), limit))
+            });
+            let hits = rows.and_then(|rows| key.hits(source, rows, |row| Some((DocId::try_from(row).ok()?, 0.0)), &keep, limit));
             if let Some(hits) = hits {
                 return Ok(hits);
             }
@@ -161,6 +169,23 @@ impl Key {
         }
         // Fewer values than wanted: the documents without one follow.
         (rows.len() >= limit).then_some(rows)
+    }
+
+    /// [`Key::rank`] of the matches in bit sets, with the row of each, where every document has
+    /// one number at its own place: a read per match.
+    fn rank_dense<'s>(&self, source: &'s Source<'_>, found: &'s Found) -> Option<impl Iterator<Item = (u128, usize)> + 's> {
+        let Source::Column { values, children: None, .. } = source else {
+            return None;
+        };
+        let dense = values.dense_keys()?;
+        let no_data = if self.no_data == NoData::Lowest { LOWEST } else { HIGHEST };
+        let parts: Vec<_> = dense.into_iter().zip(found.parts()).collect();
+        if parts.len() != found.parts().count() || parts.iter().any(|(keys, (base, _))| keys.base() != *base) {
+            return None;
+        }
+        Some(parts.into_iter().flat_map(move |(keys, (_, docs))| {
+            docs.filter_map(move |doc| Some((keys.key(doc).map_or(no_data, number), usize::try_from(doc).ok()?)))
+        }))
     }
 
     /// A number per match in the order of [`Key::cell`] for an ascending sort, if there is one.
@@ -326,16 +351,28 @@ mod tests {
         #[values(false, true)] reversed: bool,
         #[values(0, 1, 10, 100)] limit: usize,
         #[values(1, 2, 5, 40)] every: u32,
+        #[values(false, true)] skips: bool,
     ) {
         let engine = many();
         let sort = Sort::parse(&Context::root(), &sort.into(), Version::Sort).unwrap();
         let (found, matches) = found(&engine, every);
         assert_eq!(found.len(), matches.len());
-        // Only some hits are kept, as after a sequence token.
-        let keep = |doc: DocId, _: &[Cell<'_>]| doc % 3 != 1;
+        // Only some hits are kept when it `skips`, as after a sequence token.
+        let keep = |doc: DocId, _: &[Cell<'_>]| !skips || doc % 3 != 1;
         let rows = |hits: Vec<Hit>| hits.into_iter().map(|hit| (hit.doc, format!("{:?}", hit.sort_values))).collect::<Rows>();
         let by_found = sort.first_found(&engine, None, &found, reversed, keep, limit).map(rows);
         assert_eq!(by_found, sort.first(&engine, None, &matches, reversed, keep, limit).map(rows));
+    }
+
+    /// Only a field that every document has once is read at the place of the document.
+    #[rstest]
+    #[case::every_document("u", true)]
+    #[case::some_documents("g", false)]
+    fn a_field_that_every_document_has_is_dense(#[case] path: &str, #[case] dense: bool) {
+        let engine = many();
+        let sort = Sort::parse(&Context::root(), &doc! {path: 1}.into(), Version::Sort).unwrap();
+        let Source::Column { values, .. } = sort.keys[0].source(&engine, None, sort.version).unwrap() else { panic!("{path} is a column") };
+        assert_eq!(values.dense_keys().is_some(), dense);
     }
 
     /// A look up in bit sets costs less than one among the matches, so a walk reads further.

@@ -189,6 +189,22 @@ mod tests {
         std::array::from_fn(|lane| (sums[0][lane] + sums[1][lane]) + (sums[2][lane] + sums[3][lane]))
     }
 
+    /// The SIMD integer kernels count as the scalar ones, at every length around the 64 bytes of a
+    /// step and at the extremes, where a product or a difference is largest.
+    #[rstest::rstest]
+    fn integer_kernels_count_as_the_scalar_ones(#[values(0, 1, 15, 16, 63, 64, 65, 127, 128, 300, 767, 768, 1000)] len: usize) {
+        let bytes = |seed| -> Vec<i8> { vector(seed, len).iter().map(|value| (value * 255.0) as i8).collect() };
+        let cases =
+            [(bytes(1), bytes(2)), (vec![-128; len], vec![-128; len]), (vec![-128; len], vec![127; len]), (vec![127; len], vec![127; len])];
+        for (a, b) in &cases {
+            assert_eq!(simd::dot_i8(a, b), dot_i8(a, b));
+            assert_eq!(simd::square_distance_i8(a, b), square_distance_i8(a, b));
+        }
+        let shorter = &cases[0].1[..len / 2];
+        assert_eq!(simd::dot_i8(&cases[0].0, shorter), dot_i8(&cases[0].0, shorter));
+        assert_eq!(simd::square_distance_i8(&cases[0].0, shorter), square_distance_i8(&cases[0].0, shorter));
+    }
+
     #[test]
     fn integer_kernels_count_exactly() {
         assert_eq!(dot_i8(&[1, -2, 127], &[3, 4, 127]), 3 - 8 + 16129);

@@ -67,8 +67,9 @@ impl Query {
     }
 
     /// The `limit` best matches of live root documents, or of those embedded at `scope`.
-    /// Only the hits that come after the one that `after` names are wanted; all are counted.
-    pub fn top(self, engine: &Engine, scope: Option<&str>, after: Option<(f32, DocId)>, limit: usize) -> Top {
+    /// Only the hits that come after the one that `after` names are wanted. Matches are counted
+    /// until there are `enough`; the windows that cannot hold a hit are then not visited.
+    pub fn top(self, engine: &Engine, scope: Option<&str>, after: Option<(f32, DocId)>, limit: usize, enough: usize) -> Top {
         let _running = Running::start();
         let mut best = BinaryHeap::with_capacity(limit.min(WINDOW));
         let (mut total, mut found) = (0, Hits::default());
@@ -80,7 +81,7 @@ impl Query {
                 let full = best.len() >= limit;
                 let floor = best.peek().filter(|_| full).map_or(ANY, |Reverse((Score(score), _))| f64::from(*score));
                 if limit == 0 || node.bound(window) <= floor {
-                    if known.is_none() {
+                    if known.is_none() && total < enough {
                         total += count(&node.docs(window, &live));
                     }
                     continue;
@@ -178,7 +179,7 @@ mod tests {
         let mut hits = 0;
         let stop = Stop::new(Arc::new(AtomicBool::new(cancelled)), None);
         let stopped = stop::within(stop, || {
-            hits = if ranked { query.top(&engine, None, None, 5 * WINDOW).hits.len() } else { query.run(&engine).len() };
+            hits = if ranked { query.top(&engine, None, None, 5 * WINDOW, usize::MAX).hits.len() } else { query.run(&engine).len() };
         });
         (hits, stopped)
     }
