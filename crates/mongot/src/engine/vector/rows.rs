@@ -226,7 +226,8 @@ impl<T: Element> Rows<T> {
             return Some(look(0..self.len(), 2 * count));
         }
         let accept = accepted.map(|rows| Accept { rows, share: allowed as f64 / self.len() as f64 });
-        let mut found = self.graph.search(count.max(LEAST_BEAM), &|row, precision| near(index(row), precision), accept);
+        let prefetch = |row| kernels::prefetch(self.coarse.row(index(row)));
+        let mut found = self.graph.search(count.max(LEAST_BEAM), &|row, precision| near(index(row), precision), &prefetch, accept);
         found.extend(look(linked..self.len(), count));
         Some(found)
     }
@@ -269,7 +270,8 @@ impl<T: Element> Rows<T> {
     fn link(&mut self, field: &Field) {
         let end = self.len().min(self.graph.len() + GRAPH_STEP);
         let mut graph = self.graph.clone();
-        graph.extend(end, &|a, b, precision| self.between(field.similarity, index(a), index(b), precision));
+        let prefetch = |row| kernels::prefetch(self.coarse.row(index(row)));
+        graph.extend(end, &|a, b, precision| self.between(field.similarity, index(a), index(b), precision), &prefetch);
         self.graph = graph;
     }
 

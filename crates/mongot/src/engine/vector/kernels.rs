@@ -3,6 +3,19 @@
 
 pub mod simd;
 
+/// Asks the processor to start loading `values` into its caches, so that reading them soon after
+/// waits less. A hint only: it changes no result.
+#[inline(always)]
+pub fn prefetch<T>(values: &[T]) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(sse) = pulp::core_arch::x86::Sse::try_new() {
+        let start = values.as_ptr().cast::<i8>();
+        for offset in (0..size_of_val(values)).step_by(64) {
+            sse._mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(start.wrapping_add(offset));
+        }
+    }
+}
+
 /// The dot product of two int8 vectors.
 #[inline(always)]
 pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {

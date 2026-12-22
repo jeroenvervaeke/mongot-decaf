@@ -80,7 +80,8 @@ impl Graph {
     }
 
     /// Adds the rows from `len()` up to `rows`, in parallel.
-    pub fn extend(&mut self, rows: usize, near: &(impl Fn(Row, Row, Precision) -> f32 + Sync)) {
+    /// `prefetch` gets a row ready to be compared with a new one coarsely.
+    pub fn extend(&mut self, rows: usize, near: &(impl Fn(Row, Row, Precision) -> f32 + Sync), prefetch: &(impl Fn(Row) + Sync)) {
         let first = self.rows;
         let blocks = Arc::make_mut(&mut self.blocks);
         while blocks.len() * BLOCK < rows {
@@ -101,11 +102,11 @@ impl Graph {
             let layers = Arc::make_mut(&mut self.layers);
             layers.resize_with(layers.len().max(top), Vec::new);
             layers.iter_mut().take(top).for_each(|layer| layer.extend(&group));
-            group.par_iter().for_each(|new| self.insert(*new, near));
+            group.par_iter().for_each(|new| self.insert(*new, near, prefetch));
         }
         // The rows that joined first did not find those of their own group that came later, and
         // searches start from them.
-        order.par_iter().take(upper).for_each(|row| self.insert(*row, near));
+        order.par_iter().take(upper).for_each(|row| self.insert(*row, near, prefetch));
         // This takes long for a large graph, so it waits until there are an eighth more rows.
         if rows < SMALL || rows - self.connected > self.connected / 8 {
             self.connect(near);
@@ -115,21 +116,28 @@ impl Graph {
     }
 
     /// The `count` accepted rows nearest to a query that a beam of `count` finds, nearest first.
-    /// `near` is how near a row is to the query.
-    pub fn search(&self, count: usize, near: &impl Fn(Row, Precision) -> f32, accept: Option<Accept<'_>>) -> Vec<Near> {
+    /// `near` is how near a row is to the query, and `prefetch` gets a row ready to be compared
+    /// with it coarsely.
+    pub fn search(
+        &self,
+        count: usize,
+        near: &impl Fn(Row, Precision) -> f32,
+        prefetch: &impl Fn(Row),
+        accept: Option<Accept<'_>>,
+    ) -> Vec<Near> {
         let mut visited = Visited::new(self.rows);
-        let found = self.walk(&mut visited, count, &|row| near(row, Precision::Coarse), accept);
+        let found = self.walk(&mut visited, count, &Prefetched(|row| near(row, Precision::Coarse), prefetch), accept);
         self.settle(&mut visited, &found, count, near, accept).0
     }
 
     /// The search with one precision.
-    fn walk(&self, visited: &mut Visited, count: usize, near: &impl Fn(Row) -> f32, accept: Option<Accept<'_>>) -> Vec<Near> {
+    fn walk(&self, visited: &mut Visited, count: usize, near: &impl Measure, accept: Option<Accept<'_>>) -> Vec<Near> {
         let mut nearest = Vec::new();
         for layer in (1..=self.lowest_scanned()).rev() {
             nearest = self.look(visited, &nearest, UPPER_BEAM, layer, near);
         }
         if nearest.is_empty() {
-            nearest.extend(self.entry().map(|entry| Near(near(entry), entry)));
+            nearest.extend(self.entry().map(|entry| Near(near.near(entry), entry)));
         }
         self.search_layer(visited, &nearest, count, 0, near, accept)
     }
@@ -147,11 +155,11 @@ impl Graph {
 
     /// The `beam` rows of an upper layer nearest to a vector, nearest first. `above` is what was
     /// found in the layer above.
-    fn look(&self, visited: &mut Visited, above: &[Near], beam: usize, layer: usize, near: &impl Fn(Row) -> f32) -> Vec<Near> {
+    fn look(&self, visited: &mut Visited, above: &[Near], beam: usize, layer: usize, near: &impl Measure) -> Vec<Near> {
         match self.layers.get(layer - 1) {
             Some(rows) if rows.len() <= SCANNED || above.is_empty() => {
                 let mut nearest = Nearest::new(beam);
-                rows.iter().for_each(|row| nearest.add(Near(near(*row), *row)));
+                rows.iter().for_each(|row| nearest.add(Near(near.near(*row), *row)));
                 nearest.into_sorted()
             }
             _ => self.search_layer(visited, above, beam, layer, near, None),
@@ -192,7 +200,7 @@ impl Graph {
         entries: &[Near],
         beam: usize,
         layer: usize,
-        near: &impl Fn(Row) -> f32,
+        near: &impl Measure,
         accept: Option<Accept<'_>>,
     ) -> Vec<Near> {
         visited.clear();
@@ -222,8 +230,10 @@ impl Graph {
                 }
                 next.extend(self.neighbours(*row, layer).filter(|behind| accepts(*behind) && visit(*behind)));
             }
+            // The rows are far apart in memory: their loads overlap when all are asked for first.
+            next.iter().for_each(|row| near.prefetch(*row));
             for row in &next {
-                let near = Near(near(*row), *row);
+                let near = Near(near.near(*row), *row);
                 if found.wants(near) {
                     candidates.push(near);
                     if accepts(*row) {
@@ -256,16 +266,16 @@ impl Graph {
     }
 
     /// Links a new row into every layer it is in.
-    fn insert(&self, new: Row, near: &(impl Fn(Row, Row, Precision) -> f32 + Sync)) {
+    fn insert(&self, new: Row, near: &(impl Fn(Row, Row, Precision) -> f32 + Sync), prefetch: &impl Fn(Row)) {
         let top = self.top_layer(new);
-        let to_new = |row: Row| near(new, row, Precision::Coarse);
+        let to_new = Prefetched(|row: Row| near(new, row, Precision::Coarse), prefetch);
         let (mut visited, mut nearest) = (Visited::new(self.rows), Vec::new());
         for layer in (0..=top.max(self.lowest_scanned())).rev() {
             let beam = if layer > top { UPPER_BEAM } else { self.build_beam };
             if layer > 0 {
                 nearest = self.look(&mut visited, &nearest, beam, layer, &to_new);
             } else {
-                let entry = self.entry().filter(|_| nearest.is_empty()).map(|entry| Near(to_new(entry), entry));
+                let entry = self.entry().filter(|_| nearest.is_empty()).map(|entry| Near(to_new.near(entry), entry));
                 nearest.extend(entry);
                 nearest = self.search_layer(&mut visited, &nearest, beam, 0, &to_new, None);
             }
@@ -331,8 +341,12 @@ impl Graph {
             if is_reached(&reached, row) {
                 continue;
             }
-            let parents =
-                self.search(self.build_beam, &|other, precision| near(row, other, precision), Some(Accept { rows: &reached, share: 1.0 }));
+            let parents = self.search(
+                self.build_beam,
+                &|other, precision| near(row, other, precision),
+                &|_| (),
+                Some(Accept { rows: &reached, share: 1.0 }),
+            );
             // When every near row has a bridge already, any other row is better than none.
             let others = (0..self.rows).filter_map(|other| Row::try_from(other).ok()).filter(|other| is_reached(&reached, *other));
             if self.bridge(parents.iter().map(|near| near.1).chain(others), row) {
@@ -382,6 +396,33 @@ impl Graph {
 /// The locks of a new graph, or of one read from a file.
 fn new_locks() -> Arc<Vec<Mutex<()>>> {
     Arc::new((0..LOCKS).map(|_| Mutex::default()).collect())
+}
+
+/// How near rows are to what a search looks for.
+trait Measure {
+    fn near(&self, row: Row) -> f32;
+
+    /// Gets a row ready to be measured soon.
+    fn prefetch(&self, _row: Row) {}
+}
+
+impl<F: Fn(Row) -> f32> Measure for F {
+    fn near(&self, row: Row) -> f32 {
+        self(row)
+    }
+}
+
+/// A measure with a way to get a row ready for it.
+struct Prefetched<F, P>(F, P);
+
+impl<F: Fn(Row) -> f32, P: Fn(Row)> Measure for Prefetched<F, P> {
+    fn near(&self, row: Row) -> f32 {
+        (self.0)(row)
+    }
+
+    fn prefetch(&self, row: Row) {
+        (self.1)(row);
+    }
 }
 
 #[cfg(test)]

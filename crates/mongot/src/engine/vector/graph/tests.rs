@@ -11,12 +11,12 @@ fn a_frozen_graph_has_the_links_of_the_moment_it_was_taken_while_rows_join() {
         -((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2))
     };
     let mut live = Graph::new(8, 32);
-    live.extend(6_000, &near);
+    live.extend(6_000, &near, &|_| ());
     let at_start = links(&live);
     let mut joining = live.clone();
     let (mut saves, mut changed_meanwhile) = (0, false);
     std::thread::scope(|scope| {
-        let upkeep = scope.spawn(|| joining.extend(points.len(), &near));
+        let upkeep = scope.spawn(|| joining.extend(points.len(), &near, &|_| ()));
         while !upkeep.is_finished() {
             let unlocked = links(&live);
             std::thread::sleep(Duration::from_millis(2));
