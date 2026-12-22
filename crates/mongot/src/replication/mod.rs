@@ -17,6 +17,7 @@ mod steady;
 mod sync_source;
 mod synonyms;
 mod target;
+mod used_paths;
 #[cfg(test)]
 pub(crate) use target::tests::index_with;
 

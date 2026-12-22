@@ -9,6 +9,7 @@ use serde::Deserialize;
 
 use super::durable::ScanPosition;
 use super::mongod::{Cause, Failure, STREAM_EVENT};
+use super::used_paths::{self, UsedPaths};
 use crate::bsonx::{self, FromRaw};
 use crate::definition::AutoEmbedding;
 use crate::embedding::dependencies::Dependencies;
@@ -125,7 +126,7 @@ impl Source {
             collection: collection.to_owned(),
             match_collection_uuid: true,
             projection: scan_projection(definition, &namespace),
-            used_paths: used_paths(definition),
+            used_paths: used_paths::of(definition),
             namespace,
             view: stages.into_iter().flatten().filter_map(Bson::as_document).cloned().collect(),
             excluded_change_stream_fields: excluded_change_stream_fields.to_vec(),
@@ -136,7 +137,8 @@ impl Source {
     /// The materialized view `name` of an index. It holds what the index's own view leaves.
     pub fn materialized_view(entry: &CatalogEntry, name: &str, uuid: bson::Uuid) -> Self {
         let database = crate::store::DATABASE.to_owned();
-        Self { database, collection_uuid: uuid, collection: name.to_owned(), view: Vec::new(), ..Self::new(entry, &[]) }
+        let used_paths = used_paths::of(&used_paths::derived(&entry.definition));
+        Self { database, collection_uuid: uuid, collection: name.to_owned(), view: Vec::new(), used_paths, ..Self::new(entry, &[]) }
     }
 
     pub fn is_view(&self) -> bool {
@@ -435,59 +437,6 @@ fn scan_projection(definition: &Document, namespace: &str) -> Option<Document> {
     let project = paths.into_iter().map(|(path, included)| (path.to_owned(), included.into()));
     let projection: Document = project.collect();
     (!projection.is_empty()).then_some(projection)
-}
-
-/// The paths an index uses, and how a changed path relates to one it uses.
-#[derive(Clone, Debug, PartialEq)]
-enum UsedPaths {
-    /// A search index uses a path that holds, is or lies below a mapped one.
-    Mapped(Vec<String>),
-    /// A vector index uses a field and its ancestors (`VectorFieldDefinitionResolver.isUsed`).
-    Fields(Vec<String>),
-}
-
-impl UsedPaths {
-    fn uses(&self, path: &str) -> bool {
-        match self {
-            Self::Mapped(used) => used.iter().any(|used| related(path, used)),
-            Self::Fields(used) => used.iter().any(|used| used == path || used.strip_prefix(path).is_some_and(|rest| rest.starts_with('.'))),
-        }
-    }
-}
-
-/// The mapped or indexed, and the stored paths of a definition, `None` when every path is used.
-fn used_paths(definition: &Document) -> Option<UsedPaths> {
-    fn mapped(mapping: &Document, prefix: &str, paths: &mut Vec<String>) -> bool {
-        for (name, field) in mapping.get_document("fields").into_iter().flatten() {
-            let path = format!("{prefix}{name}");
-            let types = field.as_array().map_or_else(|| vec![field], |types| types.iter().collect());
-            let nested = types.iter().filter_map(|field| field.as_document()).find(|field| field.contains_key("fields"));
-            match nested {
-                Some(nested) if types.len() == 1 && mapped(nested, &format!("{path}."), paths) => {}
-                _ => paths.push(path),
-            }
-        }
-        matches!(mapping.get("dynamic"), None | Some(Bson::Boolean(false)))
-    }
-    let mut paths = Vec::new();
-    let stored = match definition.get("storedSource") {
-        None | Some(Bson::Boolean(false)) => &[][..],
-        Some(Bson::Document(stored)) => stored.get_array("include").ok()?.as_slice(),
-        Some(_) => return None,
-    };
-    paths.extend(stored.iter().filter_map(Bson::as_str).map(str::to_owned));
-    if let Ok(fields) = definition.get_array("fields") {
-        let namespace = definition.get_document("indexNamespace").ok().into_iter();
-        let indexed = fields.iter().filter_map(Bson::as_document).chain(namespace).filter_map(|field| field.get_str("path").ok());
-        paths.extend(indexed.map(str::to_owned));
-        return Some(UsedPaths::Fields(paths));
-    }
-    mapped(definition.get_document("mappings").ok()?, "", &mut paths).then_some(UsedPaths::Mapped(paths))
-}
-
-fn related(a: &str, b: &str) -> bool {
-    let below = |path: &str, ancestor: &str| path.strip_prefix(ancestor).is_some_and(|rest| rest.starts_with('.'));
-    a == b || below(a, b) || below(b, a)
 }
 
 /// The cluster time in a change stream resume token (`ResumeTokenUtils`): after the KeyString

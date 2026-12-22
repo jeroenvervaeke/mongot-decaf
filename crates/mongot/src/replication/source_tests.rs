@@ -304,3 +304,37 @@ fn a_vector_index_uses_its_fields_and_their_ancestors(#[case] path: &str, #[case
     let event = doc! {"operationType": "update", "documentKey": {"_id": 1}, "fullDocument": {"_id": 1}, "updateDescription": {"updatedFields": {path: 1}, "removedFields": []}};
     assert_eq!(source.witnessed_update(&read(event)), Some(expected));
 }
+
+#[rstest]
+#[case::an_embedded_document_field("reviews.0.text", true)]
+#[case::the_embedded_documents("reviews", true)]
+#[case::a_field_of_a_document("info.genre", true)]
+#[case::the_document("info", true)]
+#[case::an_unmapped_field_of_a_static_document("info.other", false)]
+#[case::a_stored_field("year", true)]
+#[case::another_field("other", false)]
+fn a_search_index_uses_its_mapped_and_stored_paths(#[case] path: &str, #[case] expected: bool) {
+    let reviews = doc! {"type": "embeddedDocuments", "fields": {"text": {"type": "string"}}};
+    let info = doc! {"type": "document", "fields": {"genre": {"type": "token"}}};
+    let source = source(doc! {"mappings": {"fields": {"reviews": reviews, "info": info}}, "storedSource": {"include": ["year"]}});
+    let event = doc! {"operationType": "update", "documentKey": {"_id": 1}, "fullDocument": {"_id": 1}, "updateDescription": {"updatedFields": {path: 1}, "removedFields": []}};
+    assert_eq!(source.witnessed_update(&read(event)), Some(expected));
+}
+
+fn embedding_update(updated: Document) -> Event {
+    let event = doc! {"_id": {"_data": "82"}, "operationType": "update", "documentKey": {"_id": 1}, "fullDocument": {"_id": 1}, "updateDescription": {"updatedFields": updated, "removedFields": []}};
+    Event::from_raw(&bson::RawDocumentBuf::try_from(&event).unwrap()).unwrap()
+}
+
+/// The index of an autoEmbed definition follows the materialized view, where the embedding of
+/// `description` lives at `_autoEmbed.description` (`getDerivedVectorIndexDefinition`).
+#[rstest]
+#[case::vector(doc! {"fields": [{"type": "autoEmbed", "path": "description", "model": "voyage-4", "modality": "text"}, {"type": "filter", "path": "tag"}]})]
+#[case::search(doc! {"mappings": {"fields": {"description": [{"type": "autoEmbed", "model": "voyage-4", "modality": "text"}, {"type": "string"}], "tag": {"type": "token"}}}})]
+fn a_new_embedding_in_the_materialized_view_applies_to_its_index(#[case] definition: Document) {
+    let view = Source::materialized_view(&entry(definition.clone(), definition), "mv", bson::Uuid::new());
+    let embedded = doc! {"_autoEmbed.description": [1.0], "_autoEmbed._hash.description": "h"};
+    assert!(view.is_applicable(&embedding_update(embedded)));
+    assert!(view.is_applicable(&embedding_update(doc! {"tag": "a"})));
+    assert!(!view.is_applicable(&embedding_update(doc! {"_autoEmbed._hash.description": "h", "other": 1})));
+}
