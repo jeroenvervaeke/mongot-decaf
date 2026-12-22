@@ -279,6 +279,11 @@ impl<'a> Term<'a> {
 
     fn chunk(self, window: usize) -> Option<(usize, &'a Chunk)> {
         let chunks = self.chunks();
+        // The windows of the chunks increase from 0, so a chunk of its own window sits at that place
+        // when the term is in every window before it, as common terms are.
+        if let Some(chunk) = chunks.get(window).filter(|chunk| at(chunk.window) == window) {
+            return Some((window, chunk));
+        }
         let index = chunks.partition_point(|chunk| at(chunk.window) < window);
         chunks.get(index).filter(|chunk| at(chunk.window) == window).map(|chunk| (index, chunk))
     }
@@ -329,9 +334,16 @@ impl<'a> Term<'a> {
 
     /// Adds the documents in a window that `accept` has to `found`.
     pub fn docs(self, window: usize, accept: &Mask, found: &mut Mask) {
+        // The bit of each document is taken from `accept`, which costs no branch per document.
+        let mut keep = |slot: usize| {
+            if let (Some(found), Some(accept)) = (found.get_mut(slot / 64), accept.get(slot / 64)) {
+                *found |= accept & 1 << (slot % 64);
+            }
+        };
         match self.slots(window).0 {
             Slots::Bits(bits) => found.iter_mut().zip(bits).zip(accept).for_each(|((found, bits), accept)| *found |= bits & accept),
-            _ => self.each(window, accept, 0, |slot, _| insert(found, slot)),
+            Slots::Near(slots) => slots.iter().for_each(|slot| keep(usize::from(*slot))),
+            Slots::Far(docs) => docs.iter().for_each(|doc| keep(split(*doc).1)),
         }
     }
 
@@ -429,5 +441,50 @@ impl<'a> Term<'a> {
     /// Where the positions of a block of postings start in `encoded_positions`.
     pub fn block_start(self, block: usize) -> usize {
         self.field.blocks.get(self.list.blocks + block).map_or(0, |start| at(*start))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The chunk of a window is the one a search of the windows finds, whether or not the term is
+    /// in every window before it.
+    #[rstest::rstest]
+    #[case::every_window(&[0, 1, 2, 3, 4])]
+    #[case::not_the_first(&[1, 2, 4])]
+    #[case::a_gap(&[0, 2, 3, 4])]
+    #[case::only_the_last(&[4])]
+    fn a_window_has_the_chunk_of_that_window(#[case] windows: &[usize]) {
+        let mut field = Field::new(vec![1; 5 * WINDOW]);
+        let postings: Vec<(DocId, u32)> =
+            windows.iter().flat_map(|window| (0..50).map(move |slot| (narrow(window * WINDOW + slot * 7), 1))).collect();
+        field.push("term", &postings, &[]);
+        let term = field.find("term").unwrap();
+        for window in 0..6 {
+            let searched = term.chunks().iter().position(|chunk| at(chunk.window) == window);
+            assert_eq!(term.chunk(window).map(|(index, chunk)| (index, at(chunk.window))), searched.map(|index| (index, window)));
+        }
+    }
+
+    /// The documents of a window among those accepted are the ones `each` visits, for every way a
+    /// term keeps the documents of a window.
+    #[rstest::rstest]
+    #[case::few_in_the_field(5, 1)]
+    #[case::few_per_window(200, 13)]
+    #[case::many_per_window(3000, 1)]
+    fn the_documents_of_a_window_are_those_each_visits(#[case] len: usize, #[case] step: usize) {
+        let mut field = Field::new(vec![1; 3 * WINDOW]);
+        let postings: Vec<(DocId, u32)> =
+            (0..len).map(|n| (narrow(WINDOW + n * step % WINDOW), 1)).collect::<std::collections::BTreeMap<_, _>>().into_iter().collect();
+        field.push("term", &postings, &[]);
+        let term = field.find("term").unwrap();
+        let accepts = [FULL, EMPTY, std::array::from_fn(|word| 0x9249_2492_4924_9249_u64.rotate_left(u32::try_from(word).unwrap()))];
+        for (window, accept) in (0..3).flat_map(|window| accepts.iter().map(move |accept| (window, accept))) {
+            let (mut found, mut visited) = ([1 << 63; WORDS], [1 << 63; WORDS]);
+            term.docs(window, accept, &mut found);
+            term.each(window, accept, 0, |slot, _| insert(&mut visited, slot));
+            assert_eq!(found, visited);
+        }
     }
 }

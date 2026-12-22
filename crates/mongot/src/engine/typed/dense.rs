@@ -88,7 +88,9 @@ impl Column {
 }
 
 /// One bit per key that `keys` holds. The comparisons fill a byte each, and a multiplication moves
-/// the low bits of 8 bytes into one byte.
+/// the low bits of 8 bytes into one byte. AVX2 compares four keys in one instruction; without it a
+/// 64-bit compare of vectors takes several.
+#[multiversion::multiversion(targets("x86_64+avx2", "x86_64+sse4.2"))]
 fn inside(values: &[i64; 64], keys: &RangeInclusive<i64>) -> u64 {
     const GATHER: u64 = 0x0102_0408_1020_4080;
     let (lower, upper) = (*keys.start(), *keys.end());
@@ -122,6 +124,23 @@ mod tests {
     use crate::engine::DocId;
     use crate::engine::typed::{Arity, Value};
     use crate::engine::window::{bit_set, insert};
+
+    /// The bits of 64 keys, compared with vector instructions, are those of one compare per key.
+    #[rstest::rstest]
+    #[case::everything(i64::MIN, i64::MAX)]
+    #[case::nothing(1, 0)]
+    #[case::one_key(-1, -1)]
+    #[case::the_extremes_only(i64::MAX, i64::MAX)]
+    #[case::around_zero(-20, 20)]
+    fn the_bits_of_keys_are_those_of_each_compare(#[case] lower: i64, #[case] upper: i64) {
+        let values: [i64; 64] = std::array::from_fn(|at| match at {
+            0 => i64::MIN,
+            63 => i64::MAX,
+            _ => (i64::try_from(at).unwrap() - 32) * if at % 3 == 0 { -1 } else { 1 },
+        });
+        let expected = (0..64).filter(|at| (lower..=upper).contains(&values[*at])).fold(0_u64, |bits, at| bits | 1 << at);
+        assert_eq!(inside(&values, &(lower..=upper)), expected);
+    }
 
     /// A range that holds most of a column reads it in document order, and finds what a range
     /// that holds few finds.
