@@ -245,9 +245,10 @@ fn a_damaged_block_of_sources_loses_only_its_documents() {
     let saved = Files::new(path.to_path_buf()).save(&engine).unwrap();
     let file = path.join(&saved.parts[0].file);
     let mut bytes = std::fs::read(&file).unwrap();
-    // The sources are the last 430 kB, before the trailer.
-    let middle = bytes.len() - 200_000;
-    bytes[middle] ^= 1;
+    // The sources start where the payload ends, which the trailer names.
+    let trailer = bytes.len() - 12;
+    let payload_end = usize::try_from(u64::from_le_bytes(bytes[trailer..trailer + 8].try_into().unwrap())).unwrap();
+    bytes[payload_end + 10] ^= 1;
     std::fs::write(&file, bytes).unwrap();
     let restored = Files::new(path.to_path_buf()).restore(&saved, Engine::new("i", &texts())).unwrap();
     let (before, after) = (sources(&engine), sources(&restored));

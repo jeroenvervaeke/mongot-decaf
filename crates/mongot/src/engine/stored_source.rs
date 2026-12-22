@@ -38,6 +38,17 @@ impl StoredSource {
         self.listed.iter().any(|listed| is_below(path, listed)) == (self.mode == Mode::Include)
     }
 
+    /// Whether the value at a path is in the stored part as a whole, `_id` included.
+    pub fn keeps_whole(&self, path: &str) -> bool {
+        self.keeps(path) || (path == "_id" && self.mode == Mode::Include)
+    }
+
+    /// Whether the stored part has a document or array at a path for paths below it, also when
+    /// nothing below is there.
+    pub fn reaches(&self, path: &str) -> bool {
+        self.mode == Mode::Include && self.listed.iter().any(|listed| is_below(listed, path))
+    }
+
     /// The stored part of a document.
     pub fn project(&self, document: &Document) -> Document {
         self.fields(document, "")
@@ -49,8 +60,7 @@ impl StoredSource {
     }
 
     fn value(&self, value: &Bson, path: &str) -> Option<Bson> {
-        let stored = self.keeps(path) || (path == "_id" && self.mode == Mode::Include);
-        let reaches = self.mode == Mode::Include && self.listed.iter().any(|listed| is_below(listed, path));
+        let (stored, reaches) = (self.keeps_whole(path), self.reaches(path));
         match value {
             _ if !stored && !reaches => None,
             Bson::Document(fields) => Some(self.fields(fields, &format!("{path}.")).into()),

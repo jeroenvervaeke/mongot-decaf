@@ -67,13 +67,12 @@ pub struct Chunk<V> {
 /// The chunk files of each place: of which rows they are, and where in the rows each one starts.
 pub type Disk = Vec<(Place, u64, Vec<(usize, Arc<ChunkFile>)>)>;
 
-/// The values of some rows but their vectors, which follow them in the file.
+/// The values of some rows but their vectors, which follow them in the file. The coarse forms
+/// of the vectors are made again from them.
 #[derive(Serialize, Deserialize)]
 struct Values {
     rows: usize,
     norms: Vec<f32>,
-    coarse: Vec<i8>,
-    scales: Vec<f32>,
     serials: Vec<Serial>,
     codes: Vec<u8>,
     corrections: Vec<(f32, usize)>,
@@ -158,8 +157,6 @@ impl<T: Element> Rows<T> {
         Values {
             rows: self.len().saturating_sub(from),
             norms: self.norms.values_from(from),
-            coarse: self.coarse.values_from(from),
-            scales: self.scales.values_from(from),
             serials: self.serials.values_from(from),
             codes: self.codes.values_from(from),
             corrections: self.corrections.values_from(from),
@@ -167,15 +164,33 @@ impl<T: Element> Rows<T> {
     }
 
     fn extend(&mut self, values: &Values, file: &Arc<ChunkFile>) -> Result<()> {
-        let Values { rows, norms, coarse, scales, serials, codes, corrections } = values;
+        let Values { rows, norms, serials, codes, corrections } = values;
         ensure!(file.rows() == *rows, "the chunk holds {} vectors, not {rows}", file.rows());
         self.data.push_file(file);
+        self.add_coarse(file)?;
         self.norms.push_rows(norms, *rows)?;
-        self.coarse.push_rows(coarse, *rows)?;
-        self.scales.push_rows(scales, *rows)?;
         self.serials.push_rows(serials, *rows)?;
         self.codes.push_rows(codes, *rows)?;
         self.corrections.push_rows(corrections, *rows)
+    }
+}
+
+impl<T: Element> Rows<T> {
+    /// Adds the coarse forms of the rows of `file`, from their vectors. Fails when a page of them
+    /// cannot be read, so that the index is built again.
+    fn add_coarse(&mut self, file: &ChunkFile) -> Result<()> {
+        if self.coarse.width == 0 {
+            return Ok(());
+        }
+        let (coarse, scales) = (&mut self.coarse, &mut self.scales);
+        file.map_rows(T::coarse, |made| {
+            let damaged = || io::Error::new(io::ErrorKind::InvalidData, super::Damaged);
+            let (row, scale) = made.filter(|(row, _)| row.len() == coarse.width).ok_or_else(damaged)?;
+            coarse.push(&row);
+            scales.push(&[scale]);
+            Ok(())
+        })?;
+        Ok(())
     }
 }
 

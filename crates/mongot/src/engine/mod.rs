@@ -12,6 +12,7 @@ mod fuzzy;
 mod graph;
 mod ids;
 mod inspect;
+mod kept;
 pub mod load;
 mod mappings;
 mod merge;
@@ -39,6 +40,7 @@ mod sloppy;
 pub mod sources;
 mod span;
 pub mod stable_tfl;
+pub mod stored_source;
 mod synonyms;
 mod typed;
 pub mod vector;
@@ -463,14 +465,18 @@ mod tests {
         FieldName::path("title")
     }
 
-    /// The vectors of a search index come with a schema that also reads `storedSource`.
-    #[test]
-    fn a_search_index_that_stores_source_keeps_whole_documents() {
-        let definition = doc! {"storedSource": {"include": ["title"]}, "mappings": {"dynamic": true}};
+    /// The vectors of a search index come with a schema that also reads `storedSource`, and the
+    /// index still keeps what Lucene stores: the `_id`, stored strings (`IndexableFieldFactory`) and
+    /// the stored source, which is the whole document for `true` (`StoredSourceDefinition`).
+    #[rstest::rstest]
+    #[case::included(doc! {"include": ["title"]}, doc! {"_id": 1, "title": "Heat", "plot": "A heist"})]
+    #[case::all(Bson::Boolean(true), doc! {"_id": 1, "title": "Heat", "plot": "A heist", "year": 1995})]
+    fn a_search_index_that_stores_source_keeps_what_lucene_stores(#[case] stored: impl Into<Bson>, #[case] kept: Document) {
+        let definition = doc! {"storedSource": stored.into(), "mappings": {"dynamic": true}};
         let parsed = crate::definition::parse_stored(crate::definition::IndexKind::Search, &definition).unwrap();
         let mut engine = Engine::new("default", &definition).with_vectors(vector::Schema::from(&parsed));
-        engine.upsert(&doc! {"_id": 1, "title": "Heat", "year": 1995});
-        assert_eq!(engine.element(0), Some(doc! {"_id": 1, "title": "Heat", "year": 1995}));
+        engine.upsert(&doc! {"_id": 1, "title": "Heat", "plot": "A heist", "year": 1995});
+        assert_eq!(engine.element(0), Some(kept));
     }
 
     #[test]

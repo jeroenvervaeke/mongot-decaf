@@ -1,7 +1,8 @@
 //! The source documents of a segment, for stored source and highlights. A large segment has them
 //! in a file without a name, so that they take room in the page cache and not in this process.
 //! The file lives as long as the segment, whatever happens to the index meanwhile. A saved segment
-//! has them in its file, in blocks that each end with their CRC32, read through the page cache.
+//! has them in its file, in blocks compressed with LZ4 as Lucene compresses its stored fields, each
+//! followed by its CRC32 and read through the page cache, and after them where each block ends.
 
 use std::fs::File;
 use std::io;
@@ -46,8 +47,9 @@ enum Layout {
     /// One after the other, in a file of this process.
     #[default]
     Plain,
-    /// In blocks with their checksums, in a saved file whose pages have this key in the cache.
-    Checked { id: u64, warned: AtomicBool },
+    /// In compressed blocks with their checksums, in a saved file whose pages have this key in
+    /// the cache; `ends` has where each block ends, from where the sources start.
+    Checked { id: u64, ends: Vec<u64>, warned: AtomicBool },
 }
 
 impl Sources {
@@ -70,17 +72,20 @@ impl Sources {
         self.memory.shrink_to_fit();
     }
 
-    /// Sources that are in `file` from `offset` on as [`Self::write_to`] wrote them, starting at
-    /// `starts`.
-    pub fn in_file(file: File, offset: u64, starts: Vec<u64>) -> Self {
+    /// Sources that are in `file` from `offset` up to `end` as [`Self::write_to`] wrote them,
+    /// starting at `starts`. Fails when the blocks do not fit there.
+    pub fn in_file(file: File, (offset, end): (u64, u64), starts: Vec<u64>) -> io::Result<Self> {
         let in_file = starts.last().copied().unwrap_or_default();
-        let layout = Layout::Checked { id: pages::file_id(), warned: AtomicBool::new(false) };
-        Self { starts, file: Some(file), offset, in_file, layout, memory: Vec::new() }
-    }
-
-    /// The bytes that [`Self::write_to`] writes for `len` bytes of sources.
-    pub fn written_bytes(len: u64) -> u64 {
-        len + len.div_ceil(BLOCK) * 4
+        let blocks = usize::try_from(in_file.div_ceil(BLOCK)).map_err(|_| invalid("too many sources"))?;
+        let table = u64::try_from(blocks * 8).map_err(|_| invalid("too many sources"))?;
+        let at = end.checked_sub(table + 4).filter(|at| *at >= offset).ok_or_else(|| invalid("the sources do not fit the file"))?;
+        let table = pages::read_checked(&file, at, blocks * 8)?;
+        let ends: Vec<u64> = table.chunks_exact(8).filter_map(|end| <[u8; 8]>::try_from(end).ok()).map(u64::from_le_bytes).collect();
+        if ends.last().copied().unwrap_or_default() != at - offset || !ends.is_sorted_by(|a, b| a < b) {
+            return Err(invalid("the sources do not fit the file"));
+        }
+        let layout = Layout::Checked { id: pages::file_id(), ends, warned: AtomicBool::new(false) };
+        Ok(Self { starts, file: Some(file), offset, in_file, layout, memory: Vec::new() })
     }
 
     /// Where the source of each document starts, and where the last one ends.
@@ -88,15 +93,19 @@ impl Sources {
         &self.starts
     }
 
-    /// Writes every source, one after the other, in blocks that each end with their checksum.
+    /// Writes every source, one after the other, in compressed blocks that each end with their
+    /// checksum, and then where each block ends, with its checksum.
     pub fn write_to(&self, out: &mut dyn io::Write) -> io::Result<()> {
-        let mut block = Vec::new();
+        let (mut block, mut ends, mut written) = (Vec::new(), Vec::new(), 0);
         for start in (0..self.end()).step_by(usize::try_from(BLOCK).unwrap_or(usize::MAX)) {
             block.resize(usize::try_from(BLOCK.min(self.end() - start)).unwrap_or_default(), 0);
             self.read_at(start, &mut block, Caching::Pass)?;
-            pages::write_checked(&block, out)?;
+            let compressed = lz4_flex::compress(&block);
+            pages::write_checked(&compressed, out)?;
+            written += u64::try_from(compressed.len() + 4).unwrap_or(u64::MAX);
+            ends.extend_from_slice(&written.to_le_bytes());
         }
-        Ok(())
+        pages::write_checked(&ends, out)
     }
 
     /// The encoded source of a document.
@@ -152,14 +161,24 @@ impl Sources {
     /// Reads from `start` on, of what is in the file, into `bytes`, and gives how many it read.
     fn read_file(&self, start: u64, bytes: &mut [u8], caching: Caching) -> io::Result<usize> {
         let file = self.file.as_ref().ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        let Layout::Checked { id, .. } = &self.layout else {
+        let Layout::Checked { id, ends, .. } = &self.layout else {
             file.read_exact_at(bytes, self.offset + start)?;
             return Ok(bytes.len());
         };
         let number = start / BLOCK;
-        let len = BLOCK.min(self.in_file - number * BLOCK);
-        let read =
-            || Ok(Page::U8(pages::read_checked(file, self.offset + number * (BLOCK + 4), usize::try_from(len).unwrap_or(0))?.into()));
+        let len = usize::try_from(BLOCK.min(self.in_file - number * BLOCK)).unwrap_or(0);
+        let place = usize::try_from(number).unwrap_or(usize::MAX);
+        let from = place.checked_sub(1).map_or(Some(0), |before| ends.get(before).copied());
+        let (from, to) = from.zip(ends.get(place).copied()).ok_or_else(|| invalid("no such block of sources"))?;
+        let compressed = usize::try_from(to.saturating_sub(from + 4)).unwrap_or(0);
+        let read = || {
+            let block = pages::read_checked(file, self.offset + from, compressed)?;
+            let block = lz4_flex::decompress(&block, len).map_err(|e| invalid(&e.to_string()))?;
+            if block.len() != len {
+                return Err(invalid("a block of sources has another size"));
+            }
+            Ok(Page::U8(block.into()))
+        };
         let Page::U8(block) = pages::page(*id, number, caching, read)? else { return Err(io::ErrorKind::InvalidData.into()) };
         let from = usize::try_from(start % BLOCK).unwrap_or(usize::MAX);
         let taken = block.get(from..).unwrap_or_default().len().min(bytes.len());
@@ -195,6 +214,10 @@ impl Sources {
     }
 }
 
+fn invalid(problem: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, problem.to_owned())
+}
+
 fn unnamed_file() -> io::Result<File> {
     static NUMBER: AtomicU64 = AtomicU64::new(0);
     let directory = DIRECTORY.get().cloned().unwrap_or_else(std::env::temp_dir);
@@ -224,5 +247,22 @@ mod tests {
         assert_eq!(sources.file.is_some(), size > 10);
         assert!((0..30).all(|doc| sources.document(u32::try_from(doc * 2).unwrap()) == Some(source(doc))));
         assert_eq!(sources.document(1), None);
+    }
+
+    #[test]
+    fn saved_sources_are_compressed_and_read_back() {
+        let source = |doc: u32| bson::doc! {"_id": doc, "text": "the same words again ".repeat(50)};
+        let mut sources = Sources::default();
+        (0..200).for_each(|doc| sources.push(&bson::serialize_to_vec(&source(doc)).unwrap()));
+        sources.finish();
+        let mut written = b"before".to_vec();
+        sources.write_to(&mut written).unwrap();
+        let (raw, len) = (sources.starts().last().copied().unwrap(), u64::try_from(written.len()).unwrap());
+        assert!(len < raw / 4, "{len} of {raw}");
+        let path = crate::scratch::Scratch::new("sources");
+        std::fs::write(&path, &written).unwrap();
+        let saved = Sources::in_file(File::open(&path).unwrap(), (6, len), sources.starts().to_vec()).unwrap();
+        assert!((0..200).all(|doc| saved.document(doc) == Some(source(doc))));
+        assert!(Sources::in_file(File::open(&path).unwrap(), (6, len - 1), sources.starts().to_vec()).is_err());
     }
 }

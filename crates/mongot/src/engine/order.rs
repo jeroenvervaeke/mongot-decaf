@@ -56,6 +56,11 @@ impl Order {
         self.0.iter().map(of_key).collect()
     }
 
+    /// Whether the documents are ordered by their values at `path`.
+    pub fn has_key(&self, path: &str) -> bool {
+        self.0.iter().any(|key| key.path == path)
+    }
+
     pub fn compare(&self, a: &Place, b: &Place) -> Ordering {
         let orders = self.0.iter().zip(a.iter().zip(b)).map(|(key, (a, b))| if key.ascending { compare(a, b) } else { compare(b, a) });
         orders.fold(Ordering::Equal, Ordering::then)

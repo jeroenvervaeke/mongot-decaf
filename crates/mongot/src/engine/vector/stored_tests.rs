@@ -141,3 +141,22 @@ fn a_scan_of_a_file_leaves_out_the_rows_of_a_damaged_page(#[values(Through::Cach
     let expected: Vec<_> = (5..1_990).filter(|row| row % 3 != 0 && !(16..32).contains(row)).map(|row| (row, values(row))).collect();
     assert_eq!(seen, expected);
 }
+
+/// More rows than one run of pages, the last page partly filled.
+#[test]
+fn every_row_of_a_file_is_mapped_in_order_and_a_damaged_page_fails() {
+    let all = vectors(RUN_PAGES * 16 + 37);
+    let file = chunk(&all, (0, all.len()), |_| ());
+    let mapped = |file: &ChunkFile| {
+        let mut mapped = Vec::new();
+        file.map_rows(<[f32]>::to_vec, |row| {
+            mapped.push(row);
+            Ok(())
+        })
+        .map(|()| mapped)
+    };
+    assert_eq!(mapped(&file).unwrap(), rows(&all));
+    // A page of the second run.
+    let damaged = chunk(&all, (0, all.len()), |bytes| bytes[6 + (RUN_PAGES + 1) * (16 * WIDTH * 4 + 4) + 1] ^= 1);
+    assert!(mapped(&damaged).is_err());
+}

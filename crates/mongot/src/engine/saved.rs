@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,7 +26,10 @@ use super::window::bit_set;
 use super::{DocId, Engine, Segment};
 
 /// The version of the files. A file of another one is not read, and the index is built again.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
+/// How hard the payload is compressed. The lowest level already takes most of what zstd can take,
+/// and reads back at about a gigabyte a second.
+const LEVEL: i32 = 1;
 /// The magic number and the format.
 const HEADER: u64 = 12;
 /// Where the payload ends, and the checksum.
@@ -201,15 +204,13 @@ impl Files {
 
     fn read_segment(&self, name: &str) -> Result<Segment> {
         let (file, payload_end, body) = open(&self.directory.join(name), Kind::Segment)?;
-        let mut payload = vec![0; usize::try_from(payload_end - HEADER)?];
-        file.read_exact_at(&mut payload, HEADER)?;
+        let mut compressed = vec![0; usize::try_from(payload_end - HEADER)?];
+        file.read_exact_at(&mut compressed, HEADER)?;
+        let payload = zstd::stream::decode_all(compressed.as_slice())?;
+        drop(compressed);
         let (mut segment, starts): (Segment, Vec<u64>) = postcard::from_bytes(&payload)?;
-        ensure!(
-            Sources::written_bytes(starts.last().copied().unwrap_or_default()) == body - payload_end,
-            "the sources do not fit the file"
-        );
         ensure!(starts.len() == segment.len() + 1, "the sources do not fit the documents");
-        segment.sources = Sources::in_file(file, payload_end, starts);
+        segment.sources = Sources::in_file(file, (payload_end, body), starts)?;
         Ok(segment)
     }
 }
@@ -224,7 +225,7 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path, kind: Kind) -> Result<T> {
 fn read_payload<T: serde::de::DeserializeOwned>(mut file: &File, payload_end: u64) -> Result<T> {
     file.seek(SeekFrom::Start(HEADER))?;
     let mut scratch = vec![0; CHUNK];
-    let (payload, _) = postcard::from_io((BufReader::new(file.take(payload_end - HEADER)), &mut scratch))?;
+    let (payload, _) = postcard::from_io((zstd::Decoder::new(file.take(payload_end - HEADER))?, &mut scratch))?;
     Ok(payload)
 }
 
@@ -270,7 +271,9 @@ fn write(
     };
     out.write_all(&kind.magic())?;
     out.write_all(&FORMAT.to_le_bytes())?;
-    postcard::to_io(payload, &mut out)?;
+    let mut compressed = zstd::Encoder::new(&mut out, LEVEL)?;
+    postcard::to_io(payload, &mut compressed)?;
+    compressed.finish()?;
     let (payload_end, payload_sum) = (out.written, out.sum.clone());
     blob(&mut out)?;
     let Checked { mut inner, mut sum, .. } = out;

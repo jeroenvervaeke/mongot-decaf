@@ -12,6 +12,7 @@ use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::blocks::BLOCK;
@@ -21,7 +22,7 @@ use crate::engine::pages::{self, Caching};
 /// The bytes a page of rows holds at most, unless one row is larger: searches read rows at random,
 /// so a page is about what the disk reads at once.
 const PAGE_BYTES: usize = 4096;
-/// The pages that a scan reads at once past the cache.
+/// The pages that a scan reads at once past the cache, and [`ChunkFile::map_rows`] on each thread.
 const RUN_PAGES: usize = 64;
 /// A run of which fewer than one page in this many has accepted rows is read through the cache.
 const FEW: usize = 4;
@@ -362,6 +363,39 @@ impl ChunkFile {
         if !self.damaged.swap(true, Ordering::Relaxed) {
             crate::warn!("com.xgen.mongot.index.lucene", "Failed to read vectors from the disk", "error" => e.to_string());
         }
+    }
+
+    /// Hands what `each` gives for every row to `sink`, in order. The pages are read in long runs,
+    /// a few in parallel at a time, past the cache. Fails at a page that does not match its
+    /// checksum, and when `sink` fails.
+    pub fn map_rows<T: Element, R: Send>(
+        &self,
+        each: impl Fn(&[T]) -> R + Sync,
+        mut sink: impl FnMut(R) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let per_page = page_rows::<T>(self.width);
+        let page_bytes = per_page * self.width * T::SIZE;
+        let pages = self.rows.div_ceil(per_page);
+        let run = |first: usize| -> io::Result<Vec<R>> {
+            let rows = (self.rows - first * per_page).min(RUN_PAGES * per_page);
+            let mut bytes = vec![0; rows * self.width * T::SIZE + rows.div_ceil(per_page) * 4];
+            self.file.read_exact_at(&mut bytes, self.body + u64::try_from(first * (page_bytes + 4)).unwrap_or(u64::MAX))?;
+            let mut made = Vec::with_capacity(rows);
+            for page in bytes.chunks(page_bytes + 4) {
+                let (values, sum) = page.split_at(page.len().saturating_sub(4));
+                if sum != crc32fast::hash(values).to_le_bytes() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, Damaged));
+                }
+                made.extend(T::read_le(values).chunks_exact(self.width.max(1)).map(&each));
+            }
+            Ok(made)
+        };
+        let firsts: Vec<usize> = (0..pages).step_by(RUN_PAGES).collect();
+        for group in firsts.chunks(rayon::current_num_threads().max(1)) {
+            let runs: Vec<Vec<R>> = group.par_iter().map(|first| run(*first)).collect::<io::Result<_>>()?;
+            runs.into_iter().flatten().try_for_each(&mut sink)?;
+        }
+        Ok(())
     }
 
     /// A page of values, read and checked once and then kept in the cache while it is used.

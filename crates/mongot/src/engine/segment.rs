@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::field::Field;
 use super::ids::Ids;
+use super::kept::Keeper;
 use super::mappings::Definition;
 use super::positions::write;
 use super::sources::Sources;
@@ -37,8 +38,8 @@ pub struct Segment {
     #[serde(serialize_with = "super::saved::sorted")]
     pub fields: HashMap<FieldName, Field>,
     pub typed: typed::Columns,
-    /// The documents as they came in. For a vector index, what `returnStoredSource` returns of
-    /// each, if it stores source.
+    /// What a search index keeps of each document ([`Keeper`]). For a vector index, what
+    /// `returnStoredSource` returns of each, if it stores source.
     #[serde(skip)]
     pub sources: Sources,
     /// The number of every document version in the life of the index.
@@ -61,9 +62,10 @@ impl Segment {
     /// Indexes documents, in order. One without `_id` is left out.
     pub fn new<'a>(definition: &Definition, documents: impl IntoIterator<Item = &'a Document>) -> Self {
         let mut draft = Draft { definition, segment: Self::default(), texts: FxHashMap::default(), typed: typed::Draft::default() };
+        let mut keeper = Keeper::new(definition);
         for document in documents {
             if let Some(id) = document.get("_id") {
-                let source = definition.is_search().then(|| bson::serialize_to_vec(document).unwrap_or_default());
+                let source = definition.is_search().then(|| bson::serialize_to_vec(&keeper.kept(document)).unwrap_or_default());
                 let doc = draft.add_document(Some(id), &source.unwrap_or_default());
                 document.iter().for_each(|(key, value)| draft.gather(doc, key, value, Arity::Single));
             }

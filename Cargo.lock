@@ -2257,6 +2257,7 @@ dependencies = [
  "indexmap 2.15.0",
  "jiff 0.2.46",
  "libm",
+ "lz4_flex",
  "md-5",
  "mongodb",
  "multiversion",
@@ -2295,6 +2296,7 @@ dependencies = [
  "unicode-properties",
  "uuid",
  "webpki-root-certs",
+ "zstd 0.13.6",
 ]
 
 [[package]]

@@ -408,7 +408,8 @@ mod tests {
         let number = doc! {"type": "number"};
         let stable = doc! {"type": "string", "similarity": {"type": "stableTfl"}};
         let items = doc! {"type": "embeddedDocuments", "fields": {"x": stable, "n": &number, "c": parts}};
-        doc! {"mappings": {"fields": {
+        // The reference is filled from the sources, so the index keeps them whole.
+        doc! {"storedSource": true, "mappings": {"fields": {
             "a": &string, "b": {"type": "string", "indexOptions": "docs", "similarity": {"type": "boolean"}}, "n": {"type": "number", "representation": "int64"},
             "t": {"type": "token"}, "d": {"type": "date"}, "e": items,
         }}}
