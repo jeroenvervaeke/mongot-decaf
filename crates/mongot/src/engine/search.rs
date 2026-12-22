@@ -140,7 +140,7 @@ fn everywhere(engine: &Engine, nodes: Vec<Node<'_>>) -> Matches {
 }
 
 /// The windows of a segment, each with the live root documents, or those embedded at `scope`.
-fn live(part: &Part, scope: Option<&str>) -> impl Iterator<Item = (usize, Mask)> {
+pub(super) fn live(part: &Part, scope: Option<&str>) -> impl Iterator<Item = (usize, Mask)> {
     let segment = &part.segment;
     let wanted = match scope {
         None => Cow::Borrowed(&segment.roots),

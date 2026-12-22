@@ -37,11 +37,10 @@ change stream from which it goes on.
 - At start an index reads its segments and vectors back from the files of its last commit, as Lucene
   opens the segments of its last commit. The files are in a directory next to the store of the index,
   `<indexID>.<generation>.segments`, in a format of this implementation: Java's Lucene files are not
-  read. A file that is damaged or of another format is not used, and the stored documents are then
-  analyzed again, which takes longer with more documents. `/health` does not say `SERVING` until the
+  read. When the files cannot be read, the index is built again from mongod, as Java does with an
+  index directory it cannot read (`IndexDirectoryHelper.attemptToRecoverUnreadableIndex`). `/health` does not say `SERVING` until the
   indexes are loaded, and a search on an index that is not loaded yet gets "cannot query search index
-  ... while in state UNKNOWN", as in Java (`LuceneSearchIndex.throwIfUnavailableForQuerying`). The
-  collection in MongoDB is not read again. A commit writes the segments that are new since the last
+  ... while in state UNKNOWN", as in Java (`LuceneSearchIndex.throwIfUnavailableForQuerying`). A commit writes the segments that are new since the last
   one. Of the vectors it writes the values of the new ones, and the graphs and deletions again when
   they changed. All values are written again when a third of the vectors are deleted and a copy
   without them takes their place, as a Lucene merge rewrites the vectors of the segments it merges.
@@ -60,7 +59,7 @@ These are choices.
 | Vector search compares the query with every vector, also for an approximate search. | The result is the exact one, whatever `numCandidates` says. A query takes longer with more vectors. A search over a graph is being built. It will replace this for approximate searches, and then `numCandidates` counts. |
 | A document can be found as soon as its change is applied. Java shows changes at its refresh interval. | A write shows up earlier (source). |
 | Hits with the same score come in the order in which the documents were indexed, or in that of the index sort. | In Java the order depends on which indexing thread took a document. |
-| A `lowerBound` count is the exact count, but never more than max(threshold, batch size) + 1. | The number can differ from Java's, which depends on how the index is divided. Both are lower bounds. |
+| A `lowerBound` count is the exact count, but never more than max(threshold, batch size) + 1, unless the sort uses the score: then it is the exact count. | The number can differ from Java's, which depends on how the index is divided and changes between builds of the same index ([java-mongot-bugs.md](java-mongot-bugs.md) fault 18). Both are lower bounds. Where Java gives the same number on every build, it is ours. |
 | After an unexpected error inside a cursor, the cursor is gone. | The next `getMore` answers `cursorId: <id>`. Java goes on with the cursor. We do not, because rows of the failed batch could be missing. |
 | There are fixed limits where Java goes on until its stack or memory is full: 3,000 levels in a command, 4,000 nested groups in `queryString`, and in regular expressions 12 million states and transitions, 200 nested groups and 500 digits in a bound. | An error for such a request. With its default heap of 1 GiB, Java still answers a regular expression of 11.3 million states and transitions (`a?` 4750 times) and runs out of memory at 12.5 million (5000 times), which ends its process. |
 | One server per data directory. A second server on the same `dataPath` exits with code 1 and logs "Failed to acquire exclusive lock on <dataPath>/mongot.lock. Another process may be running." The first one goes on. | Java 1.80.0 has no such lock. Its second server moves the first one's index files to the trash and builds them again, and the first one crashes with exit code 1 on a missing `write.lock`. |

@@ -237,14 +237,16 @@ of the server, so the parts that answer commands depend on it and it on the part
   reads from. The initial syncs connect to that member only. `mongod::MetadataClients` follow the
   same member, for the collection infos (from the router when there is one) and the server info. The member is replaced after five seconds in which the read preference did not allow
   it, and every target then goes on from its committed position.
-- `replication::durable::Store`: the documents and the position of one index generation in a redb
-  file. `open(path, identity, empty, load)`, `apply(writes, position, index)`, `commit(reason)`,
-  `clear(position)`, `committed_position()`. `apply` takes the index after the changes, and the next
-  commit saves it in files (`engine::Files`) and stores the list of those files in the same
-  transaction as the position, so a start reads the index that belongs to the position. `open` gives
-  that index, or, without one that can be read, passes the stored documents to `load`. Writes and commits run in order on the store's own thread; a failed one
-  ends the process with exit code 1. A file that is damaged, half created, of another index or
-  definition (`identity`), or of another layout does not open, and `IndexTarget::open` then replaces it and the index is built from mongod.
+- `replication::durable::Store`: the saved index and the position of one index generation, with
+  the position in a redb file. `open(path, identity, empty)`, `apply(position, index)`,
+  `commit(reason)`, `clear(position)`, `committed_position()`. `apply` takes the index after the
+  changes, and the next commit saves it in files (`engine::Files`) and stores the list of those files
+  in the same transaction as the position, so a start reads the index that belongs to the position.
+  The source documents are not kept, as in Java. Commits run in order on the store's own thread; a
+  failed one ends the process with exit code 1. A file that is damaged, half created, of another
+  index or definition (`identity`), or of another layout, and a saved index that is missing or
+  cannot be read, do not open, and `IndexTarget::open` then replaces the store and the index is
+  built from mongod.
 - `replication::Target`: what replication writes to: `position()` (the committed one),
   `apply(changes, position)`, `scan_finished(scan)`, `commit(position)`, `clear(position)`,
   `rebuild(reason)`, `set_status`. An index is one target, `embedding::writer::ViewWriter` is the

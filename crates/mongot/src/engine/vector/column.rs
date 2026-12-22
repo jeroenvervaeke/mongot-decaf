@@ -169,11 +169,11 @@ impl Column {
         match search.vector {
             Vector::Float(query) => self.search_floats(field, query, search, matching),
             Vector::Int8(query) => {
-                let score = |row| score_bytes(field.similarity, query, self.bytes.data.row(row));
+                let score = |row| score_bytes(field.similarity, query, &self.bytes.data.row(row));
                 documents(field, search, &self.bytes, find(field, search, &self.bytes, query, matching, score), score)
             }
             Vector::Bit(query) => {
-                let score = |row| score_bits(query, self.bits.data.row(row));
+                let score = |row| score_bits(query, &self.bits.data.row(row));
                 documents(field, search, &self.bits, find(field, search, &self.bits, query, matching, score), score)
             }
             Vector::Float16(_) => Vec::new(),
@@ -186,8 +186,8 @@ impl Column {
         let (rows, query_norm) = (&self.floats, f32::norm(query));
         let raw = |row: &[f32], norm: f32| score_floats(field.similarity, query, query_norm, row, norm);
         let bulk_norm = kernels::simd::bulk_dot(query, query);
-        let bulk = |row: usize| score_in_bulk(field.similarity, query, bulk_norm, rows.data.row(row));
-        let score = |row: usize| raw(rows.data.row(row), rows.norms.get(row).copied().unwrap_or_default());
+        let bulk = |row: usize| score_in_bulk(field.similarity, query, bulk_norm, &rows.data.row(row));
+        let score = |row: usize| raw(&rows.data.row(row), rows.norms.get(row).copied().unwrap_or_default());
         match (field.quantization, search.candidates) {
             (Quantization::None, Some(_)) => {
                 let found = find(field, search, rows, query, matching, bulk);
@@ -217,7 +217,7 @@ impl Column {
                 if let Some(nearest) = walk(field, rows, query, candidates, accepted.as_deref(), score) {
                     return documents(field, search, rows, best(nearest, keep), score);
                 }
-                let by_signs = |row: usize| score_bits(&query_signs, &signs(rows.data.row(row)));
+                let by_signs = |row: usize| score_bits(&query_signs, &signs(&rows.data.row(row)));
                 let nearest = best(all(rows, accepted.as_deref(), candidates, by_signs), candidates);
                 let dequantized = |(_, row): &Scored| {
                     let vector: Vec<f32> = rows.data.row(*row).iter().map(|value| if *value > 0.0 { 1.0 } else { -1.0 }).collect();
@@ -275,13 +275,14 @@ fn documents<T: Element>(
     found: Vec<Scored>,
     score: impl Fn(usize) -> f32,
 ) -> Vec<(f32, Serial)> {
-    let serial = |(_, row): &Scored| rows.serials.get(*row).copied();
+    // A lost row has no values to score: it is never a hit.
+    let serial = |(_, row): &Scored| rows.serials.get(*row).copied().filter(|_| rows.data.is_readable(*row));
     if !field.nested {
         return found.iter().filter_map(|hit| Some((hit.0, serial(hit)?))).collect();
     }
     let parents: BTreeSet<Serial> = found.iter().filter_map(serial).collect();
     let combined = |parent: &Serial| {
-        let scores = rows.of(*parent).map(&score);
+        let scores = rows.of(*parent).filter(|row| rows.data.is_readable(*row)).map(&score);
         let (highest, sum, count) =
             scores.fold((f32::MIN, 0.0, 0.0), |(highest, sum, count), score| (score.max(highest), sum + score, count + 1.0));
         (if search.average { sum / count } else { highest }, *parent)

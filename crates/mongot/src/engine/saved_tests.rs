@@ -106,6 +106,65 @@ fn saved_vectors_read_back_the_same() {
 }
 
 #[test]
+fn saved_vectors_leave_memory_and_search_the_same() {
+    let path = directory("offload");
+    let (mut engine, _) = vector_engine();
+    add(&mut engine, &vector_documents(1200..3000));
+    let before = encoded(&engine);
+    let mut files = Files::new(path.to_path_buf());
+    files.save(&engine).unwrap();
+    let in_memory = engine.vectors.vectors_in_memory();
+    engine.vectors.offload(&files.disk());
+    assert_eq!(engine.vectors.vectors_in_memory(), (3000 % 512) * 8 * 4, "of {in_memory}");
+    assert_eq!(encoded(&engine), before);
+}
+
+/// A page of vectors that cannot be read is never served as a vector, and a later save fails, so
+/// that the index is built again.
+#[test]
+fn a_damaged_page_of_vectors_is_never_a_hit_and_cannot_be_saved_again() {
+    let path = directory("damaged-vectors");
+    let (mut engine, _) = vector_engine();
+    let mut files = Files::new(path.to_path_buf());
+    let saved = files.save(&engine).unwrap();
+    engine.vectors.offload(&files.disk());
+    // The first page, of the rows of the documents 0 to 127, starts where the payload ends, which the
+    // trailer names. Its rows are in a whole block, which is read from the file.
+    let file = path.join(&chunk_files(&saved)[0]);
+    let mut bytes = std::fs::read(&file).unwrap();
+    let trailer = bytes.len() - 12;
+    let payload_end = u64::from_le_bytes(bytes[trailer..trailer + 8].try_into().unwrap());
+    bytes[usize::try_from(payload_end).unwrap() + 1] ^= 1;
+    std::fs::write(&file, bytes).unwrap();
+    assert!(!files.is_damaged(None));
+
+    let lost = |engine: &Engine, hits: &[crate::engine::vector::Hit]| {
+        hits.iter().filter(|(_, doc)| engine.id_of(*doc).and_then(bson::Bson::as_i32).is_some_and(|id| id < 128)).count()
+    };
+    for id in [3, 50, 100, 127, 1180] {
+        let vector = crate::engine::vector::Vector::Float(
+            vector_documents(id..id + 1)[0].get_array("v").unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect(),
+        );
+        for candidates in [None, Some(100)] {
+            let search = crate::engine::vector::Search { field: 0, vector: &vector, candidates, limit: 50, filter: None, average: false };
+            let hits = engine.nearest(&search);
+            assert!(!hits.is_empty());
+            assert_eq!(lost(&engine, &hits), 0, "{id} {candidates:?}: {hits:?}");
+        }
+    }
+    assert!(files.is_damaged(None));
+
+    // A copy without a deleted document copies the lost rows as lost ones.
+    engine.delete(&bson::Bson::Int32(7));
+    let engine = RwLock::new(engine);
+    super::super::compact(&engine);
+    let engine = engine.into_inner().unwrap();
+    let (copy, other) = (directory("damaged-vectors-copy"), directory("other"));
+    let error = Files::new(copy.to_path_buf()).save(&engine).unwrap_err();
+    assert!(files.is_damaged(Some(&error)) && Files::new(other.to_path_buf()).is_damaged(Some(&error)), "{error:#}");
+}
+
+#[test]
 fn a_commit_writes_only_the_new_vectors_until_a_copy_without_the_deleted_ones_starts_anew() {
     let path = directory("chunks");
     let (mut engine, empty) = vector_engine();
@@ -178,11 +237,31 @@ fn a_bad_file_is_not_read(#[case] spoil: fn(&mut Vec<u8>), #[case] reason: &str)
     assert!(format!("{error:#}").contains(reason), "{error:#}");
 }
 
+#[test]
+fn a_damaged_block_of_sources_loses_only_its_documents() {
+    let path = directory("block");
+    let mut engine = Engine::new("i", &texts());
+    add(&mut engine, &documents(100));
+    let saved = Files::new(path.to_path_buf()).save(&engine).unwrap();
+    let file = path.join(&saved.parts[0].file);
+    let mut bytes = std::fs::read(&file).unwrap();
+    // The sources are the last 430 kB, before the trailer.
+    let middle = bytes.len() - 200_000;
+    bytes[middle] ^= 1;
+    std::fs::write(&file, bytes).unwrap();
+    let restored = Files::new(path.to_path_buf()).restore(&saved, Engine::new("i", &texts())).unwrap();
+    let (before, after) = (sources(&engine), sources(&restored));
+    let lost = after.iter().filter(|source| source.is_none()).count();
+    assert!((1..=20).contains(&lost), "{lost} documents lost");
+    assert!(before.iter().zip(&after).all(|(own, read)| read.is_none() || own == read));
+}
+
 /// A whole file of another format, with a checksum that matches.
 fn other_format(bytes: &mut [u8]) {
     bytes[8] = 9;
     let body = bytes.len() - 4;
-    let sum = crc32fast::hash(&bytes[..body - 8]);
+    let payload_end = usize::try_from(u64::from_le_bytes(bytes[body - 8..body].try_into().unwrap())).unwrap();
+    let sum = crc32fast::hash(&bytes[..payload_end]);
     bytes[body..].copy_from_slice(&sum.to_le_bytes());
 }
 
@@ -225,4 +304,91 @@ fn bytes_written_per_commit() {
         let all_vectors = postcard::to_stdvec(&engine.vectors).unwrap().len();
         println!("commit {commit}: written {bytes} bytes, a rewrite of all vectors {all_vectors} bytes");
     }
+}
+
+#[test]
+fn the_stored_source_of_vectors_is_kept_through_merges_and_restores() {
+    let definition = doc! {
+        "fields": [{"type": "vector", "path": "v", "numDimensions": 8, "similarity": "cosine"}, {"type": "filter", "path": "f"}],
+        "storedSource": {"include": ["f", "n"]},
+    };
+    let schema = || Schema::from(&parse_stored(IndexKind::VectorSearch, &definition).unwrap());
+    let mut documents = vector_documents(0..1500);
+    // Read back as it is, not as the number that serde makes of it.
+    documents.iter_mut().for_each(|document| drop(document.insert("n", doc! {"$numberLong": "5"})));
+    let engine = RwLock::new(Engine::new("i", &definition).with_vectors(schema()));
+    documents.chunks(300).for_each(|chunk| add(&mut engine.write().unwrap(), chunk));
+    super::super::compact(&engine);
+    let engine = engine.into_inner().unwrap();
+    assert!(engine.parts.len() < 5, "merged into {} parts", engine.parts.len());
+    let expected: Vec<Option<Document>> = documents.iter().map(|document| schema().stored(document)).collect();
+    assert!(expected.iter().all(|stored| stored.as_ref().is_some_and(|stored| stored.contains_key("n"))));
+    let stored = |engine: &Engine| (0..1500).map(|id| engine.stored(engine.doc_of(&bson::Bson::Int32(id))?)).collect::<Vec<_>>();
+    assert_eq!(stored(&engine), expected);
+    let path = directory("stored-vectors");
+    let saved = Files::new(path.to_path_buf()).save(&engine).unwrap();
+    let restored = Files::new(path.to_path_buf()).restore(&saved, Engine::new("i", &definition).with_vectors(schema())).unwrap();
+    assert_eq!(stored(&restored), expected);
+}
+
+/// vectorSearch latency over 100,000 vectors of 768, in memory and read from their files through a
+/// warm cache, with the pages read per query. `cargo test --release vector_query_latency -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement that takes minutes"]
+fn vector_query_latency() {
+    let definition = doc! {"fields": [{"type": "vector", "path": "v", "numDimensions": 768, "similarity": "cosine"}]};
+    let schema = Schema::from(&parse_stored(IndexKind::VectorSearch, &definition).unwrap());
+    // Near one of 1,000 centers, as embeddings of related texts are.
+    let centers: Vec<Vec<f64>> = (0..1000).map(|_| (0..768).map(|_| rand::random::<f64>() - 0.5).collect()).collect();
+    let point = || centers[rand::random_range(0..1000)].iter().map(|value| value + (rand::random::<f64>() - 0.5) * 0.3).collect::<Vec<_>>();
+    let documents = |ids: std::ops::Range<i32>| ids.map(|id| doc! {"_id": id, "v": point()}).collect::<Vec<_>>();
+    let engine = RwLock::new(Engine::new("i", &definition).with_vectors(schema));
+    for start in (0..100_000).step_by(10_000) {
+        add(&mut engine.write().unwrap(), &documents(start..start + 10_000));
+        super::super::compact(&engine);
+    }
+    let mut engine = engine.into_inner().unwrap();
+    #[expect(clippy::cast_possible_truncation, clippy::as_conversions, reason = "test vectors")]
+    let queries: Vec<crate::engine::vector::Vector> =
+        (0..2000).map(|_| crate::engine::vector::Vector::Float(point().iter().map(|value| *value as f32).collect())).collect();
+    // As the benchmark does: 2,000 queries, then the first 1,000 of them again.
+    let run = |engine: &Engine, label: &str| {
+        let loads = crate::engine::pages::LOADS.load(std::sync::atomic::Ordering::Relaxed);
+        let mut times: Vec<(std::time::Duration, usize)> = queries
+            .iter()
+            .take(if label.contains("first") { 2000 } else { 1000 })
+            .enumerate()
+            .map(|(number, query)| {
+                let search = crate::engine::vector::Search {
+                    field: 0,
+                    vector: query,
+                    candidates: Some(100),
+                    limit: 10,
+                    filter: None,
+                    average: false,
+                };
+                let started = std::time::Instant::now();
+                assert!(!engine.nearest(&search).is_empty());
+                (started.elapsed(), number)
+            })
+            .collect();
+        times.sort();
+        let loads = crate::engine::pages::LOADS.load(std::sync::atomic::Ordering::Relaxed) - loads;
+        let slowest: Vec<usize> = times.iter().rev().take(5).map(|(_, number)| *number).collect();
+        println!(
+            "{label}: p50 {:?} p99 {:?} max {:?}, {loads} pages read, slowest {slowest:?}",
+            times[times.len() / 2].0,
+            times[times.len() * 99 / 100].0,
+            times[times.len() - 1].0
+        );
+    };
+    run(&engine, "in memory, first");
+    run(&engine, "in memory, again");
+    let latency = directory("latency");
+    let mut files = Files::new(latency.to_path_buf());
+    files.save(&engine).unwrap();
+    engine.vectors.offload(&files.disk());
+    run(&engine, "from files, first");
+    run(&engine, "from files, again");
+    run(&engine, "from files, third");
 }

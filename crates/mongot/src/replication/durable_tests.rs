@@ -1,21 +1,29 @@
 //! Tests of the durable store.
 
+use std::sync::Arc;
+
 use bson::doc;
 
 use super::*;
 
-fn open(path: &Path) -> (Durable, Vec<Document>) {
-    let mut documents = Vec::new();
-    let (durable, _) = Durable::open(path, "index".to_owned(), Engine::default(), |mut loaded| documents.append(&mut loaded)).unwrap();
-    (durable, documents)
+fn open(path: &Path) -> (Durable, Option<Engine>) {
+    Durable::open(path, "index".to_owned(), dynamic()).unwrap()
 }
 
 fn scratch(name: &str) -> crate::scratch::Scratch {
     crate::scratch::Scratch::new(&format!("durable-{name}"))
 }
 
-fn upsert(document: Document) -> Write {
-    Write::upsert(&document).unwrap()
+/// The index of `documents`.
+fn indexed(documents: &[Document]) -> Engine {
+    let mut index = dynamic();
+    documents.iter().for_each(|document| index.upsert(document));
+    index
+}
+
+/// The `_id`s of the documents of `index`, which has nothing deleted, in the order of their numbers.
+fn ids(index: &Engine) -> Vec<Bson> {
+    (0..).map_while(|doc| index.id_of(doc).cloned()).collect()
 }
 
 #[test]
@@ -23,79 +31,70 @@ fn reopening_shows_only_what_was_committed() {
     let path = scratch("commit");
     let steady = Position::Steady("movies".into(), doc! {"_data": "82"});
     let (mut store, _) = open(&path);
-    store.apply(&[upsert(doc! {"_id": 1}), upsert(doc! {"_id": 2})]).unwrap();
-    store.apply(&[Write::delete(&Bson::Int32(2))]).unwrap();
+    store.index = Some(indexed(&[doc! {"_id": 1}]));
     store.position = Some(steady.clone());
     store.commit().unwrap();
-    store.apply(&[Write::delete(&Bson::Int32(1))]).unwrap();
+    store.index = Some(indexed(&[doc! {"_id": 1}, doc! {"_id": 2}]));
     store.position = Some(Position::Dropped);
     drop(store);
-    let (store, documents) = open(&path);
-    assert_eq!((documents, store.committed), (vec![doc! {"_id": 1}], Some(steady)));
-}
-
-#[test]
-fn reopening_keeps_the_order_in_which_documents_were_indexed() {
-    let path = scratch("order");
-    let (mut store, _) = open(&path);
-    store.apply(&[upsert(doc! {"_id": 3}), upsert(doc! {"_id": 1}), upsert(doc! {"_id": 2})]).unwrap();
-    store.commit().unwrap();
-    drop(store);
-    let (mut store, _) = open(&path);
-    store.apply(&[upsert(doc! {"_id": 3, "new": {"$numberLong": "5"}})]).unwrap();
-    store.commit().unwrap();
-    drop(store);
-    assert_eq!(open(&path).1, vec![doc! {"_id": 1}, doc! {"_id": 2}, doc! {"_id": 3, "new": {"$numberLong": "5"}}]);
+    let (store, restored) = open(&path);
+    assert_eq!((ids(&restored.unwrap()), store.committed), (vec![Bson::Int32(1)], Some(steady)));
 }
 
 #[test]
 fn a_half_created_file_is_replaced() {
     let path = scratch("half");
     std::fs::write(path.with_extension("new"), [0; 4096]).unwrap();
-    assert_eq!(open(&path).1, Vec::<Document>::new());
+    assert!(open(&path).1.is_none());
+}
+
+#[test]
+fn a_new_store_saves_an_empty_index_with_its_first_position() {
+    let path = scratch("first");
+    let (mut store, _) = open(&path);
+    store.position = Some(Position::Dropped);
+    store.commit().unwrap();
+    drop(store);
+    let (store, restored) = open(&path);
+    assert_eq!((restored.map(|index| index.num_docs()), store.committed), (Some(0), Some(Position::Dropped)));
 }
 
 #[test]
 fn clearing_keeps_only_the_new_position() {
     let path = scratch("clear");
     let (mut store, _) = open(&path);
-    store.apply(&[upsert(doc! {"_id": 1})]).unwrap();
+    store.index = Some(indexed(&[doc! {"_id": 1}]));
     store.commit().unwrap();
     store.clear(Some(Position::Dropped)).unwrap();
     drop(store);
-    let (store, documents) = open(&path);
-    assert_eq!((documents, store.committed), (vec![], Some(Position::Dropped)));
+    let (store, restored) = open(&path);
+    assert_eq!((restored.map(|index| index.num_docs()), store.committed), (Some(0), Some(Position::Dropped)));
 }
 
 fn dynamic() -> Engine {
     Engine::new("i", &doc! {"mappings": {"dynamic": true}})
 }
 
-/// Commits two documents with the index they make, and reopens the store.
-fn reopened_with_an_index(path: &Path, spoil: impl FnOnce(&Path)) -> (Option<Engine>, Vec<Document>) {
+/// Commits the index of two documents, spoils its files, and reopens the store.
+fn reopened_with_an_index(path: &Path, spoil: impl FnOnce(&Path)) -> Result<Option<Engine>> {
     let (mut store, _) = open(path);
-    let mut index = dynamic();
-    let documents = [doc! {"_id": 1, "text": "a"}, doc! {"_id": 2, "text": "b"}];
-    documents.iter().for_each(|document| index.upsert(document));
-    store.apply(&documents.iter().map(|document| upsert(document.clone())).collect::<Vec<_>>()).unwrap();
-    store.index = Some(index);
+    store.index = Some(indexed(&[doc! {"_id": 1, "text": "a"}, doc! {"_id": 2, "text": "b"}]));
+    store.position = Some(Position::Dropped);
     store.commit().unwrap();
     drop(store);
     spoil(&path.with_extension("segments"));
-    let mut loaded = Vec::new();
-    let (_, restored) = Durable::open(path, "index".to_owned(), dynamic(), |mut documents| loaded.append(&mut documents)).unwrap();
-    (restored, loaded)
+    Durable::open(path, "index".to_owned(), dynamic()).map(|(_, restored)| restored)
 }
 
 #[test]
-fn reopening_reads_the_saved_index_instead_of_the_documents_and_deletes_files_no_commit_names() {
+fn reopening_reads_the_saved_index_and_deletes_files_no_commit_names() {
     let scratch = scratch("saved");
     let directory = scratch.with_extension("segments");
     let crashed = |directory: &Path| {
         ["0123.segment.tmp", "4567.vectors"].iter().for_each(|name| std::fs::write(directory.join(name), b"x").unwrap());
     };
-    let (restored, loaded) = reopened_with_an_index(&scratch, crashed);
-    assert_eq!((restored.map(|index| index.num_docs()), loaded), (Some(2), vec![]));
+    let restored = reopened_with_an_index(&scratch, crashed).unwrap();
+    assert_eq!(restored.map(|index| index.num_docs()), Some(2));
     let left: Vec<String> = std::fs::read_dir(directory).unwrap().map(|file| file.unwrap().file_name().into_string().unwrap()).collect();
     assert!(
         left.iter().any(|name| name.ends_with(".segment"))
@@ -118,9 +117,10 @@ fn the_files_of_a_commit_are_synced_before_the_commit_names_them() {
         uncommitted: None,
         position: None,
         committed: None,
-        next_number: 0,
         files,
         index: Some(index),
+        empty: dynamic(),
+        on_saved: None,
     };
     crate::engine::SYNCED.with_borrow_mut(Vec::clear);
     durable.commit().unwrap();
@@ -132,15 +132,58 @@ fn the_files_of_a_commit_are_synced_before_the_commit_names_them() {
     assert!(written.iter().all(|file| place(file) < place(&directory)) && place(&directory) < committed, "{synced:?}");
 }
 
-/// Runs an ignored test of this module in a process of its own and gives what it printed.
-fn printed_by(test: &str) -> String {
-    let test = format!("replication::durable::tests::{test}");
-    let run =
-        std::process::Command::new(std::env::current_exe().unwrap()).args([&test, "--exact", "--ignored", "--nocapture"]).output().unwrap();
-    String::from_utf8_lossy(&run.stdout).into_owned()
+/// A commit after a page of vectors could not be read keeps the position but not the saved
+/// index, and fails, so that the restart refuses the store and the index is built again.
+#[test]
+fn a_commit_over_damaged_vectors_forgets_the_saved_index() {
+    let path = scratch("damaged-vectors");
+    let directory = path.with_extension("segments");
+    drop(std::fs::remove_dir_all(&directory));
+    let definition = doc! {"fields": [{"type": "vector", "path": "v", "numDimensions": 8, "similarity": "euclidean"}]};
+    let vectors = || {
+        let schema = crate::engine::vector::Schema::from(
+            &crate::definition::parse_stored(crate::definition::IndexKind::VectorSearch, &definition).unwrap(),
+        );
+        Engine::new("i", &definition).with_vectors(schema)
+    };
+    let documents: Vec<Document> =
+        (0..600).map(|id: i32| doc! {"_id": id, "v": (0..8).map(|place| f64::from(id * 8 + place)).collect::<Vec<_>>()}).collect();
+    let (mut store, _) = Durable::open(&path, "index".to_owned(), vectors()).unwrap();
+    let mut index = vectors();
+    let read = index.read(&documents.iter().collect::<Vec<_>>(), |_| ());
+    read.into_iter().for_each(|(analyzed, _)| index.append(analyzed));
+    store.index = Some(index.snapshot());
+    store.commit().unwrap();
+    index.vectors.offload(&store.files.disk());
+
+    // The first page of the chunk starts where its payload ends, which its trailer names.
+    let chunk = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "chunk"))
+        .unwrap();
+    let mut bytes = std::fs::read(&chunk).unwrap();
+    let trailer = bytes.len() - 12;
+    let payload_end = u64::from_le_bytes(bytes[trailer..trailer + 8].try_into().unwrap());
+    bytes[usize::try_from(payload_end).unwrap() + 1] ^= 1;
+    std::fs::write(&chunk, bytes).unwrap();
+    let query = crate::engine::vector::Vector::Float(vec![0.0; 8]);
+    let search = crate::engine::vector::Search { field: 0, vector: &query, candidates: None, limit: 5, filter: None, average: false };
+    assert!(index.nearest(&search).iter().all(|(_, doc)| index.id_of(*doc).and_then(Bson::as_i32).is_some_and(|id| id >= 128)));
+
+    store.position = Some(Position::Steady("movies".into(), doc! {"_data": "83"}));
+    store.index = Some(index);
+    let error = store.commit().unwrap_err();
+    assert!(format!("{error:#}").contains("damaged"), "{error:#}");
+    drop(store);
+    let refused = Durable::open(&path, "index".to_owned(), vectors()).err().unwrap();
+    assert_eq!(refused.to_string(), "the store names no saved index");
 }
 
-fn opened_with_damage(name: &str, damage: fn(&mut Vec<u8>)) {
+#[rstest::rstest]
+#[case::truncated(|bytes: &mut Vec<u8>| bytes.truncate(bytes.len() / 2))]
+#[case::checksum(|bytes: &mut Vec<u8>| bytes[20] ^= 1)]
+fn a_saved_index_that_cannot_be_read_is_refused(#[case] damage: fn(&mut Vec<u8>)) {
     let spoil = |directory: &Path| {
         for file in std::fs::read_dir(directory).unwrap() {
             let path = file.unwrap().path();
@@ -149,30 +192,7 @@ fn opened_with_damage(name: &str, damage: fn(&mut Vec<u8>)) {
             std::fs::write(path, bytes).unwrap();
         }
     };
-    let (restored, loaded) = reopened_with_an_index(&scratch(name), spoil);
-    println!("restored {} loaded {}", restored.is_some(), loaded.len());
-}
-
-#[test]
-#[ignore = "runs in a process of its own"]
-fn opens_with_a_truncated_file() {
-    opened_with_damage("truncated", |bytes| bytes.truncate(bytes.len() / 2));
-}
-
-#[test]
-#[ignore = "runs in a process of its own"]
-fn opens_with_a_bad_checksum() {
-    opened_with_damage("checksum", |bytes| bytes[20] ^= 1);
-}
-
-#[rstest::rstest]
-#[case("opens_with_a_truncated_file")]
-#[case("opens_with_a_bad_checksum")]
-fn a_damaged_saved_index_is_built_from_the_documents_with_one_warning(#[case] test: &str) {
-    let printed = printed_by(test);
-    assert!(printed.contains("restored false loaded 2"), "{printed}");
-    let warnings: Vec<&str> = printed.lines().filter(|line| line.contains(r#""s":"WARN""#)).collect();
-    assert!(warnings.len() == 1 && warnings.iter().all(|line| line.contains("The saved index cannot be read")), "{printed}");
+    assert!(reopened_with_an_index(&scratch("spoiled"), spoil).is_err());
 }
 
 /// A disk that can stop accepting writes.
@@ -220,9 +240,10 @@ fn store_on_a_full_disk() -> Store {
         uncommitted: None,
         position: None,
         committed: None,
-        next_number: 0,
         files,
         index: None,
+        empty: Engine::default(),
+        on_saved: None,
     };
     is_full.store(true, std::sync::atomic::Ordering::Relaxed);
     Store::start(|| Some(durable)).unwrap()
@@ -239,7 +260,8 @@ async fn commits_to_a_full_disk() {
 async fn writes_to_a_full_disk() {
     let store = store_on_a_full_disk();
     for id in 0..1000 {
-        store.apply(vec![upsert(doc! {"_id": id, "text": "x".repeat(10_000)})], Position::Dropped, None).await;
+        store.apply(Position::Dropped, Some(indexed(&[doc! {"_id": id, "text": "x".repeat(10_000)}])));
+        store.commit("failed to write the index store");
     }
     store.committed_position().await;
 }
@@ -251,21 +273,20 @@ fn a_store_that_cannot_be_written_ends_the_process(#[case] test: &str, #[case] r
     crate::log::tests::assert_crashes(&format!("replication::durable::tests::{test}"), reason);
 }
 
-async fn documents_of(path: &Path, identity: &str) -> Result<Vec<Document>> {
-    let loaded: Arc<std::sync::Mutex<Vec<Document>>> = Arc::default();
-    let into = loaded.clone();
-    Store::open(path, identity.to_owned(), Engine::default(), move |mut documents| into.lock().unwrap().append(&mut documents)).await?;
-    Ok(Arc::into_inner(loaded).unwrap().into_inner().unwrap())
+async fn ids_of(path: &Path, identity: &str) -> Result<Vec<Bson>> {
+    let (_, restored) = Store::open(path, identity.to_owned(), dynamic()).await?;
+    Ok(restored.as_ref().map(ids).unwrap_or_default())
 }
 
-/// The bytes of a store with some documents, and the documents.
-fn stored(path: &Path) -> (Vec<u8>, Vec<Document>) {
+/// The bytes of a store with the index of some documents, and their `_id`s.
+fn stored(path: &Path) -> (Vec<u8>, Vec<Bson>) {
     let documents: Vec<Document> = (0..2000).map(|id| doc! {"_id": id, "text": format!("text {id}").repeat(20)}).collect();
     let (mut store, _) = open(path);
-    store.apply(&documents.iter().cloned().map(upsert).collect::<Vec<_>>()).unwrap();
+    store.index = Some(indexed(&documents));
+    store.position = Some(Position::Dropped);
     store.commit().unwrap();
     drop(store);
-    (std::fs::read(path).unwrap(), documents)
+    (std::fs::read(path).unwrap(), (0..2000).map(Bson::Int32).collect())
 }
 
 #[tokio::test]
@@ -277,7 +298,7 @@ async fn a_damaged_store_is_refused_or_read_right() {
         let mut damaged = bytes.clone();
         damaged[place..].iter_mut().take(16).for_each(|byte| *byte ^= 0x55);
         std::fs::write(&path, damaged).unwrap();
-        match documents_of(&path, "index").await {
+        match ids_of(&path, "index").await {
             Ok(read) => assert_eq!(read, documents, "damaged at {place}"),
             Err(_) => refused += 1,
         }
@@ -286,24 +307,14 @@ async fn a_damaged_store_is_refused_or_read_right() {
 }
 
 #[tokio::test]
-async fn documents_that_the_index_cannot_take_in_are_no_damage() {
-    let path = scratch("unindexable");
-    let (_, documents) = stored(&path);
-    let error = Store::open(&path, "index".to_owned(), Engine::default(), |_| panic!("a bug")).await.err().unwrap();
-    assert_eq!(error.downcast_ref::<Unindexable>().unwrap().to_string(), "the stored documents cannot be indexed: a bug");
-    until_closed(&path).await;
-    assert_eq!(documents_of(&path, "index").await.unwrap(), documents);
-}
-
-#[tokio::test]
 async fn a_file_that_is_not_a_store_of_the_index_is_refused() {
     let path = scratch("foreign");
     let (bytes, documents) = stored(&path);
-    assert_eq!(documents_of(&path, "index").await.unwrap(), documents);
-    assert!(documents_of(&path, "another index").await.is_err());
+    assert_eq!(ids_of(&path, "index").await.unwrap(), documents);
+    assert!(ids_of(&path, "another index").await.is_err());
     for other in [&b"not a store"[..], &[0; 100_000], bytes.get(..bytes.len() / 2).unwrap()] {
         std::fs::write(&path, other).unwrap();
-        assert!(documents_of(&path, "index").await.is_err());
+        assert!(ids_of(&path, "index").await.is_err());
     }
 }
 
@@ -312,8 +323,8 @@ async fn a_store_of_an_older_layout_is_refused() {
     let path = scratch("layout");
     let database = Database::create(&path).unwrap();
     let transaction = database.begin_write().unwrap();
-    transaction.open_table(TableDefinition::<&[u8], &[u8]>::new("documents")).unwrap().insert(&b"id"[..], &b"document"[..]).unwrap();
+    transaction.open_table(TableDefinition::<u64, &[u8]>::new("documents")).unwrap().insert(0, &b"document"[..]).unwrap();
     transaction.commit().unwrap();
     drop(database);
-    assert!(documents_of(&path, "index").await.is_err());
+    assert!(ids_of(&path, "index").await.is_err());
 }

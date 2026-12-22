@@ -92,17 +92,24 @@ scenarios:
         client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {path: a, query: red}}, cursorOptions: {batchSize: 100}}}
         expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: double}}, {_id: 2, $searchScore: {$$type: double}}, {_id: 3, $searchScore: {$$type: double}}]}}}}}}
       timeoutMs: 30000
-  - mongod: {fault: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, times: always, delayMs: 120000}}
-  - mongod: {fault: {match: {command: aggregate, ns: test.movies, hint: {_id: 1}}, times: always, delayMs: 120000}}
+  # The second update drops the build of the first while its scan waits for this delay. Java waits
+  # up to a minute for that answer and then crashes (InitialSyncManager.java:79-89, fault 17 in
+  # docs/java-mongot-bugs.md), so the delay stays below a minute. Every build stays held until
+  # clearFaults all the same, because each new scan waits again.
+  - mongod: {fault: {match: {command: aggregate, ns: test.movies, hint: {$natural: 1}}, times: always, delayMs: 45000}}
+  - mongod: {fault: {match: {command: aggregate, ns: test.movies, hint: {_id: 1}}, times: always, delayMs: 45000}}
   - client: {method: manage, send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {updateSearchIndex: movies, name: default, definition: {mappings: {dynamic: false, fields: {b: {type: string}}}}}}}
     expect: {reply: {ok: 1}}
   - wait: {until: {mongod: {expectReceived: {match: {command: aggregate, ns: test.movies, hint: {$$any: true}}, count: {$$gte: 2}}}}, timeoutMs: 60000}
+  - mongod: {mark: beforeKill}
   - mongot: kill
   - wait:
       until:
         client: {stream: q, method: search, send: {search: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, query: {index: default, text: {path: a, query: red}}, cursorOptions: {batchSize: 100}}}
         expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: {$$unordered: [{_id: 1, $searchScore: {$$type: double}}, {_id: 2, $searchScore: {$$type: double}}, {_id: 3, $searchScore: {$$type: double}}]}}}}}}
       timeoutMs: 30000
+  # The build of the first update has sent its scan again.
+  - wait: {until: {mongod: {expectReceived: {since: beforeKill, match: {command: aggregate, ns: test.movies, hint: {$$any: true}}, count: {$$gte: 1}}}}, timeoutMs: 60000}
   - client: {method: manage, send: {manageSearchIndex: movies, $db: test, collectionUUID: {$uuid: "c0ffee00-0000-4000-8000-000000000001"}, userCommand: {updateSearchIndex: movies, name: default, definition: {mappings: {dynamic: false, fields: {c: {type: string}}}}}}}
     expect: {reply: {ok: 1}}
   - wait:

@@ -9,7 +9,7 @@ use bson::{Bson, Document, Timestamp};
 use sha2::{Digest, Sha256};
 use tokio::task::block_in_place;
 
-use super::durable::{Position, ScanPosition, Store, Unindexable, Write};
+use super::durable::{Position, ScanPosition, Store};
 use super::limits::Wait;
 use super::mongod::Failure;
 use super::{MANAGER, token_time};
@@ -71,7 +71,7 @@ pub trait Target: Send {
     fn rebuild(&mut self, reason: &str) -> impl Future<Output = Rebuild> + Send;
 }
 
-/// An index in memory with its documents in a store on disk.
+/// An index in memory, saved in a store on disk.
 pub struct IndexTarget {
     pub index: Arc<LiveIndex>,
     pub store: Store,
@@ -80,13 +80,13 @@ pub struct IndexTarget {
 }
 
 impl IndexTarget {
-    /// Opens the store at `path` and fills the index with its documents. A store that cannot be
-    /// read is deleted, and the index is built again from mongod. One that is in use is left alone,
-    /// and so is one whose documents break the index: they would break it again after every scan.
+    /// Opens the store at `path` and replaces the index by the saved one. A store that cannot be
+    /// read is deleted, and the index is built again from mongod, as the reference does with an
+    /// index directory it cannot read. One that is in use is left alone.
     pub async fn open(path: &Path, index: Arc<LiveIndex>, field_limit: Option<usize>) -> anyhow::Result<Self> {
         let store = match load(path, &index).await {
             Ok(store) => store,
-            Err(e) if e.is::<Unindexable>() || matches!(e.downcast_ref(), Some(redb::DatabaseError::DatabaseAlreadyOpen)) => return Err(e),
+            Err(e) if matches!(e.downcast_ref(), Some(redb::DatabaseError::DatabaseAlreadyOpen)) => return Err(e),
             Err(e) => {
                 crate::warn!(MANAGER, "The stored index cannot be read, building it again", "path" => path.display().to_string(), "error" => format!("{e:#}"));
                 std::fs::remove_file(path)?;
@@ -149,13 +149,12 @@ impl Target for IndexTarget {
         let (deletes, updates) = count(&self.index.engine, &changes, &position);
         let total = changes.len();
         let stop = Stop::new(self.index.retired.clone(), None);
-        let writes = block_in_place(|| stop::within(stop, || index(&self.index.engine, &changes, self.field_limit)));
+        let bytes = block_in_place(|| stop::within(stop, || index(&self.index.engine, &changes, self.field_limit)));
         // Nothing of a retired index is kept, and its task ends.
-        let writes = writes.map_err(|_retired| Failure::Dropped)??;
+        let bytes = whole(bytes.map_err(|_retired| Failure::Dropped)??);
         meters.deletes.add(whole(deletes));
         meters.updates.add(whole(updates));
         meters.inserts.add(whole(total - deletes - updates));
-        let bytes = whole(writes.iter().map(Write::bytes).sum());
         meters.bytes.add(bytes);
         // Java's refresh after a commit only shows a new reader when documents changed.
         if let Some(time) = record(&meters.progress, started, first.as_ref(), &position).filter(|_| total > 0) {
@@ -164,7 +163,7 @@ impl Target for IndexTarget {
         // Nothing else changes the documents of the index, so this is the index after the changes.
         let changed = self.index.engine.read().unwrap_or_else(PoisonError::into_inner).snapshot();
         self.index.clone().compact();
-        self.store.apply(writes, position, Some(changed)).await;
+        self.store.apply(position, Some(changed));
         Ok(bytes)
     }
 
@@ -184,7 +183,7 @@ impl Target for IndexTarget {
     }
 
     async fn commit(&mut self, position: Position) -> Result<(), Failure> {
-        self.store.apply(Vec::new(), position, None).await;
+        self.store.apply(position, None);
         drop(self.store.commit("failed to do first commit after initial sync"));
         Ok(())
     }
@@ -208,22 +207,18 @@ impl Target for IndexTarget {
     }
 }
 
-/// Opens the store at `path` and replaces the content of `index` by the saved index, or else by
-/// its documents, all at once.
+/// Opens the store at `path` and replaces the content of `index` by the saved index.
 async fn load(path: &Path, index: &Arc<LiveIndex>) -> anyhow::Result<Store> {
-    let loading = Arc::new(RwLock::new(index.empty_engine()));
-    let filled = loading.clone();
     // A changed view has the same version number but other documents.
     let identity = hex::encode(Sha256::digest(index.entry.definition.to_string()));
-    let opened = Store::open(path, identity, index.empty_engine(), move |documents| {
-        let documents: Vec<&Document> = documents.iter().collect();
-        let read = loading.read().unwrap_or_else(PoisonError::into_inner).read(&documents, |_| ());
-        engine::add(&loading, read.into_iter().map(|(analyzed, _)| analyzed).collect());
-        engine::compact_within(&loading, crate::memory::has_room);
+    let (store, restored) = Store::open(path, identity, index.empty_engine()).await?;
+    let live = Arc::downgrade(index);
+    store.on_saved(move |disk| {
+        if let Some(index) = live.upgrade() {
+            index.engine.write().unwrap_or_else(PoisonError::into_inner).vectors.offload(disk);
+        }
     });
-    let (store, restored) = opened.await?;
-    let filled = Arc::into_inner(filled).ok_or_else(|| anyhow::anyhow!("the store still loads documents"))?;
-    index.replace(restored.unwrap_or_else(|| filled.into_inner().unwrap_or_else(PoisonError::into_inner)));
+    index.replace(restored.unwrap_or_else(|| index.empty_engine()));
     index.clone().compact();
     Ok(store)
 }
@@ -268,8 +263,8 @@ fn whole(count: usize) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
 }
 
-/// Makes the changes searchable and returns them encoded for the store.
-fn index(engine: &RwLock<Engine>, changes: &[Change], field_limit: Option<usize>) -> Result<Vec<Write>, Failure> {
+/// Makes the changes searchable and gives their size in BSON, with the `_id` of each.
+fn index(engine: &RwLock<Engine>, changes: &[Change], field_limit: Option<usize>) -> Result<usize, Failure> {
     let (mut deleted, mut upserted): (Vec<&Bson>, Vec<&Document>) = (Vec::new(), Vec::new());
     for change in changes {
         match change {
@@ -280,25 +275,49 @@ fn index(engine: &RwLock<Engine>, changes: &[Change], field_limit: Option<usize>
     let reader = engine.read().unwrap_or_else(PoisonError::into_inner).snapshot();
     let encode = |document: &Document| {
         let fields = field_limit.map_or(0, |_| reader.indexed_fields(document));
-        Ok((fields, Write::upsert(document)?))
+        Ok((fields, id_bytes(document.get("_id").unwrap_or(&Bson::Null)) + document_bytes(document)?))
     };
     let mut segments: Vec<Analyzed> = Vec::new();
-    let mut writes: Vec<Write> = deleted.iter().map(|id| Write::delete(id)).collect();
+    let mut bytes: usize = deleted.iter().map(|id| id_bytes(id)).sum();
     for (segment, encoded) in reader.read(&upserted, encode) {
         // `AbstractDocumentWrapper.addIndexedVectorField`: once per document with a vector.
         INDEXES.vector_fields_indexed.add(whole(segment.with_vectors));
         segments.push(segment);
         for encoded in encoded {
-            let (fields, write) = encoded.map_err(|e: anyhow::Error| Failure::from(e))?;
+            let (fields, size) = encoded.map_err(|e: anyhow::Error| Failure::from(e))?;
             if let Some(limit) = field_limit.filter(|limit| fields > *limit) {
                 return Err(Failure::Exceeded(format!("Number of fields exceeded limit in a document: {fields} > {limit}")));
             }
-            writes.push(write);
+            bytes += size;
         }
     }
     engine::delete(engine, &deleted);
     engine::add(engine, segments);
-    Ok(writes)
+    Ok(bytes)
+}
+
+fn id_bytes(id: &Bson) -> usize {
+    engine::id_key(id).len()
+}
+
+/// The size of `document` in BSON, without writing it out.
+fn document_bytes(document: &Document) -> anyhow::Result<usize> {
+    let mut counted = Counted(0);
+    document.to_writer(&mut counted)?;
+    Ok(counted.0)
+}
+
+struct Counted(usize);
+
+impl std::io::Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -369,23 +388,16 @@ pub(super) mod tests {
         assert_eq!((titles(&restarted, "heat"), titles(&restarted, "ronin")), (vec![Bson::Int32(1), Bson::Int32(3)], vec![]));
     }
 
-    /// A restart reads more documents than one batch of the store holds, from the saved index or
-    /// from the stored documents, and a query sees none or all of them.
-    #[rstest::rstest]
-    #[case::saved("saved")]
-    #[case::rebuilt("rebuilt")]
+    /// A restart reads a large saved index, and a query sees none or all of it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_restart_serves_the_index_only_once_it_is_whole(#[case] from: &str) {
-        let path = crate::scratch::Scratch::new(&format!("target-whole-{from}"));
+    async fn a_restart_serves_the_index_only_once_it_is_whole() {
+        let path = crate::scratch::Scratch::new("target-whole");
         let mut target = IndexTarget::open(&path, index(), None).await.unwrap();
         let steady = Position::Steady("movies".into(), doc! {"_data": "82"});
         target.apply((0..20_000).map(|id| upsert(id, "heat")).collect(), steady).await.unwrap();
         target.store.commit("test").await.unwrap();
         drop(target);
         crate::replication::durable::until_closed(&path).await;
-        if from == "rebuilt" {
-            std::fs::remove_dir_all(path.with_extension("segments")).unwrap();
-        }
         let (restarted, opened) = (index(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let (watched, done) = (restarted.clone(), opened.clone());
         let watcher = std::thread::spawn(move || {
@@ -400,6 +412,51 @@ pub(super) mod tests {
         let seen = watcher.join().unwrap();
         assert!(seen.iter().all(|docs| [0, 20_000].contains(docs)), "{seen:?}");
         assert_eq!(target.index.engine.read().unwrap().num_docs(), 20_000);
+    }
+
+    /// A saved index whose files are damaged or gone is dropped with its store: the restart has
+    /// no position, so replication scans the collection again, and the index it builds then
+    /// answers as before.
+    #[rstest::rstest]
+    #[case::damaged("damaged")]
+    #[case::gone("gone")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_saved_index_that_cannot_be_read_is_built_again_from_the_collection(#[case] how: &str) {
+        let path = crate::scratch::Scratch::new(&format!("target-resync-{how}"));
+        let steady = Position::Steady("movies".into(), doc! {"_data": "82"});
+        let collection = || vec![upsert(1, "heat"), upsert(2, "ronin"), upsert(3, "heat")];
+        let mut target = IndexTarget::open(&path, index(), None).await.unwrap();
+        target.apply(collection(), steady.clone()).await.unwrap();
+        target.store.commit("test").await.unwrap();
+        drop(target);
+        crate::replication::durable::until_closed(&path).await;
+        let segments = path.with_extension("segments");
+        for file in std::fs::read_dir(&segments).unwrap() {
+            let file = file.unwrap().path();
+            if how == "gone" {
+                std::fs::remove_file(file).unwrap();
+            } else {
+                let mut bytes = std::fs::read(&file).unwrap();
+                let third = bytes.len() / 3;
+                bytes.iter_mut().skip(third).take(64).for_each(|byte| *byte ^= 0x55);
+                std::fs::write(file, bytes).unwrap();
+            }
+        }
+        let restarted = index();
+        let mut target = IndexTarget::open(&path, restarted.clone(), None).await.unwrap();
+        assert_eq!((target.position().await, restarted.engine.read().unwrap().num_docs()), (None, 0));
+        target
+            .apply(collection(), Position::InitialSync(Timestamp { time: 1, increment: 0 }, ScanPosition::Id(Bson::MinKey)))
+            .await
+            .unwrap();
+        target.commit(steady.clone()).await.unwrap();
+        target.store.commit("test").await.unwrap();
+        drop(target);
+        crate::replication::durable::until_closed(&path).await;
+        let restarted = index();
+        let target = IndexTarget::open(&path, restarted.clone(), None).await.unwrap();
+        assert_eq!(target.position().await, Some(steady));
+        assert_eq!((titles(&restarted, "heat"), titles(&restarted, "ronin")), (vec![Bson::Int32(1), Bson::Int32(3)], vec![Bson::Int32(2)]));
     }
 
     /// What a crash can leave of a store that was being created, and a file of something else.

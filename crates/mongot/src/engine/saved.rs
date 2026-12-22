@@ -26,7 +26,7 @@ use super::window::bit_set;
 use super::{DocId, Engine, Segment};
 
 /// The version of the files. A file of another one is not read, and the index is built again.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 /// The magic number and the format.
 const HEADER: u64 = 12;
 /// Where the payload ends, and the checksum.
@@ -103,7 +103,7 @@ impl Files {
                 Some(file) => file.clone(),
                 None => {
                     let segment = &part.segment;
-                    let file = write(&self.directory, Kind::Segment, &(&**segment, segment.sources.starts()), |out| {
+                    let (file, _) = write(&self.directory, Kind::Segment, &(&**segment, segment.sources.starts()), |out| {
                         segment.sources.write_to(out)
                     })?;
                     self.segments.insert(part.key, file.clone());
@@ -121,7 +121,7 @@ impl Files {
                 vectors.save_values(&mut writer)?;
                 let places = writer.places;
                 self.chains.retain(|place, _| places.contains(place));
-                let file = write(&self.directory, Kind::Vectors, &vectors.skeleton(), |_| Ok(()))?;
+                let (file, _) = write(&self.directory, Kind::Vectors, &vectors.skeleton(), |_| Ok(()))?;
                 self.vectors = Some((vectors.version(), file.clone()));
                 written = true;
                 Some(file)
@@ -130,7 +130,11 @@ impl Files {
         if written {
             sync(&File::open(&self.directory)?, &self.directory)?;
         }
-        let chunks = self.chains.iter().map(|(place, chain)| (*place, chain.files.clone())).collect();
+        let chunks = self
+            .chains
+            .iter()
+            .map(|(place, chain)| (*place, chain.files.iter().map(|link| (link.name.clone(), link.end)).collect()))
+            .collect();
         Ok(Saved { parts, next_serial: engine.next_serial, vectors, chunks })
     }
 
@@ -160,6 +164,22 @@ impl Files {
         Ok(Engine { parts, vectors, next_serial: saved.next_serial, ..empty })
     }
 
+    /// Where the vectors of the last save are in files.
+    pub fn disk(&self) -> super::vector::Disk {
+        chunks::disk(self)
+    }
+
+    /// Whether the files hold vectors that could not be read, or `error` is of such vectors.
+    pub fn is_damaged(&self, error: Option<&anyhow::Error>) -> bool {
+        let of_damage = |error: &anyhow::Error| {
+            error.chain().any(|cause| {
+                let inner = cause.downcast_ref::<io::Error>().and_then(io::Error::get_ref);
+                cause.is::<super::vector::Damaged>() || inner.is_some_and(|inner| inner.is::<super::vector::Damaged>())
+            })
+        };
+        chunks::is_damaged(self) || error.is_some_and(of_damage)
+    }
+
     /// Deletes every file that `kept` does not name: those of merged segments, of earlier
     /// vectors, and those that a crash left.
     pub fn sweep(&mut self, kept: Option<&Saved>) {
@@ -183,7 +203,10 @@ impl Files {
         let mut payload = vec![0; usize::try_from(payload_end - HEADER)?];
         file.read_exact_at(&mut payload, HEADER)?;
         let (mut segment, starts): (Segment, Vec<u64>) = postcard::from_bytes(&payload)?;
-        ensure!(starts.last().copied().unwrap_or_default() == body - payload_end, "the sources do not fit the file");
+        ensure!(
+            Sources::written_bytes(starts.last().copied().unwrap_or_default()) == body - payload_end,
+            "the sources do not fit the file"
+        );
         ensure!(starts.len() == segment.len() + 1, "the sources do not fit the documents");
         segment.sources = Sources::in_file(file, payload_end, starts);
         Ok(segment)
@@ -192,7 +215,12 @@ impl Files {
 
 /// The payload of a file of `kind` without a body.
 fn read<T: serde::de::DeserializeOwned>(path: &Path, kind: Kind) -> Result<T> {
-    let (mut file, payload_end, _) = open(path, kind)?;
+    let (file, payload_end, _) = open(path, kind)?;
+    read_payload(&file, payload_end)
+}
+
+/// The payload of an open file, which ends at `payload_end`.
+fn read_payload<T: serde::de::DeserializeOwned>(mut file: &File, payload_end: u64) -> Result<T> {
     file.seek(SeekFrom::Start(HEADER))?;
     let mut scratch = vec![0; CHUNK];
     let (payload, _) = postcard::from_io((BufReader::new(file.take(payload_end - HEADER)), &mut scratch))?;
@@ -208,6 +236,13 @@ impl Kind {
         }
     }
 
+    /// Whether the checksum at the end covers the body. The checksum covers only the payload when
+    /// the body is in pages that have their own, which are checked when they are read: then opening
+    /// the file does not read all of it.
+    fn sums_body(self) -> bool {
+        matches!(self, Self::Vectors)
+    }
+
     fn extension(self) -> &'static str {
         match self {
             Self::Segment => "segment",
@@ -217,8 +252,14 @@ impl Kind {
     }
 }
 
-/// Writes a file of `kind` with `payload`, and after it what `blob` writes. Gives its name.
-fn write(directory: &Path, kind: Kind, payload: &impl Serialize, blob: impl FnOnce(&mut Checked) -> io::Result<()>) -> Result<String> {
+/// Writes a file of `kind` with `payload`, and after it what `blob` writes. Gives its name and
+/// where the payload ends.
+fn write(
+    directory: &Path,
+    kind: Kind,
+    payload: &impl Serialize,
+    blob: impl FnOnce(&mut Checked) -> io::Result<()>,
+) -> Result<(String, u64)> {
     let name = format!("{:016x}.{}", rand::random::<u64>(), kind.extension());
     let temporary = directory.join(format!("{name}.tmp"));
     let mut out = Checked {
@@ -229,15 +270,18 @@ fn write(directory: &Path, kind: Kind, payload: &impl Serialize, blob: impl FnOn
     out.write_all(&kind.magic())?;
     out.write_all(&FORMAT.to_le_bytes())?;
     postcard::to_io(payload, &mut out)?;
-    let payload_end = out.written;
+    let (payload_end, payload_sum) = (out.written, out.sum.clone());
     blob(&mut out)?;
-    let Checked { mut inner, sum, .. } = out;
+    let Checked { mut inner, mut sum, .. } = out;
+    if !kind.sums_body() {
+        sum = payload_sum;
+    }
     inner.write_all(&payload_end.to_le_bytes())?;
     inner.write_all(&sum.finalize().to_le_bytes())?;
     let path = directory.join(&name);
     sync(&inner.into_inner().map_err(io::IntoInnerError::into_error)?, &path)?;
     std::fs::rename(&temporary, path)?;
-    Ok(name)
+    Ok((name, payload_end))
 }
 
 /// Makes what was written to `path` survive a crash.
@@ -270,7 +314,8 @@ fn open(path: &Path, kind: Kind) -> Result<(File, u64, u64)> {
     let (mut payload_end, mut sum) = ([0; 8], [0; 4]);
     file.read_exact_at(&mut payload_end, body)?;
     file.read_exact_at(&mut sum, body + 8)?;
-    ensure!(checksum(&file, body)? == u32::from_le_bytes(sum), "the checksum does not match");
+    let summed = u64::from_le_bytes(payload_end).min(body);
+    ensure!(checksum(&file, if kind.sums_body() { body } else { summed })? == u32::from_le_bytes(sum), "the checksum does not match");
     let (mut magic, mut format) = ([0; 8], [0; 4]);
     file.read_exact_at(&mut magic, 0)?;
     file.read_exact_at(&mut format, 8)?;
@@ -336,24 +381,6 @@ pub mod values {
             let document: Document = bson::deserialize_from_slice(&bytes).map_err(serde::de::Error::custom)?;
             document.get("").cloned().ok_or_else(|| serde::de::Error::custom("an _id without its value"))
         };
-        let encoded = Vec::<Option<Vec<u8>>>::deserialize(deserializer)?;
-        encoded.into_iter().map(|bytes| bytes.map(decode).transpose()).collect()
-    }
-}
-
-/// The stored source of a segment, each document encoded as BSON.
-pub mod documents {
-    use super::*;
-
-    pub fn serialize<S: serde::Serializer>(documents: &[Option<Document>], serializer: S) -> Result<S::Ok, S::Error> {
-        let encode = |document: &Document| bson::serialize_to_vec(document).map_err(serde::ser::Error::custom);
-        let encoded: Vec<Option<Vec<u8>>> =
-            documents.iter().map(|document| document.as_ref().map(encode).transpose()).collect::<Result<_, _>>()?;
-        encoded.serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Option<Document>>, D::Error> {
-        let decode = |bytes: Vec<u8>| bson::deserialize_from_slice(&bytes).map_err(serde::de::Error::custom);
         let encoded = Vec::<Option<Vec<u8>>>::deserialize(deserializer)?;
         encoded.into_iter().map(|bytes| bytes.map(decode).transpose()).collect()
     }

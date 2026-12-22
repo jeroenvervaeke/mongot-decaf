@@ -37,7 +37,8 @@ pub struct Segment {
     #[serde(serialize_with = "super::saved::sorted")]
     pub fields: HashMap<FieldName, Field>,
     pub typed: typed::Columns,
-    /// The documents as they came in; empty for a vector index, which keeps its own.
+    /// The documents as they came in. For a vector index, what `returnStoredSource` returns of
+    /// each, if it stores source.
     #[serde(skip)]
     pub sources: Sources,
     /// The number of every document version in the life of the index.
@@ -45,9 +46,6 @@ pub struct Segment {
     pub serials: Vec<Serial>,
     /// The documents by serial number, when those do not ascend.
     by_serial: Vec<DocId>,
-    /// What `returnStoredSource` returns of every document; empty without stored source.
-    #[serde(with = "super::saved::documents")]
-    pub stored: Vec<Option<Document>>,
 }
 
 /// An element of an array that is indexed as a document of its own (`embeddedDocuments`).

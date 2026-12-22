@@ -89,6 +89,9 @@ const RESYNC_NOTES: [(i32, &str, &str, Tags, Option<&str>); 9] = [
 
 /// `ReplicationOptimeUpdater.DEFAULT_UPDATE_INTERVAL`.
 const OPTIME_PERIOD: Duration = Duration::from_secs(10);
+/// How soon after a commit another one runs while indexing pauses for memory: a commit moves the
+/// vectors that it saves out of memory, to the files it writes them to.
+const PAUSED_COMMIT_GAP: Duration = Duration::from_secs(10);
 
 /// What every replicated index shares, or every replicated view.
 pub struct Replicator {
@@ -178,8 +181,14 @@ impl Replicator {
         };
         tokio::join!(replication, synonyms, async {
             // `PeriodicIndexCommitter`. A graceful stop does not commit.
+            let (interval, mut last) = (self.settings.commit_interval, Instant::now());
             loop {
-                tokio::time::sleep(self.settings.commit_interval).await;
+                tokio::time::sleep(interval.min(Duration::from_secs(1))).await;
+                let is_due = last.elapsed() >= interval || (crate::memory::paused() && last.elapsed() >= PAUSED_COMMIT_GAP);
+                if !is_due {
+                    continue;
+                }
+                last = Instant::now();
                 if matches!(index.status(), Status::InitialSync | Status::Steady | Status::RecoveringNonTransient) {
                     store.commit("Unexpected Exception: Failed to commit index").await.ok();
                 }

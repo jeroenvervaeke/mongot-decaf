@@ -7,9 +7,11 @@ use serde::{Deserialize, Serialize};
 use rayon::prelude::*;
 
 use super::blocks::Blocks;
+pub use super::element::Element;
 use super::graph::{Accept, Graph, Near, Nearest, Precision, Row, is_blurred};
 use super::kernels;
 use super::schema::Field;
+use super::stored::Vectors;
 use crate::definition::VectorSimilarity;
 use crate::engine::load;
 
@@ -33,72 +35,10 @@ const REMOVABLE: usize = 1_000;
 /// The least rows that are worth a thread of their own.
 const SCAN: usize = 2_048;
 
-/// An element of a vector.
-pub trait Element: Copy + Send + Sync {
-    /// How near two vectors are, for vectors of unit length where that matters: a number that
-    /// orders as the similarity does.
-    fn near(similarity: VectorSimilarity, a: &[Self], b: &[Self]) -> f32;
-
-    /// The squared length of a vector, 1 where the similarity does not need it.
-    fn norm(_vector: &[Self]) -> f32 {
-        1.0
-    }
-
-    /// A vector in a quarter of the memory, and what its elements are multiplied by to get about
-    /// the original. `None` for elements that are small already.
-    fn coarse(_vector: &[Self]) -> Option<(Vec<i8>, f32)> {
-        None
-    }
-}
-
-impl Element for f32 {
-    #[inline]
-    fn near(similarity: VectorSimilarity, a: &[Self], b: &[Self]) -> f32 {
-        match similarity {
-            VectorSimilarity::Euclidean => -kernels::simd::square_distance(a, b),
-            VectorSimilarity::DotProduct | VectorSimilarity::Cosine => kernels::simd::dot(a, b),
-        }
-    }
-
-    fn norm(vector: &[Self]) -> f32 {
-        kernels::simd::cosine_dot(vector, vector)
-    }
-
-    #[expect(clippy::cast_possible_truncation, clippy::as_conversions, reason = "the values are rounded to -127 to 127")]
-    fn coarse(vector: &[Self]) -> Option<(Vec<i8>, f32)> {
-        let largest = vector.iter().fold(f32::MIN_POSITIVE, |largest, value| largest.max(value.abs()));
-        let scale = largest / 127.0;
-        Some((vector.iter().map(|value| (value / scale).round() as i8).collect(), scale))
-    }
-}
-
-#[expect(clippy::cast_precision_loss, clippy::as_conversions, reason = "only the order of the numbers counts")]
-impl Element for i8 {
-    #[inline]
-    fn near(similarity: VectorSimilarity, a: &[Self], b: &[Self]) -> f32 {
-        match similarity {
-            VectorSimilarity::Euclidean => -kernels::simd::square_distance_i8(a, b) as f32,
-            VectorSimilarity::DotProduct | VectorSimilarity::Cosine => kernels::simd::dot_i8(a, b) as f32,
-        }
-    }
-
-    fn norm(vector: &[Self]) -> f32 {
-        kernels::simd::dot_i8(vector, vector) as f32
-    }
-}
-
-/// Packed bits.
-#[expect(clippy::cast_precision_loss, clippy::as_conversions, reason = "a vector has fewer than 2^24 bits")]
-impl Element for u8 {
-    #[inline]
-    fn near(_: VectorSimilarity, a: &[Self], b: &[Self]) -> f32 {
-        -(kernels::simd::hamming(a, b) as f32)
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(bound(serialize = "T: Element + Serialize", deserialize = "T: Element + Deserialize<'de>"))]
 pub struct Rows<T> {
-    pub data: Blocks<T>,
+    pub data: Vectors<T>,
     /// The squared length of every vector.
     pub norms: Blocks<f32>,
     /// The coarse form of every vector with its scale. Candidates are found with it, because most
@@ -136,7 +76,7 @@ impl<T: Element> Rows<T> {
             scales: Blocks::new(usize::from(is_coarse)),
             codes: Blocks::new(codes),
             corrections: Blocks::new(codes.min(1)),
-            data: Blocks::new(width),
+            data: Vectors::new(width),
             norms: Blocks::new(1),
             serials: Blocks::new(1),
             dead: Arc::default(),
@@ -172,7 +112,7 @@ impl<T: Element> Rows<T> {
         if self.len().is_multiple_of(64) {
             Arc::make_mut(&mut self.dead).push(0);
         }
-        self.data.push(others.data.row(row));
+        self.data.push(&others.data.row_to_copy(row));
         self.norms.push(others.norms.row(row));
         self.coarse.push(others.coarse.row(row));
         self.scales.push(others.scales.row(row));
@@ -231,7 +171,7 @@ impl<T: Element> Rows<T> {
     #[inline]
     fn between(&self, similarity: VectorSimilarity, a: usize, b: usize, precision: Precision) -> f32 {
         let scale = self.scales.get(a).copied().unwrap_or_default();
-        self.near(similarity, self.data.row(a), (self.coarse.row(a), scale), self.norm(a), b, precision)
+        self.near(similarity, &self.data.row(a), (self.coarse.row(a), scale), self.norm(a), b, precision)
     }
 
     /// How near a vector is to a row: by the coarse form of both, if that is enough and the rows
@@ -248,7 +188,7 @@ impl<T: Element> Rows<T> {
         precision: Precision,
     ) -> f32 {
         let Some(own) = self.scales.get(row).filter(|_| precision == Precision::Coarse) else {
-            let near = T::near(similarity, vector, self.data.row(row));
+            let near = T::near(similarity, vector, &self.data.row(row));
             return if similarity == VectorSimilarity::Cosine { near / (norm * self.norm(row)).sqrt() } else { near };
         };
         let dot = kernels::simd::dot_i8(coarse, self.coarse.row(row)) as f32 * scale * own;

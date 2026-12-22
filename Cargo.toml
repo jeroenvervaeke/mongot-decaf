@@ -32,3 +32,9 @@ rstest = "0.26"
 # scripts/driver.sh puts the patched driver there; see patches/README.md.
 [patch.crates-io]
 mongodb = { path = "target/driver/mongodb" }
+
+# One codegen unit and fat LTO let LLVM inline across crates and modules: 7-45 % more queries per
+# second on most classes. Panics stay unwinding: `panics.rs` catches the panic of one request.
+[profile.release]
+lto = "fat"
+codegen-units = 1

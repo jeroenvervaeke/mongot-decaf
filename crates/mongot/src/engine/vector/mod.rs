@@ -7,12 +7,14 @@
 
 mod blocks;
 mod column;
+mod element;
 mod graph;
 pub mod kernels;
 mod quantize;
 mod rows;
 mod saved;
 mod schema;
+mod stored;
 mod value;
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -28,8 +30,9 @@ use super::{DocId, Engine, Query};
 use blocks::{BLOCK, Blocks};
 use column::{Added, Change, Column};
 pub use rows::Serial;
-pub use saved::{ChunkReader, ChunkWriter, Place};
+pub use saved::{Chunk, ChunkReader, ChunkWriter, Disk, Place};
 pub use schema::{Field, Schema};
+pub use stored::{ChunkFile, Damaged};
 pub use value::Vector;
 
 /// A score with the document it belongs to.
@@ -277,9 +280,9 @@ impl Engine {
     }
 
     /// The part of a document that `returnStoredSource` returns.
-    pub fn stored(&self, doc: DocId) -> Option<&Document> {
+    pub fn stored(&self, doc: DocId) -> Option<Document> {
         let (part, own) = self.part(doc)?;
-        part.segment.stored.get(at(own))?.as_ref()
+        part.segment.sources.document(own)
     }
 
     /// The serial of the root of every live document, embedded ones included.

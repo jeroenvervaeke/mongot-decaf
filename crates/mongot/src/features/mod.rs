@@ -200,16 +200,25 @@ fn built(operator: Option<&dyn Operator>, engine: &Engine, root: Option<&str>) -
 
 impl Count {
     /// The count that a reply shows. `lowerBound` stops counting beyond the threshold, or beyond
-    /// the first batch if that is larger (`TopScoreDocCollectorManager`), but not with facets,
-    /// which read every match.
-    fn shown(&self, total: usize, batch: usize, has_facets: bool) -> i64 {
+    /// the first batch if that is larger (`TopScoreDocCollectorManager`), unless `counts_all`.
+    fn shown(&self, total: usize, batch: usize, counts_all: bool) -> i64 {
         let threshold = usize::try_from(self.threshold).unwrap_or(usize::MAX).max(batch).saturating_add(1);
-        let exact = self.kind == CountKind::Total || has_facets;
+        let exact = self.kind == CountKind::Total || counts_all;
         i64::try_from(if exact { total } else { total.min(threshold) }).unwrap_or(i64::MAX)
     }
 }
 
 impl SearchQuery {
+    /// Whether `lowerBound` counts every match. Facets read every match. A sort on the score
+    /// does too wherever Java 1.80.0 gives the same count on every build: led by the ascending
+    /// score, nothing skips documents (`RelevanceComparator` has no competitive iterator and
+    /// `TopFieldCollector.java:340-351` sets no minimum score), and on 3000 documents any sort with
+    /// the score counted every match. On more documents Java skips some under the descending score
+    /// or a field before the score, and how many changes from build to build.
+    fn counts_all(&self) -> bool {
+        self.facets.is_some() || self.sort.as_ref().is_some_and(Sort::uses_score)
+    }
+
     /// Checks that the options and the operator go together, which needs no index. `omit_rows` is
     /// whether the client only wants the metadata.
     pub fn validate(&self, omit_rows: bool) -> Result<(), String> {

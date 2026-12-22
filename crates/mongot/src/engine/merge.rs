@@ -119,8 +119,7 @@ impl Merge {
             if let Some(Part { segment: source, .. }) = sources.get(*index) {
                 segment.ids.push(source.ids.get(at(*doc)).cloned().flatten());
                 segment.serials.extend(source.serials.get(at(*doc)));
-                segment.stored.extend(source.stored.get(at(*doc)).cloned());
-                segment.sources.push(&source.sources.bytes(*doc).unwrap_or_default());
+                segment.sources.push(&source.sources.bytes_to_copy(*doc).unwrap_or_default());
             }
         }
         let number = |source: usize, doc: DocId| numbers.get(source).and_then(|numbers| *numbers.get(at(doc))?);

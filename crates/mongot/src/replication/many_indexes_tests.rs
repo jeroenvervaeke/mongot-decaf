@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,10 @@ struct FakeMongod {
     reads: Mutex<HashMap<i64, usize>>,
     /// The `batchSize` of the last `getMore`, -1 without one.
     batch_size: AtomicI64,
+    /// Collection scans get no answer while this is on.
+    holds_scans: AtomicBool,
+    /// Collection scans that wait for an answer.
+    held_scans: AtomicUsize,
 }
 
 impl fake_mongod::Answer for FakeMongod {
@@ -41,6 +45,14 @@ impl fake_mongod::Answer for FakeMongod {
             "isMaster" | "hello" => hello(address),
             "listCollections" => cursor(0, vec![doc! {"name": "c", "type": "collection"}]),
             "replSetGetStatus" => doc! {"optimes": {"readConcernMajorityOpTime": {"ts": NOW}}},
+            "aggregate" if command.contains_key("hint") => {
+                self.held_scans.fetch_add(1, Ordering::Relaxed);
+                while self.holds_scans.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                self.held_scans.fetch_sub(1, Ordering::Relaxed);
+                cursor(0, Vec::new())
+            }
             "aggregate" => {
                 let first = command.get_array("pipeline").unwrap()[0].as_document().unwrap();
                 let is_stream = first.contains_key("$changeStream");
@@ -131,18 +143,20 @@ impl Running {
 
     async fn counting(count: usize, settings: Settings, [sync, streams]: [usize; 2], is_shared: bool, counts: Counts) -> Self {
         let (mongod, counts) = (Arc::new(FakeMongod::default()), Arc::new(counts));
-        let address = fake_mongod::start(mongod.clone()).await;
-        let client = |connections| fake_mongod::client(address, connections);
-        let sync = client(sync);
-        let member = Member::new(address.ip().to_string(), sync.clone(), Mongod::new(if is_shared { sync } else { client(streams) }));
-        let replicator = Arc::new(Replicator::new(SyncSource::fixed(member), settings, Path::new("/nonexistent")));
+        let replicator = replicator(&mongod, settings, [sync, streams], is_shared).await;
+        let running = Self { mongod, counts, replicator };
         for _ in 0..count {
-            let key = IndexKey { collection_uuid: bson::Uuid::new(), index_name: "default".into() };
-            let definition = doc! {"database": "test"};
-            let entry = CatalogEntry { key, index_id: ObjectId::new(), schema_version: 1, definition, customer_definition: None };
-            tokio::spawn(replicator.clone().run_in_id_order(Source::new(&entry, &[]), Counting(counts.clone())));
+            drop(running.index());
         }
-        Self { mongod, counts, replicator }
+        running
+    }
+
+    /// Starts replicating one more index.
+    fn index(&self) -> tokio::task::JoinHandle<()> {
+        let key = IndexKey { collection_uuid: bson::Uuid::new(), index_name: "default".into() };
+        let definition = doc! {"database": "test"};
+        let entry = CatalogEntry { key, index_id: ObjectId::new(), schema_version: 1, definition, customer_definition: None };
+        tokio::spawn(self.replicator.clone().run_in_id_order(Source::new(&entry, &[]), Counting(self.counts.clone())))
     }
 
     fn steady(&self) -> usize {
@@ -167,6 +181,16 @@ impl Running {
         }
         true
     }
+}
+
+/// A replicator that reads from `mongod`, with `connections` for initial syncs and for change
+/// streams, or one pool for both.
+async fn replicator(mongod: &Arc<FakeMongod>, settings: Settings, [sync, streams]: [usize; 2], is_shared: bool) -> Arc<Replicator> {
+    let address = fake_mongod::start(mongod.clone()).await;
+    let client = |connections| fake_mongod::client(address, connections);
+    let sync = client(sync);
+    let member = Member::new(address.ip().to_string(), sync.clone(), Mongod::new(if is_shared { sync } else { client(streams) }));
+    Arc::new(Replicator::new(SyncSource::fixed(member), settings, Path::new("/nonexistent")))
 }
 
 fn limits(initial_syncs: usize, change_streams: usize) -> Settings {
@@ -304,4 +328,22 @@ async fn get_mores_ask_for_the_batch_size_of_the_config(#[case] size: Option<i32
     let running = Running::start(1, settings, [4, 1], false).await;
     assert!(running.until(LIMIT, |running| running.mongod.reads.lock().unwrap().values().sum::<usize>() >= 2).await);
     assert_eq!(running.mongod.batch_size.load(Ordering::Relaxed), expected);
+}
+
+/// An update drops a build whose collection scan waits for mongod by aborting its task
+/// (`Generation::drop`). Java signals the scan and waits for that answer, and crashes after a
+/// minute (`InitialSyncManager.awaitShutdown`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_dropped_while_its_scan_waits_for_mongod_ends_at_once_and_frees_its_turn() {
+    let running = Running::start(0, limits(1, 1), [4, 1], false).await;
+    running.mongod.holds_scans.store(true, Ordering::Relaxed);
+    let dropped = running.index();
+    assert!(running.until(LIMIT, |running| running.mongod.held_scans.load(Ordering::Relaxed) == 1).await);
+    dropped.abort();
+    assert!(tokio::time::timeout(Duration::from_secs(1), dropped).await.is_ok_and(|ended| ended.is_err_and(|e| e.is_cancelled())));
+    // The only initial sync turn is free again, while the dropped scan still has no answer.
+    drop(running.index());
+    assert!(running.until(Duration::from_secs(5), |running| running.mongod.held_scans.load(Ordering::Relaxed) == 2).await);
+    running.mongod.holds_scans.store(false, Ordering::Relaxed);
+    assert!(running.until(LIMIT, |running| running.steady() == 1).await);
 }

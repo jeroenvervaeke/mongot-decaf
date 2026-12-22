@@ -54,6 +54,16 @@ pub fn store_cache_bytes() -> usize {
     bytes
 }
 
+/// The cache of pages of vectors read from files, which every index shares: a 16th of the
+/// limit, from 16 to 256 MB.
+pub fn page_cache_bytes() -> usize {
+    let bytes = (limit() / 16.0).clamp(16.0 * MEGABYTE, 256.0 * MEGABYTE);
+    // In range by the clamp.
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::as_conversions, reason = "clamped above")]
+    let bytes = bytes as usize;
+    bytes
+}
+
 /// Waits until indexing may go on. `index_id` is logged once when it has to wait.
 pub async fn wait_until_open(index_id: &str) {
     if !paused() {

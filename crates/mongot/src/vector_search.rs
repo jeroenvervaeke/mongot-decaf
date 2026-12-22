@@ -215,7 +215,7 @@ fn search(app: &App, index: &LiveIndex, envelope: &Envelope, query: &VectorQuery
         let result = |(score, doc): &Hit| {
             let mut result = doc! {"_id": engine.id_of(*doc)?.clone(), "$vectorSearchScore": f64::from(*score)};
             if query.criteria.return_stored_source {
-                result.insert("storedSource", engine.stored(*doc)?.clone());
+                result.insert("storedSource", engine.stored(*doc)?);
             }
             Some(result)
         };

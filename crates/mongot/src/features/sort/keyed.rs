@@ -5,7 +5,7 @@
 use std::collections::BinaryHeap;
 
 use super::{Cell, Hit, Key, NoData, Sort, Source};
-use crate::engine::{DocId, Matches, double_key};
+use crate::engine::{DocId, Engine, Found, Matches, double_key};
 
 /// The no-data ends of the order, around every number.
 const LOWEST: u128 = 0;
@@ -26,30 +26,75 @@ impl Sort {
             return None;
         };
         let flip = key.ascending == reversed;
-        let mut rows = match key.walk(source, matches, flip, limit) {
+        let row_of = |doc: DocId| matches.binary_search_by_key(&doc, |(doc, _)| *doc).ok();
+        let rows = match key.walk(source, row_of, matches.len() / WALK, flip, limit) {
             Some(rows) => rows,
             None => {
                 let rank = key.rank(source)?;
                 lowest(matches.iter().map(|(doc, score)| rank(*doc, *score)).map(|rank| if flip { !rank } else { rank }).zip(0..), limit)
             }
         };
+        key.hits(source, rows, |row| matches.get(row).copied(), keep, limit)
+    }
+
+    /// [`Sort::first`] of matches without scores, each hit with a score of 0. A walk in the order
+    /// of the values finds the first hits of many matches; otherwise every match is read.
+    pub fn first_found(
+        &self,
+        engine: &Engine,
+        root: Option<&str>,
+        found: &Found,
+        reversed: bool,
+        keep: impl Fn(DocId, &[Cell<'_>]) -> bool,
+        limit: usize,
+    ) -> Result<Vec<Hit>, String> {
+        if found.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sources: Vec<Source> = self.keys.iter().map(|key| key.source(engine, root, self.version)).collect::<Result<_, _>>()?;
+        if let ([key], [source]) = (self.keys.as_slice(), sources.as_slice()) {
+            let flip = key.ascending == reversed;
+            let row_of = |doc: DocId| found.contains(doc).then(|| usize::try_from(doc).ok()).flatten();
+            let walked = key.walk(source, row_of, found.len() / FOUND_WALK, flip, limit);
+            let hits = walked.and_then(|rows| key.hits(source, rows, |row| Some((DocId::try_from(row).ok()?, 0.0)), &keep, limit));
+            if let Some(hits) = hits {
+                return Ok(hits);
+            }
+        }
+        let matches: Matches = found.docs().map(|doc| (doc, 0.0)).collect();
+        self.first(engine, root, &matches, reversed, keep, limit)
+    }
+}
+
+impl Key {
+    /// The first `limit` rows as hits, or `None` when `keep` drops one of them.
+    fn hits(
+        &self,
+        source: &Source<'_>,
+        mut rows: Vec<(u128, usize)>,
+        get: impl Fn(usize) -> Option<(DocId, f32)>,
+        keep: &impl Fn(DocId, &[Cell<'_>]) -> bool,
+        limit: usize,
+    ) -> Option<Vec<Hit>> {
         if limit < rows.len() {
             rows.select_nth_unstable(limit);
             rows.truncate(limit);
         }
         rows.sort_unstable();
         let hit = |(_, row): (u128, usize)| {
-            let (doc, score) = *matches.get(row)?;
-            let cells = [key.cell(source, doc, score)];
+            let (doc, score) = get(row)?;
+            let cells = [self.cell(source, doc, score)];
             keep(doc, &cells).then(|| Hit { doc, score, sort_values: cells.iter().map(bson::Bson::from).collect() })
         };
         rows.into_iter().map(hit).collect()
     }
 }
 
-/// A walk in the order of the values reads at most one in this many matches; a sort of fewer
-/// matches reads each of them.
+/// A walk in the order of the values reads at most one in this many matches, which it looks up
+/// among the matches; a sort of fewer matches reads each of them.
 const WALK: usize = 16;
+/// The same for matches in bit sets, in which a look up costs what reading a match costs.
+const FOUND_WALK: usize = 2;
 
 /// Up to this many first hits are kept in a heap while the matches are read.
 const HEAP: usize = 1024;
@@ -81,12 +126,19 @@ impl Key {
     /// of the sort (descending if `flip`), as Lucene skips the documents that cannot compete. Only
     /// for many matches and when documents without a value go last; `None` when the walk would
     /// read too many values.
-    fn walk(&self, source: &Source<'_>, matches: &Matches, flip: bool, limit: usize) -> Option<Vec<(u128, usize)>> {
+    fn walk(
+        &self,
+        source: &Source<'_>,
+        row_of: impl Fn(DocId) -> Option<usize>,
+        budget: usize,
+        flip: bool,
+        limit: usize,
+    ) -> Option<Vec<(u128, usize)>> {
         let Source::Column { values, children: None, .. } = source else {
             return None;
         };
         let no_data_last = (self.no_data == NoData::Lowest) == flip;
-        if !no_data_last || limit.saturating_mul(WALK) > matches.len() {
+        if !no_data_last || limit > budget {
             return None;
         }
         let (mut rows, mut read) = (Vec::new(), 0);
@@ -95,13 +147,13 @@ impl Key {
             for (doc, key) in walk {
                 read += 1;
                 let rank = if flip { !number(key) } else { number(key) };
-                if read * WALK > matches.len() {
+                if read > budget {
                     return None;
                 }
                 if found >= limit && last != Some(rank) {
                     break;
                 }
-                if let Ok(row) = matches.binary_search_by_key(&doc, |(doc, _)| *doc) {
+                if let Some(row) = row_of(doc) {
                     rows.push((rank, row));
                     (found, last) = (found + 1, Some(rank));
                 }
@@ -210,10 +262,13 @@ mod tests {
     /// that a third of the documents lack.
     fn many() -> Engine {
         let number = |representation: &str| doc! {"type": "number", "representation": representation};
-        let mut engine = Engine::new("default", &doc! {"mappings": {"fields": {"u": number("double"), "g": number("int64")}}});
+        let fields = doc! {"u": number("double"), "g": number("int64"), "t": {"type": "string"}};
+        let mut engine = Engine::new("default", &doc! {"mappings": {"fields": fields}});
         let documents: Vec<Document> = (0..3000_i32)
             .map(|id| {
-                let mut document = doc! {"_id": id, "u": f64::from(id * 7 % 101) - 50.5};
+                // A word per divisor of the document, to find every so many of them.
+                let words: Vec<String> = [1, 2, 5, 40].iter().filter(|every| id % *every == 0).map(|every| format!("e{every}")).collect();
+                let mut document = doc! {"_id": id, "u": f64::from(id * 7 % 101) - 50.5, "t": words.join(" ")};
                 if id % 3 != 0 {
                     document.insert("g", i64::from(id % 1000));
                 }
@@ -253,7 +308,50 @@ mod tests {
         let sort = Sort::parse(&Context::root(), &sort.into(), Version::Sort).unwrap();
         let source = sort.keys[0].source(&engine, None, sort.version).unwrap();
         let matches: Matches = crate::engine::Query::MatchAll.run(&engine).into_iter().filter(|(doc, _)| doc % every == 0).collect();
-        assert_eq!(sort.keys[0].walk(&source, &matches, !sort.keys[0].ascending, 10).is_some(), walks);
+        let row_of = |doc: DocId| matches.binary_search_by_key(&doc, |(doc, _)| *doc).ok();
+        assert_eq!(sort.keys[0].walk(&source, row_of, matches.len() / WALK, !sort.keys[0].ascending, 10).is_some(), walks);
+    }
+
+    /// The matches of a word that every so many documents have, as [`Sort::first_found`] reads
+    /// them and as [`Sort::first`] reads them.
+    fn found(engine: &Engine, every: u32) -> (Found, Matches) {
+        let query = crate::engine::Query::term(&crate::engine::FieldName::path("t"), &format!("e{every}"));
+        (query.clone().found_in(engine, None), query.run(engine))
+    }
+
+    #[rstest]
+    fn a_sort_of_found_matches_finds_what_a_sort_of_scored_ones_finds(
+        #[values(doc! {"u": -1}, doc! {"u": {"order": 1, "noData": "highest"}}, doc! {"g": 1}, doc! {"g": -1}, doc! {"g": 1, "u": -1})]
+        sort: Document,
+        #[values(false, true)] reversed: bool,
+        #[values(0, 1, 10, 100)] limit: usize,
+        #[values(1, 2, 5, 40)] every: u32,
+    ) {
+        let engine = many();
+        let sort = Sort::parse(&Context::root(), &sort.into(), Version::Sort).unwrap();
+        let (found, matches) = found(&engine, every);
+        assert_eq!(found.len(), matches.len());
+        // Only some hits are kept, as after a sequence token.
+        let keep = |doc: DocId, _: &[Cell<'_>]| doc % 3 != 1;
+        let rows = |hits: Vec<Hit>| hits.into_iter().map(|hit| (hit.doc, format!("{:?}", hit.sort_values))).collect::<Rows>();
+        let by_found = sort.first_found(&engine, None, &found, reversed, keep, limit).map(rows);
+        assert_eq!(by_found, sort.first(&engine, None, &matches, reversed, keep, limit).map(rows));
+    }
+
+    /// A look up in bit sets costs less than one among the matches, so a walk reads further.
+    #[rstest]
+    #[case::many_matches(1, true, true)]
+    #[case::some_matches(5, false, true)]
+    #[case::few_matches(40, false, false)]
+    fn a_walk_of_found_matches_reads_further(#[case] every: u32, #[case] among_matches: bool, #[case] among_found: bool) {
+        let engine = many();
+        let sort = Sort::parse(&Context::root(), &doc! {"u": -1}.into(), Version::Sort).unwrap();
+        let (key, source) = (&sort.keys[0], sort.keys[0].source(&engine, None, sort.version).unwrap());
+        let (found, matches) = found(&engine, every);
+        let row_of = |doc: DocId| matches.binary_search_by_key(&doc, |(doc, _)| *doc).ok();
+        assert_eq!(key.walk(&source, row_of, matches.len() / WALK, true, 10).is_some(), among_matches);
+        let row_of = |doc: DocId| found.contains(doc).then(|| usize::try_from(doc).ok()).flatten();
+        assert_eq!(key.walk(&source, row_of, found.len() / FOUND_WALK, true, 10).is_some(), among_found);
     }
 
     #[rstest]

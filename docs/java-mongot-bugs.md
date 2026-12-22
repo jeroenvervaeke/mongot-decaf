@@ -38,6 +38,9 @@ terms:
 | 13 | Cursors of a cleanly ended stream stay in memory for up to 3 hours | low |
 | 14 | Replication stops while the member it reads from is frozen | medium |
 | 15 | Explain lists a highlight path that does not exist in the index | low |
+| 16 | An initial sync of 100k vectors never completes in a 512 MB container | medium |
+| 17 | Changing an index while its collection scan waits for mongod stops the process | medium |
+| 18 | The `lowerBound` count and the order of ties change from one index build to the next | low |
 
 ## 1. One `createSearchIndexes` keeps the server down
 
@@ -389,6 +392,105 @@ terms:
   that it matches (test `features::highlight::tests::a_string_field_that_no_segment_has_is_analyzed`).
 - **Suggested fix:** keep only resolved highlight paths whose string field exists in the index.
 
+## 16. An initial sync of 100k vectors never completes in a 512 MB container
+
+- **Trigger:** a vector index (`numDimensions` 768, cosine, a filter field) on a collection of
+  100,000 documents, created on a mongot in a container with a 512 MB memory limit
+  (`--memory 512m --memory-swap 512m`, restart policy `on-failure`).
+- **What happens:** with the image's own JVM settings, the initial sync indexes up to about 42,000
+  documents, then the process logs "Terminating due to java.lang.OutOfMemoryError: Java heap
+  space" and exits. Docker starts it again and the initial sync starts again from the beginning.
+  This repeated 6 times in 6.5 minutes and again after a manual restart, and the index
+  never served a query. The container itself was never killed for memory (`memory.events`
+  `oom_kill 0`). Setting the heap by hand does not help either:
+  - `--jvm-flags -Xmx384m`: the kernel kills the container for memory instead (cgroup OOM kill),
+    30 restarts in 6.5 minutes. The most indexed at once was 13,000 documents.
+  - `--jvm-flags -Xmx256m`: no exit, but indexing stops at 74,385 documents and makes no progress
+    for 7 minutes, also after a restart. Whether this is garbage collection without end was not
+    checked.
+  At 1 GB with the default settings the same index builds completely.
+- **Where:** the launcher passes no `-Xmx` or `-XX:MaxRAMPercentage`
+  (`deploy/community-resources/mongot`, lines 53 to 61), so the JVM takes its default heap of 25 %
+  of the container (`jcmd 1 VM.flags`: `MaxHeapSize=134217728` at 512 MB, `268435456` at 1 GB),
+  together with `-XX:+ExitOnOutOfMemoryError` (line 54) and `-XX:-UseGCOverheadLimit` (line 55).
+  `globalMemoryBudgetHeapPercent` defaults to 100 % of that heap (log line at start). The
+  initial sync of a vector index keeps no progress across a restart, so every exit starts it over.
+- **How it was confirmed:** official image (mongot 1.80.0), 100,000 random 768-dimension vectors,
+  memory limit and heap as above, docs indexed read from the metrics every 10 s. The Rust mongot
+  indexes all 100,000 documents in the same 512 MB container and serves them, with 176 MB of
+  anonymous memory after a restart.
+- **Suggested fix:** size the heap from the container limit (for example
+  `-XX:MaxRAMPercentage`) leaving room for off-heap memory, and pause indexing under memory
+  pressure instead of exiting, or keep initial sync progress across a restart.
+
+## 17. Changing an index while its collection scan waits for mongod stops the process
+
+- **Trigger:** update or drop a search index while its initial sync waits for mongod to answer
+  the command that opens the collection scan, and mongod takes more than a minute to answer.
+  Examples are a busy or slow sync source, a collection scan that waits for a lock, or a network
+  that holds the reply.
+- **What happens:** mongot logs "Interrupted waiting for collection scan. Shutting down." and
+  "Signalling BufferlessCollectionScanner shutdown.". One minute later it logs the crash "timed
+  out waiting to shut down" (`TimeoutException`), and the whole process exits. Every index stops
+  answering until mongot is started again. The change itself was accepted.
+- **Where:** the index change drops the build (`config/manager/IndexActions`, then
+  `ReplicationIndexManager` goes from `INITIAL_SYNC` to `SHUT_DOWN`), which interrupts the
+  initial sync thread. `InitialSyncManager.getResultOrThrow` (`replication/mongodb/initialsync/
+  InitialSyncManager.java`, lines 97 to 109) catches the interrupt and runs the shutdown of
+  `BufferlessInitialSyncManager.scanCollection` (`BufferlessInitialSyncManager.java`, lines 501
+  to 507). That sets a flag on the scanner and waits for the scan with `awaitShutdown`, which
+  calls `Crash.because("timed out waiting to shut down")` after `SHUTDOWN_TIMEOUT`, one minute
+  (`InitialSyncManager.java`, lines 29 and 79 to 89). The scanner reads the flag only between
+  batches (`BufferlessCollectionScanner.java`, line 106). The command that opens the scan is sent
+  before that loop (`getClient()`, line 100), on the "initial sync and session refresh" client,
+  which has no `socketTimeoutMs` (`replication/mongodb/MongoDbReplicationManager.java`, lines 672
+  to 681). So the scan thread waits for mongod's answer however long it takes, and the flag is
+  read too late.
+- **How it was confirmed:** the reference image (`mongot-conformance/test-overrides`) with mongod
+  9.0.9 and a 3-member replica set, using the scenario `index-management.restart.updated-again` in
+  `crates/mongot/tests/scenarios/generations.yaml` with its scan delay set to 120 seconds instead of
+  45. The proxy in front of mongod holds every collection scan `aggregate` for 120 seconds. After a
+  restart the scenario waits until the build of a staged definition has sent its scan again, then
+  updates the index. Java crashed as described in 1 of 2 runs. In the other run the scenario's own
+  next kill came before the minute was over. Before the wait step was added, the same scenario
+  failed this way in 4 of 5 runs, whenever the update came while the scan was held. With the delay
+  at 45 seconds the scan is answered within the minute, and Java passes the same scenario in 5 of 5
+  runs. In 3 of them the run took about 70 seconds, because the stop waited for the held scan to be
+  answered.
+- **Suggested fix:** give the scan client a read timeout below the shutdown timeout, or close the
+  scan cursor's connection when the scanner is told to stop, so a stop does not depend on mongod
+  answering.
+
+## 18. The `lowerBound` count and the order of ties change from one index build to the next
+
+- **Trigger:** a sorted `$search` with more matches than `count.threshold` (default 1000) and the
+  default count type `lowerBound`, on an index that was built again from the same documents, for
+  example after a resync or on another node.
+- **What happens:** `$$SEARCH_META.count.lowerBound` differs between builds, and so does the order
+  of hits whose sort values tie. Within one build both are the same on every run. On 1M documents
+  (`fz.text` of the speed comparison), three fresh builds gave for `{text: {query: "w0", path:
+  "body"}, sort: {year: 1}}` the counts 20244, 48416 and 46233 of 364,985 matches, for the same
+  query with `sort: {published: -1}` on `waed` 9363, 9373 and 30866, and 65 of 128 combinations of
+  4 words, 8 sorts and 4 count settings changed. On 3000 documents a double sort gave 2437, 2056
+  and 1820. The first hits of `sort: {year: -1}`, all with year 2024, also changed: 112 of the 128
+  hit lists differed between builds. A user who pages or shows "more than N results" sees other
+  numbers and another order after a rebuild.
+- **Where:** `index/lucene/LuceneOperatorSearchManager.java` lines 36 to 43 pass the count threshold
+  to `TopFieldCollectorManager` as its hits threshold (`index/lucene/AbstractLuceneSearchManager.java`
+  lines 56 to 61), and `index/lucene/LuceneMetaResultsBuilder.java` line 83 reports `totalHits`.
+  After the threshold Lucene's `TopFieldCollector` stops counting the documents that a comparator's
+  competitive iterator skips (`index/lucene/query/sort/comparator/MongotNumericComparator.java`
+  lines 101 to 175 for numbers and dates), and which documents those are depends on the segments.
+  Ties are broken by Lucene document id, which follows the segments too. The initial sync indexes
+  with several threads, so every build divides the documents over segments differently.
+- **How it was confirmed:** official image, three fresh builds each of 1M and of 3000 documents,
+  every query run three times per build. A sort led by the ascending score counted every match on
+  every build. A sort led by the descending score counted every match on 3000 documents and
+  between 188,096 and 191,422 of 364,985 on 1M.
+- **Suggested fix:** none needed for correctness, since every number is a lower bound. A stable
+  number would need a count that does not depend on the segments, for example
+  min(total, threshold + 1).
+
 ## Behaviour worth knowing
 
 - **Disk thresholds:** initial syncs pause when the disk is 85 % full and resume only below 80 %
@@ -397,9 +499,6 @@ terms:
   `(total - usable) / total` (`monitor/PeriodicDiskMonitor.java`, lines 143 to 146). Usable space
   excludes the blocks reserved for root, so mongot sees a higher fraction than `df`. On the ext4
   disk of these tests it was 84.17 % against 83.33 % in `df`; the gap depends on the reserved share.
-- **Count above the threshold:** above `count.threshold` (default 1000) `count.lowerBound` depends
-  on how Lucene skips documents in each segment, so the number changes between index builds of the
-  same data.
 - **Order of equal scores:** documents with equal scores are returned in the order of their Lucene
   document ids, and that order is not stable. Five documents with equal scores came back after the
   initial sync as 1 4 2 3 5, 1 3 5 2 4 and 1 3 5 2 4 on three fresh starts of the official image,

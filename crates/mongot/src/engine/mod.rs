@@ -7,6 +7,7 @@ mod automaton;
 pub mod bm25;
 mod cache;
 mod field;
+mod found;
 mod fuzzy;
 mod graph;
 mod inspect;
@@ -19,6 +20,7 @@ mod node;
 mod norms;
 mod numbers;
 mod order;
+mod pages;
 mod pattern;
 mod phrase;
 mod plan;
@@ -51,6 +53,7 @@ use rayon::prelude::*;
 
 use crate::analysis::{Analyzer, Autocomplete};
 pub use automaton::Automaton;
+pub use found::Found;
 pub use fuzzy::{automaton_query, fuzzy_query};
 pub use graph::ANY;
 pub use inspect::Statistics;
@@ -67,6 +70,7 @@ pub use saved::{Files, Saved};
 pub use scorer::{Bulk, Collection, Scores};
 use segment::{Id, Part};
 pub use segment::{Segment, id_key};
+use sources::Sources;
 pub use span::{Span, unordered};
 pub use synonyms::{Stretch, SynonymMapping, Synonyms};
 pub use typed::{Expression, GeoPoint, Geometry, Kind, NEAR, Near, Predicate, Reader, Region, Relation, Value, double_key, mql_order};
@@ -255,17 +259,23 @@ impl Engine {
             crate::stop::carried(stop.clone(), || {
                 let ordered = self.definition.ordered(documents.iter().copied());
                 let mut segment = Segment::new(&self.definition, ordered.iter().copied());
-                let (mut rows, stores) = (Vec::new(), self.vectors.schema.stores_source());
+                let (mut rows, mut stored) = (Vec::new(), Sources::default());
+                // A search index keeps its own sources, also when its definition stores source.
+                let stores_source = !self.definition.is_search() && self.vectors.schema.stores_source();
                 for (doc, row) in
                     window::slots(&segment.roots.clone()).zip(ordered.iter().filter_map(|document| self.vectors.schema.read(document)))
                 {
-                    if stores {
-                        segment.stored.resize(doc, None);
-                        segment.stored.push(row.stored);
+                    if stores_source {
+                        (stored.starts().len()..doc).for_each(|_| stored.push(&[]));
+                        stored.push(&row.stored.map(|own| bson::serialize_to_vec(&own).unwrap_or_default()).unwrap_or_default());
                     }
                     rows.push((Serial::from(window::narrow(doc)), row.vectors));
                 }
-                segment.stored.resize(if stores { segment.len() } else { 0 }, None);
+                if stores_source {
+                    (stored.starts().len()..segment.len()).for_each(|_| stored.push(&[]));
+                    stored.finish();
+                    segment.sources = stored;
+                }
                 let with_vectors = ordered.iter().map(|document| self.vectors.schema.documents_with_vectors(document)).sum();
                 let mut vectors = VectorIndex::new(self.vectors.schema.clone());
                 vectors.add(rows);
@@ -450,6 +460,16 @@ mod tests {
 
     fn title() -> FieldName {
         FieldName::path("title")
+    }
+
+    /// The vectors of a search index come with a schema that also reads `storedSource`.
+    #[test]
+    fn a_search_index_that_stores_source_keeps_whole_documents() {
+        let definition = doc! {"storedSource": {"include": ["title"]}, "mappings": {"dynamic": true}};
+        let parsed = crate::definition::parse_stored(crate::definition::IndexKind::Search, &definition).unwrap();
+        let mut engine = Engine::new("default", &definition).with_vectors(vector::Schema::from(&parsed));
+        engine.upsert(&doc! {"_id": 1, "title": "Heat", "year": 1995});
+        assert_eq!(engine.element(0), Some(doc! {"_id": 1, "title": "Heat", "year": 1995}));
     }
 
     #[test]

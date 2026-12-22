@@ -1,41 +1,30 @@
-//! The durable state of one index: the documents it holds and how far replication got.
+//! The durable state of one index: the saved index and how far replication got.
 //!
-//! Both live in one redb file. Changes go into a write transaction that stays open until the
-//! next commit, which stores the position with them. A crash or a stop drops the open
-//! transaction, so after a restart the documents and the position always belong together, as
-//! an index and its commit user data do in the reference.
+//! A commit saves the index in files next to a redb file, and names them in the same transaction
+//! as the position, so after a restart the segments and the position always belong together, as
+//! a Lucene index and its commit user data do in the reference. Like the reference, the store
+//! keeps no copy of the source documents: an index whose files cannot be read is built again
+//! from mongod (`IndexDirectoryHelper.attemptToRecoverUnreadableIndex`).
 //!
-//! A commit also saves the index in files next to the store, and names them in the same
-//! transaction, so a restart reads the segments of the index back with the position they belong
-//! to. Without them, or when one cannot be read, the stored documents are indexed again.
-//!
-//! Writing and committing happen on a thread of their own: a commit waits for the disk, up to
-//! seconds after a large initial sync, and replication goes on in the meantime.
+//! Committing happens on a thread of its own: a commit waits for the disk, up to seconds after a
+//! large initial sync, and replication goes on in the meantime.
 
 use std::path::Path;
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::time::Instant;
 
 use anyhow::Result;
 use bson::{Bson, Document, Timestamp};
-use redb::{Database, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{Database, ReadableTable, TableDefinition, TableHandle, WriteTransaction};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::oneshot;
 
-use crate::engine::{Engine, Files, Saved, id_key};
+use crate::engine::vector::Disk;
+use crate::engine::{Engine, Files, Saved};
 use crate::log::crash;
 use crate::metrics::index::INDEXES;
 use crate::panics;
 
-/// Source documents by document number. Numbers grow, so a restart loads the documents in the
-/// order in which they were indexed; that order decides between equal scores.
-const DOCUMENTS: TableDefinition<u64, &[u8]> = TableDefinition::new("documents");
-/// The number of each document by its `_id`, in bytes that compare.
-const NUMBERS: TableDefinition<&[u8], u64> = TableDefinition::new("numbers");
-/// How many bytes of changes may wait for the disk before replication has to wait too.
-const MAX_WAITING_BYTES: usize = 64 << 20;
-/// How many documents `open` hands over at once.
-const LOADED_DOCUMENTS: usize = 8192;
 const POSITION: TableDefinition<(), &[u8]> = TableDefinition::new("position");
 /// What is saved of the index in files, for the committed position.
 const SAVED: TableDefinition<(), &[u8]> = TableDefinition::new("saved");
@@ -70,34 +59,6 @@ struct Stored {
     position: Option<Position>,
 }
 
-/// One change to the stored documents, encoded.
-pub enum Write {
-    Upsert { key: Vec<u8>, document: Vec<u8> },
-    Delete { key: Vec<u8> },
-}
-
-impl Write {
-    pub fn upsert(document: &Document) -> Result<Self> {
-        Ok(Self::Upsert { key: id_key(document.get("_id").unwrap_or(&Bson::Null)), document: bson::serialize_to_vec(document)? })
-    }
-
-    pub fn delete(id: &Bson) -> Self {
-        Self::Delete { key: id_key(id) }
-    }
-
-    pub fn bytes(&self) -> usize {
-        match self {
-            Self::Upsert { key, document } => key.len() + document.len(),
-            Self::Delete { key } => key.len(),
-        }
-    }
-}
-
-/// The documents are there, but the index cannot take them in: a bug of the index and no damage.
-#[derive(Debug, thiserror::Error)]
-#[error("the stored documents cannot be indexed: {0}")]
-pub struct Unindexable(String);
-
 type Job = Box<dyn FnOnce(&mut Durable) + Send>;
 
 /// The store of one index generation. Calls take effect in the order they were made. A store
@@ -106,24 +67,17 @@ type Job = Box<dyn FnOnce(&mut Durable) + Send>;
 #[derive(Clone)]
 pub struct Store {
     jobs: mpsc::Sender<Job>,
-    room: Arc<Semaphore>,
 }
 
 impl Store {
-    /// Opens or creates the store. Gives the saved index on top of `empty`, or else passes the
-    /// committed documents, in order, to `load`, which is dropped before this returns. Fails for a
-    /// file that is not a whole store of `identity`; a crash while a store is created leaves such
-    /// a file.
-    pub async fn open(
-        path: &Path,
-        identity: String,
-        empty: Engine,
-        load: impl FnMut(Vec<Document>) + Send + 'static,
-    ) -> Result<(Self, Option<Engine>)> {
+    /// Opens or creates the store. Gives the saved index on top of `empty`, or `None` for a new
+    /// store. Fails for a file that is not a whole store of `identity`, which a crash while a
+    /// store is created leaves, and for a store whose saved index is missing or cannot be read.
+    pub async fn open(path: &Path, identity: String, empty: Engine) -> Result<(Self, Option<Engine>)> {
         let (path, (opened, result)) = (path.to_owned(), oneshot::channel());
         let store = Self::start(move || {
             // Reading a damaged file can panic.
-            let read = panics::attempt(super::MANAGER, || Durable::open(&path, identity, empty, load));
+            let read = panics::attempt(super::MANAGER, || Durable::open(&path, identity, empty));
             let (durable, outcome) = match read.unwrap_or_else(|panic| Err(anyhow::anyhow!("the file is damaged: {panic}"))) {
                 Ok((durable, restored)) => (Some(durable), Ok(restored)),
                 Err(e) => (None, Err(e)),
@@ -144,7 +98,7 @@ impl Store {
                 panics::run("failed to write the index store", || queue.iter().for_each(|job| job(&mut durable)));
             }
         })?;
-        Ok(Self { jobs, room: Arc::new(Semaphore::new(MAX_WAITING_BYTES)) })
+        Ok(Self { jobs })
     }
 
     /// The position of the last commit. The reference also resumes from there, not from
@@ -153,19 +107,14 @@ impl Store {
         self.run("failed to read the index store", |durable| Ok(durable.committed.clone())).await.ok().flatten()
     }
 
-    /// Stores the changes and the position they lead to with the next commit, and `index`, the
-    /// index with the changes, to save then. Waits only while too many earlier changes have not
-    /// reached the store.
-    pub async fn apply(&self, writes: Vec<Write>, position: Position, index: Option<Engine>) {
-        let bytes = writes.iter().map(Write::bytes).sum::<usize>().min(MAX_WAITING_BYTES);
-        let room = self.room.clone().acquire_many_owned(u32::try_from(bytes).unwrap_or(u32::MAX)).await;
+    /// Stores the position with the next commit, and `index`, the index that leads to it, to
+    /// save then.
+    pub fn apply(&self, position: Position, index: Option<Engine>) {
         drop(self.run("failed to write the index store", move |durable| {
-            durable.apply(&writes)?;
             durable.position = Some(position);
             if index.is_some() {
                 durable.index = index;
             }
-            drop(room);
             Ok(())
         }));
     }
@@ -177,7 +126,16 @@ impl Store {
         self.run(failure, Durable::commit)
     }
 
-    /// Forgets every document and commits `position` alone.
+    /// Calls `on_saved` with where the vectors are in files after each commit that saves the
+    /// index, so that the live index reads them from there and not from memory.
+    pub fn on_saved(&self, on_saved: impl Fn(&Disk) + Send + 'static) {
+        drop(self.run("failed to write the index store", move |durable| {
+            durable.on_saved = Some(Box::new(on_saved));
+            Ok(())
+        }));
+    }
+
+    /// Forgets the index and commits `position` with an empty one.
     pub async fn clear(&self, position: Option<Position>) {
         // The store thread answers every job or ends the process.
         self.run("failed to clear the index", |durable| durable.clear(position)).await.ok();
@@ -208,92 +166,68 @@ struct Durable {
     /// The position that the next commit stores, and the one that the last commit stored.
     position: Option<Position>,
     committed: Option<Position>,
-    next_number: u64,
     files: Files,
     /// The index as the next commit saves it, if it changed.
     index: Option<Engine>,
+    /// The index without documents, which `clear` saves.
+    empty: Engine,
+    /// Told where the vectors are in files after each commit that saved the index.
+    on_saved: Option<OnSaved>,
 }
 
+type OnSaved = Box<dyn Fn(&Disk) + Send>;
+
 impl Durable {
-    fn open(path: &Path, identity: String, empty: Engine, mut load: impl FnMut(Vec<Document>)) -> Result<(Self, Option<Engine>)> {
-        let mut load = |documents| panics::attempt(super::MANAGER, || load(documents)).map_err(Unindexable);
+    fn open(path: &Path, identity: String, empty: Engine) -> Result<(Self, Option<Engine>)> {
         if let Some(directory) = path.parent() {
             std::fs::create_dir_all(directory)?;
         }
         let database =
             Database::builder().set_cache_size(crate::memory::store_cache_bytes()).set_check_integrity_on_open(true).create(path)?;
         let transaction = database.begin_write()?;
+        // An older layout also kept every source document, which would stay on disk unused.
+        if transaction.list_tables()?.any(|table| ![POSITION.name(), SAVED.name()].contains(&table.name())) {
+            anyhow::bail!("the store is of an older layout");
+        }
         let stored = transaction.open_table(POSITION)?.get(())?.map(|stored| bson::deserialize_from_slice::<Stored>(stored.value()));
-        let position = match stored.transpose()? {
+        let stored = match stored.transpose()? {
             Some(stored) if stored.identity != identity => anyhow::bail!("the store is of another index or definition"),
-            stored => stored.and_then(|stored| stored.position),
+            stored => stored,
         };
         let mut files = Files::new(path.with_extension("segments"));
         let saved = transaction.open_table(SAVED)?.get(())?.map(|saved| Saved::decode(saved.value()));
-        let restored = saved.map(|saved| restore(&mut files, saved, empty));
-        let mut durable = Self {
+        let restored = match (saved, &stored) {
+            (Some(saved), _) => Some(restore(&mut files, saved, empty.snapshot())?),
+            (None, None) => None,
+            (None, Some(_)) => anyhow::bail!("the store names no saved index"),
+        };
+        let position = stored.and_then(|stored| stored.position);
+        // A crash can leave files that no commit names.
+        files.sweep(restored.as_ref().map(|(_, saved)| saved));
+        let durable = Self {
             identity,
             database,
-            uncommitted: None,
+            uncommitted: Some(transaction),
             position: position.clone(),
             committed: position,
-            next_number: 0,
             files,
-            index: None,
+            // The first commit of a new store saves an index, so that every position has one.
+            index: restored.is_none().then(|| empty.snapshot()),
+            empty,
+            on_saved: None,
         };
-        if let Some((engine, saved)) = restored.and_then(|restored| restored.map_err(|e| warn_unreadable(&e)).ok()) {
-            // A crash can leave files that no commit names.
-            durable.files.sweep(Some(&saved));
-            durable.next_number = transaction.open_table(DOCUMENTS)?.last()?.map_or(0, |(number, _)| number.value() + 1);
-            durable.uncommitted = Some(transaction);
-            return Ok((durable, Some(engine)));
-        }
-        durable.files = Files::new(path.with_extension("segments"));
-        durable.files.sweep(None);
-        let mut documents = Vec::new();
-        let mut next_number = 0;
-        for row in transaction.open_table(DOCUMENTS)?.iter()? {
-            let (number, document) = row?;
-            next_number = number.value() + 1;
-            // Not with serde, which reads `{"$numberLong": "5"}` as a number (`bsonx::FromRaw`).
-            documents.push(Document::from_reader(document.value())?);
-            if documents.len() == LOADED_DOCUMENTS {
-                load(std::mem::take(&mut documents))?;
-            }
-        }
-        load(documents)?;
-        (durable.next_number, durable.uncommitted) = (next_number, Some(transaction));
-        Ok((durable, None))
-    }
-
-    fn apply(&mut self, writes: &[Write]) -> Result<()> {
-        let mut next_number = self.next_number;
-        let transaction = self.transaction()?;
-        let (mut documents, mut numbers) = (transaction.open_table(DOCUMENTS)?, transaction.open_table(NUMBERS)?);
-        for write in writes {
-            let replaced = match write {
-                Write::Upsert { key, document } => {
-                    documents.insert(next_number, document.as_slice())?;
-                    let replaced = numbers.insert(key.as_slice(), next_number)?;
-                    next_number += 1;
-                    replaced
-                }
-                Write::Delete { key } => numbers.remove(key.as_slice())?,
-            };
-            if let Some(number) = replaced {
-                documents.remove(number.value())?;
-            }
-        }
-        drop((documents, numbers));
-        self.next_number = next_number;
-        Ok(())
+        Ok((durable, restored.map(|(engine, _)| engine)))
     }
 
     fn commit(&mut self) -> Result<()> {
         let started = Instant::now();
         let position = bson::serialize_to_vec(&Stored { identity: self.identity.clone(), position: self.position.clone() })?;
         self.transaction()?.open_table(POSITION)?.insert((), position.as_slice())?;
-        let saved = self.index.take().map(|index| self.files.save(&index)).transpose()?;
+        let saved = self.index.take().filter(|_| !self.files.is_damaged(None)).map(|index| self.files.save(&index)).transpose();
+        if self.files.is_damaged(saved.as_ref().err()) {
+            return self.forget_damaged();
+        }
+        let saved = saved?;
         if let Some(saved) = &saved {
             self.transaction()?.open_table(SAVED)?.insert((), saved.encode()?.as_slice())?;
         }
@@ -303,19 +237,29 @@ impl Durable {
         self.committed.clone_from(&self.position);
         if let Some(saved) = &saved {
             self.files.sweep(Some(saved));
+            self.on_saved.iter().for_each(|on_saved| on_saved(&self.files.disk()));
         }
         INDEXES.commits.since(started);
         Ok(())
     }
 
-    fn clear(&mut self, position: Option<Position>) -> Result<()> {
-        self.transaction()?.delete_table(DOCUMENTS)?;
-        self.transaction()?.delete_table(NUMBERS)?;
+    /// Commits the position without the saved index, whose files are damaged, and fails, which
+    /// ends the process: after the restart the index is built again from mongod, as for a saved
+    /// index that cannot be read. Going on would serve rows without values and fail every later
+    /// save.
+    fn forget_damaged(&mut self) -> Result<()> {
         self.transaction()?.delete_table(SAVED)?;
-        (self.position, self.index) = (position, None);
-        self.commit()?;
+        if let Some(transaction) = self.uncommitted.take() {
+            transaction.commit()?;
+        }
+        self.committed.clone_from(&self.position);
         self.files.sweep(None);
-        Ok(())
+        anyhow::bail!("the saved index is damaged, the index is built again after the restart")
+    }
+
+    fn clear(&mut self, position: Option<Position>) -> Result<()> {
+        (self.position, self.index) = (position, Some(self.empty.snapshot()));
+        self.commit()
     }
 
     fn transaction(&mut self) -> Result<&WriteTransaction> {
@@ -334,10 +278,6 @@ fn restore(files: &mut Files, saved: Result<Saved>, empty: Engine) -> Result<(En
     let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     crate::info!(super::MANAGER, "Opened the saved index", "segments" => saved.segments(), "durationMs" => millis);
     Ok((engine, saved))
-}
-
-fn warn_unreadable(e: &anyhow::Error) {
-    crate::warn!(super::MANAGER, "The saved index cannot be read, indexing the stored documents again", "error" => format!("{e:#}"));
 }
 
 /// Waits until the thread of a dropped store has closed its file, as the end of a process does.

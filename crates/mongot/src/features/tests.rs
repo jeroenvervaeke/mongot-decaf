@@ -42,3 +42,24 @@ fn explain_highlights_and_score_details_know_the_query(#[case] text: &str, #[cas
     let details = row.get_document("$searchScoreDetails").unwrap();
     assert_eq!(details.get_f64("value").unwrap(), row.get_f64("$searchScore").unwrap(), "{details}");
 }
+
+/// A sort on the score counts every match under `lowerBound`, as Java 1.80.0 did on every probe;
+/// other sorts stop at the threshold.
+#[rstest::rstest]
+#[case::by_score(doc! {"s": {"$meta": "searchScore"}}, 1500)]
+#[case::by_score_ascending(doc! {"s": {"$meta": "searchScore", "order": 1}}, 1500)]
+#[case::by_score_then_a_field(doc! {"s": {"$meta": "searchScore"}, "n": 1}, 1500)]
+#[case::by_a_field_then_score(doc! {"n": 1, "s": {"$meta": "searchScore"}}, 1500)]
+#[case::by_a_field(doc! {"n": 1}, 1001)]
+fn a_sort_on_the_score_counts_every_match(#[case] sort: Document, #[case] count: i64) {
+    let mut engine =
+        crate::engine::Engine::new("default", &doc! {"mappings": {"fields": {"f": {"type": "string"}, "n": {"type": "number"}}}});
+    for id in 0..1500 {
+        engine.upsert(&doc! {"_id": id, "f": "x", "n": id % 7});
+    }
+    let query = doc! {"text": {"query": "x", "path": "f"}, "sort": sort};
+    let options = RowOptions { sequence_tokens: false, intermediate: false, omit_rows: false, explained: false };
+    let mut execution = Execution::new(SearchQuery::parse(&query).unwrap(), &engine, options, 1024).unwrap();
+    let summary = execution.start(5, None).unwrap();
+    assert_eq!(summary.meta.get_document("count").unwrap().get_i64("lowerBound").unwrap(), count);
+}

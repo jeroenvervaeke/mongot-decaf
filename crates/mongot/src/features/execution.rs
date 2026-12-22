@@ -115,8 +115,9 @@ impl Execution {
         let searched = self.searched();
         let presenter = self.presenter(searched)?;
         let facets = self.query.facets.as_ref();
-        // Facets and sorts read every match; the best hits are found faster without.
-        let all = (facets.is_some() || !self.ranks_by_score()).then(|| self.matches());
+        // Facets and sorts read every match; the best hits are found faster without, and a sort
+        // without the score finds them in the matches without their scores.
+        let all = (facets.is_some() || !(self.ranks_by_score() || self.sorts_without_scores())).then(|| self.matches());
         let ordered = match (&self.query.sort, facets, &all) {
             (Some(sort), Some(facets), Some(all)) => {
                 let limit = if facets.mode == Mode::Aggregation { usize::MAX } else { 0 };
@@ -135,10 +136,11 @@ impl Execution {
         // The collectors of an explain have work once a segment has a scorer.
         let any = match &all {
             Some(all) => !all.is_empty(),
+            None if self.sorts_without_scores() => total > 0,
             None => !hits.is_empty(),
         } || (explain.is_some() && self.ranked().has_scorer(&self.engine, self.scores(), self.collection()));
         let matched = if any { Matched::Some } else { Matched::None };
-        let total = self.query.count.shown(total, first, facets.is_some());
+        let total = self.query.count.shown(total, first, self.query.counts_all());
         let mut meta = doc! {"count": {self.query.count.kind.key(): total}};
         let mut meta_rows = vec![doc! {"type": "count", "count": total}];
         if let Some((document, rows)) = collected {
@@ -210,11 +212,29 @@ impl Execution {
             let hit = |(doc, score): (DocId, f32)| Hit { doc, score, sort_values: vec![Bson::Double(f64::from(score))] };
             return Ok((top.hits.into_iter().filter(|(doc, _)| !is_at(*doc)).take(limit).map(hit).collect(), top.count));
         }
-        let own = if all.is_none() { self.matches() } else { Matches::new() };
-        let matches = all.unwrap_or(&own);
         let keep =
             |doc: DocId, cells: &[Cell<'_>]| after.as_ref().is_none_or(|after| after.precedes(sort, reversed, doc, cells)) && !is_at(doc);
+        if all.is_none() && self.sorts_without_scores() {
+            let found = self.ranked().found_in(&self.engine, scope);
+            let mut hits = sort.first_found(&self.engine, scope, &found, reversed, keep, limit)?;
+            let mut docs: Vec<DocId> = hits.iter().map(|hit| hit.doc).collect();
+            docs.sort_unstable();
+            let scores = self.ranked().scores_in(&self.engine, scope, &docs);
+            for hit in &mut hits {
+                let at = scores.binary_search_by_key(&hit.doc, |(doc, _)| *doc).ok();
+                hit.score = at.and_then(|at| scores.get(at)).map_or(hit.score, |(_, score)| *score);
+            }
+            return Ok((hits, found.len()));
+        }
+        let own = if all.is_none() { self.matches() } else { Matches::new() };
+        let matches = all.unwrap_or(&own);
         Ok((sort.first(&self.engine, scope, matches, reversed, keep, limit)?, matches.len()))
+    }
+
+    /// A sort that does not use the score, without facets: its matches are collected without
+    /// scores, and only its hits are scored (`TopFieldCollector.populateScores`).
+    fn sorts_without_scores(&self) -> bool {
+        self.query.facets.is_none() && self.query.sort.as_ref().is_some_and(|sort| !sort.uses_score())
     }
 
     /// The query with the scores of the reference.
