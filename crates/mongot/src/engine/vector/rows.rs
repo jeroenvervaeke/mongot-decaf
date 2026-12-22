@@ -33,7 +33,7 @@ const LEAST_BEAM: usize = 64;
 /// Rows of deleted documents are dropped when there are more than this, and a third of all.
 const REMOVABLE: usize = 1_000;
 /// The least rows that are worth a thread of their own.
-const SCAN: usize = 2_048;
+pub(super) const SCAN: usize = 2_048;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(serialize = "T: Element + Serialize", deserialize = "T: Element + Deserialize<'de>"))]
@@ -363,7 +363,7 @@ fn in_parts(rows: std::ops::Range<usize>, part: impl Fn(std::ops::Range<usize>) 
 }
 
 #[inline]
-fn bit(words: &[u64], row: usize) -> bool {
+pub(super) fn bit(words: &[u64], row: usize) -> bool {
     words.get(row / 64).is_some_and(|word| word >> (row % 64) & 1 == 1)
 }
 

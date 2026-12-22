@@ -15,6 +15,7 @@ mod rows;
 mod saved;
 mod schema;
 mod stored;
+mod together;
 mod value;
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -71,6 +72,8 @@ pub struct VectorIndex {
     version: u64,
     #[serde(skip)]
     filters: Arc<Mutex<Vec<Filtered>>>,
+    #[serde(skip)]
+    passes: Arc<together::Passes>,
 }
 
 /// The rows of a field that a filter accepts, kept for the next query with the same filter, as
@@ -188,7 +191,8 @@ impl Engine {
             return Vec::new();
         };
         let matching = search.filter.map(|filter| self.filtered(search, filter, column.serials(search.vector), field.nested));
-        let found = column.search(field, search, matching.as_deref().map(Vec::as_slice)).into_iter();
+        let passes = (&*vectors.passes, (vectors.version, search.field));
+        let found = column.search(field, search, matching.as_deref().map(Vec::as_slice), passes).into_iter();
         found.filter_map(|(score, serial)| Some((score, self.doc_with(serial)?))).collect()
     }
 
@@ -469,6 +473,31 @@ mod tests {
             _ => packed(0x10, &values.iter().map(|value| (value * 100.0) as i32 as u8).collect::<Vec<u8>>()),
         };
         (first..).zip(clustered(count, seed)).map(|(id, values)| doc! {"_id": id, "v": vector(&values), "group": id % 10}).collect()
+    }
+
+    /// Exact searches that run at the same time share passes over the rows, and find what each
+    /// finds alone, scores and order of equal scores included.
+    #[rstest]
+    fn exact_searches_at_the_same_time_find_what_each_finds_alone(#[values("euclidean", "cosine", "dotProduct")] similarity: &str) {
+        let mut engine = index(field(similarity, 16, "none"), &documents("floats", 0, 6000, 1));
+        // Equal vectors score the same, so the order of their documents decides.
+        add(&mut engine, &documents("floats", 6000, 300, 1));
+        let queries: Vec<Vector> = clustered(24, 9).into_iter().map(Vector::Float).collect();
+        let alone: Vec<_> = queries.iter().map(|query| search(&engine, query.clone(), None, false)).collect();
+        let barrier = std::sync::Barrier::new(queries.len());
+        let together: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = queries
+                .iter()
+                .map(|query| {
+                    scope.spawn(|| (0..3).map(|_| (barrier.wait(), search(&engine, query.clone(), None, false)).1).collect::<Vec<_>>())
+                })
+                .collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+        });
+        for (alone, together) in alone.iter().zip(&together) {
+            assert_eq!(alone.len(), 10);
+            assert!(together.iter().all(|found| found == alone));
+        }
     }
 
     /// The share of the ten nearest documents that approximate searches find.

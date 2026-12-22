@@ -10,6 +10,7 @@ use super::blocks::Blocks;
 use super::quantize::{Quantized, Quantizer};
 use super::rows::{Element, Rows, Serial, Upkeep, index, scan, scan_values};
 use super::schema::Field;
+use super::together::{Ask, Passes};
 use super::{Search, Vector, kernels};
 use crate::definition::{Quantization, VectorSimilarity};
 
@@ -165,9 +166,16 @@ impl Column {
     }
 
     /// The documents whose vectors score highest, best first, among the rows that `matching` has.
-    pub fn search(&self, field: &Field, search: &Search<'_>, matching: Option<&[u64]>) -> Vec<(f32, Serial)> {
+    /// An exact search of floats scans the rows in a pass of `passes`; `rows` names them there.
+    pub fn search(
+        &self,
+        field: &Field,
+        search: &Search<'_>,
+        matching: Option<&[u64]>,
+        passes: (&Passes, (u64, usize)),
+    ) -> Vec<(f32, Serial)> {
         match search.vector {
-            Vector::Float(query) => self.search_floats(field, query, search, matching),
+            Vector::Float(query) => self.search_floats(field, query, search, matching, passes),
             Vector::Int8(query) => {
                 let near = |_, values: &[i8]| score_bytes(field.similarity, query, values);
                 let found = find(field, search, &self.bytes, query, matching, near, Reads::Values);
@@ -184,7 +192,14 @@ impl Column {
 
     /// Scores float vectors: raw for an exact search or a field without quantization, through
     /// the codes otherwise.
-    fn search_floats(&self, field: &Field, query: &[f32], search: &Search<'_>, matching: Option<&[u64]>) -> Vec<(f32, Serial)> {
+    fn search_floats(
+        &self,
+        field: &Field,
+        query: &[f32],
+        search: &Search<'_>,
+        matching: Option<&[u64]>,
+        (passes, named): (&Passes, (u64, usize)),
+    ) -> Vec<(f32, Serial)> {
         let (rows, query_norm) = (&self.floats, f32::norm(query));
         let raw = |row: &[f32], norm: f32| score_floats(field.similarity, query, query_norm, row, norm);
         let bulk_norm = kernels::simd::bulk_dot(query, query);
@@ -198,7 +213,13 @@ impl Column {
                 // An average is computed after the search, one vector at a time.
                 if search.average { documents(field, search, rows, found, score) } else { documents(field, search, rows, found, bulk) }
             }
-            (_, None) => documents(field, search, rows, find(field, search, rows, query, matching, near, Reads::Values), score),
+            (_, None) => {
+                let (similarity, owned, keep) = (field.similarity, query.to_vec(), if field.nested { usize::MAX } else { search.limit });
+                let scorer = Box::new(move |row: &[f32], norm: f32| score_floats(similarity, &owned, query_norm, row, norm));
+                let ask = Ask { rows: named, score: scorer, accepted: rows.accepted(matching), keep };
+                let found = passes.scan(ask, rows).iter().map(|near| (near.0, index(near.1))).collect();
+                documents(field, search, rows, best(found, keep), score)
+            }
             (Quantization::Scalar, Some(_)) => {
                 let queries: Vec<OnceLock<Quantized>> = self.quantizers.iter().map(|_| OnceLock::new()).collect();
                 let score = |row: usize| {

@@ -63,5 +63,11 @@ impl Drop for Running {
 
 /// The share of the threads that one of the running queries has.
 pub fn threads() -> usize {
-    (rayon::current_num_threads() / RUNNING.load(Ordering::Relaxed).max(1)).max(1)
+    threads_of(1)
+}
+
+/// The share of the threads that `queries` of the running queries have together.
+pub fn threads_of(queries: usize) -> usize {
+    let all = rayon::current_num_threads();
+    (all * queries / RUNNING.load(Ordering::Relaxed).max(1)).clamp(1, all)
 }

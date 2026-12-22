@@ -30,7 +30,10 @@ change stream from which it goes on.
   changes in MongoDB are not seen meanwhile. Merges of segments go on, because they free memory, but
   one that would take the process within 128 MB of the limit waits. When indexing on every thread
   could reach the pause mark, it takes one thread and one batch at a time, in segments of 8,000
-  documents. The store of an index caches a 32nd of the limit, from 16 to 128 MB. The limit is that of
+  documents. Memory that the index itself holds is not freed by waiting, so when the memory in use
+  has not fallen by 1 % of the limit for 15 s, one batch is indexed anyway and the wait starts again:
+  an index that needs more than the gate allows syncs slowly, but it never stops. The cache of pages
+  of vectors gives up its memory first: it only takes what is left below the resume mark. The store of an index caches a 32nd of the limit, from 16 to 128 MB. The limit is that of
   the control group (`memory.max`), or else the memory of the host. On a small server Java indexes more. Of 200,000 documents of 2.5 KB,
   Java indexed all within 1 GB and within 600 MB. The Rust mongot indexed 110,000 within 1 GB (140,000
   after a restart) and 49,000 within 600 MB, and then paused.
@@ -69,7 +72,7 @@ These are choices.
 | `numIndexingThreads` of `autoEmbedding.materializedView`, `numChangeStreamDecodingThreads` and `numEmbeddingThreads` start no threads. They limit how many batches of materialized views are written, how many batches of change stream events are decoded and how many requests go to the embedding provider at the same time, with Java's defaults. `numIndexingThreads` of `replication.mongodb` is the number of threads that index. | Work beyond the limit waits for its turn, as it waits for a thread in Java. |
 | `embeddingProviderRpsLimit` makes a request to the embedding provider wait for its turn. Java refuses the request at once with "Client side rate limit exceeded, retry it later" and counts it as one of the 50 retries of the batch. | Under the limit nothing differs. Above it, Java embeds fewer texts per second than the limit and can give up a batch and take it up again from the last checkpoint. Here the provider gets exactly the limit. |
 | A second view writer (`isAutoEmbeddingViewWriter: true` on two mongots) whose lease is out of date retries its commit with backoff. Java fails the commit with "Fails to update lease for ..." and runs the initial sync of the view again, on every commit. | In both, the second writer makes no progress and the first one's documents stay in the view. Java reads the whole source collection again on each attempt. |
-| Indexing pauses while the process uses more than 85 % of its memory limit or comes within 256 MB of it, and goes on 10 % of the limit lower. | Searches go on over an index that does not grow. The log says "Memory usage exceeded pause threshold, pausing indexing" and later "Memory usage fell below resume threshold, resuming indexing". Java has no such gate, because its index is on disk: it slows down instead. |
+| Indexing pauses while the process uses more than 85 % of its memory limit or comes within 256 MB of it, and goes on 10 % of the limit lower, or after 15 s in which memory did not fall, one batch at a time. | Searches go on over an index that grows slowly. The log says "Memory usage exceeded pause threshold, pausing indexing" and later "Memory usage fell below resume threshold, resuming indexing". Java has no such gate, because its index is on disk: it slows down instead. |
 | While a scan compares a materialized view with its source, the view is read between `_id` bounds written as `{"$literal": <id>}`. Java writes the bare `_id`. | Nothing for most collections. Java reads a string `_id` that starts with `$` as a field path and one that starts with `$$` as a variable. With such an `_id` in the source, its index never builds ([java-mongot-bugs.md](java-mongot-bugs.md) fault 19). Here it builds. |
 
 ## Unavoidable

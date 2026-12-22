@@ -10,6 +10,11 @@ use std::sync::{Arc, OnceLock};
 
 use quick_cache::sync::Cache;
 
+/// The bytes the cache holds before the memory monitor first sizes it.
+const FIRST_BYTES: u64 = 64 << 20;
+/// The pages of 4 kB that fit in [`FIRST_BYTES`].
+const FIRST_PAGES: usize = 16 << 10;
+
 /// The values of a page, as the cache holds them.
 #[derive(Debug, Clone)]
 pub enum Page {
@@ -46,6 +51,19 @@ pub fn page(id: u64, number: u64, caching: Caching, read: impl FnOnce() -> io::R
     }
 }
 
+/// Sets the bytes the cache holds at most: pages are dropped at once when it holds more.
+pub fn set_capacity(bytes: u64) {
+    if bytes != cache().capacity() {
+        cache().set_capacity(bytes);
+    }
+}
+
+/// The bytes of the pages in the cache.
+#[expect(clippy::cast_precision_loss, clippy::as_conversions, reason = "a size needs no exact count")]
+pub fn weight() -> f64 {
+    cache().weight() as f64
+}
+
 /// Whether `bytes` of pages take at most half of the cache, so that reading them all through it
 /// leaves room for others.
 pub fn fits(bytes: u64) -> bool {
@@ -79,14 +97,11 @@ pub fn write_checked(bytes: &[u8], out: &mut dyn io::Write) -> io::Result<()> {
     out.write_all(&crc32fast::hash(bytes).to_le_bytes())
 }
 
-/// Up to a 16th of the memory limit.
+/// The cache, at first of [`FIRST_BYTES`]; the memory monitor sizes it to the memory that is left.
 fn cache() -> &'static Cache<(u64, u64), Page, Weight> {
     static CACHE: OnceLock<Cache<(u64, u64), Page, Weight>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let bytes = crate::memory::page_cache_bytes();
-        // About as many entries as pages of 4 kB fit, which is what most pages weigh.
-        Cache::with_weighter((bytes / 4096).max(64), u64::try_from(bytes).unwrap_or(u64::MAX), Weight)
-    })
+    // About as many entries as pages of 4 kB fit, which is what most pages weigh; more fit later.
+    CACHE.get_or_init(|| Cache::with_weighter(FIRST_PAGES, FIRST_BYTES, Weight))
 }
 
 /// The bytes of a page.

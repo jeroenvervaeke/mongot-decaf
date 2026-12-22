@@ -1,9 +1,14 @@
 //! The memory monitor: it pauses indexing while the process is close to the memory it can have,
 //! so that a growing index stops growing instead of getting the process killed. Queries go on.
-//! Java has no such gate: its index is on disk and a lack of memory slows it down.
+//! Java has no such gate: its index is on disk and a lack of memory slows it down. The monitor
+//! also sizes the shared cache of pages of vectors to the memory that is left.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+use tokio::time::Instant;
+
+use crate::engine::pages;
 
 const MEGABYTE: f64 = 1024.0 * 1024.0;
 const LOGGER: &str = "com.xgen.mongot.monitor.PeriodicMemoryMonitor";
@@ -22,6 +27,18 @@ const WIDE: f64 = 512.0 * MEGABYTE;
 const MERGE_MARGIN: f64 = 128.0 * MEGABYTE;
 /// How far below the pause mark indexing goes on again, as a share of the limit.
 const RESUME_GAP: f64 = 0.1;
+/// How long indexing waits at a closed gate while memory does not fall before it indexes one
+/// batch anyway. Memory the index itself holds is not freed by waiting, and an index that never
+/// grows again never finishes its initial sync; a commit while paused offloads what it can first.
+const STUCK: Duration = Duration::from_secs(15);
+/// The share of the limit by which memory has to fall while indexing waits to count as falling.
+const FALLING: f64 = 0.01;
+/// The share of the limit that the cache of pages may take at most, when that memory is free.
+const CACHE_SHARE: f64 = 0.6;
+/// The smallest cache of pages, for the pages one search reads at once.
+const CACHE_MIN: f64 = 16.0 * MEGABYTE;
+/// The bytes the cache of pages leaves below the resume mark, so that it does not close the gate.
+const CACHE_MARGIN: f64 = 32.0 * MEGABYTE;
 
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static SHORT: AtomicBool = AtomicBool::new(false);
@@ -36,7 +53,9 @@ pub fn paused() -> bool {
 /// moment. A merge also runs while indexing pauses: its result takes less than its sources, about
 /// a quarter for segments of a batch, so merges are what frees memory.
 pub fn has_room(share: f64) -> bool {
-    resident() * (1.0 + share) <= limit() - MERGE_MARGIN
+    // The cache of pages gives its memory up within a second, so it does not count.
+    let cached = pages::weight();
+    (resident() - cached).max(0.0) * (1.0 + share) <= limit() - MERGE_MARGIN
 }
 
 /// True while indexing on every thread could take the process above the pause mark: indexing then
@@ -54,32 +73,23 @@ pub fn store_cache_bytes() -> usize {
     bytes
 }
 
-/// The cache of pages of vectors read from files, which every index shares: a 16th of the
-/// limit, at least 16 MB, and a quarter of what the limit has above 4 GB. Exact searches read
-/// every row, so with memory to spare the rows had better all fit.
-pub fn page_cache_bytes() -> usize {
-    let bytes = (limit() / 16.0 + (limit() - 4096.0 * MEGABYTE).max(0.0) / 4.0).max(16.0 * MEGABYTE);
-    // Positive, and far below the largest usize.
-    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::as_conversions, reason = "at least 16 MB")]
-    let bytes = bytes as usize;
-    bytes
-}
-
 /// Waits until indexing may go on. `index_id` is logged once when it has to wait.
 pub async fn wait_until_open(index_id: &str) {
     if !paused() {
         return;
     }
     crate::info!(LOGGER, "Indexing is paused until memory is freed", "indexId" => index_id);
-    while paused() {
-        tokio::time::sleep(PERIOD).await;
+    if wait_while(paused, resident, limit()).await == Opened::Stuck {
+        crate::warn!(LOGGER, "Memory is not freed while indexing is paused, indexing one batch", "indexId" => index_id);
     }
 }
 
-/// Reads the memory in use every second and sets the gate, until the task is aborted.
+/// Reads the memory in use every second, sets the gate and sizes the cache of pages, until the
+/// task is aborted.
 pub async fn monitor() {
     loop {
         let (used, limit) = (resident(), limit());
+        pages::set_capacity(cache_bytes(used, pages::weight(), limit));
         let was_paused = paused();
         let now_paused = update_gate(&PAUSED, used, limit);
         let short = used + WIDE > pause_mark(limit);
@@ -93,6 +103,43 @@ pub async fn monitor() {
         }
         tokio::time::sleep(PERIOD).await;
     }
+}
+
+/// Why a wait at the gate ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opened {
+    /// Memory fell below the resume mark.
+    Freed,
+    /// Memory did not fall for [`STUCK`].
+    Stuck,
+}
+
+/// Waits while `paused`, and at most [`STUCK`] after `used` last fell by a [`FALLING`] share of
+/// `limit`.
+async fn wait_while(paused: impl Fn() -> bool, used: impl Fn() -> f64, limit: f64) -> Opened {
+    let (mut lowest, mut since) = (used(), Instant::now());
+    while paused() {
+        if since.elapsed() >= STUCK {
+            return Opened::Stuck;
+        }
+        tokio::time::sleep(PERIOD).await;
+        let now = used();
+        if now < lowest - FALLING * limit {
+            (lowest, since) = (now, Instant::now());
+        }
+    }
+    Opened::Freed
+}
+
+/// The bytes the cache of pages may hold: what is left below the resume mark beside the memory
+/// in use without the `cached` bytes, within its smallest size and its share of the limit.
+fn cache_bytes(used: f64, cached: f64, limit: f64) -> u64 {
+    let free = resume_mark(limit) - (used - cached).max(0.0) - CACHE_MARGIN;
+    let bytes = free.min(CACHE_SHARE * limit).max(CACHE_MIN);
+    // Positive by the floor, and far below the largest u64.
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::as_conversions, reason = "at least CACHE_MIN")]
+    let bytes = bytes as u64;
+    bytes
 }
 
 /// The bytes in use above which indexing pauses.
@@ -142,6 +189,40 @@ mod tests {
         let (paused, megabyte) = (AtomicBool::new(false), 1024.0 * 1024.0);
         let seen = [700.0, 780.0, 680.0, 650.0].map(|used| update_gate(&paused, used * megabyte, 1024.0 * megabyte));
         assert_eq!(seen, [false, true, true, false]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_gate_lets_indexing_go_on_when_memory_does_not_fall() {
+        let opened = tokio::time::timeout(STUCK * 4, wait_while(|| true, || 300.0 * MEGABYTE, 512.0 * MEGABYTE)).await;
+        assert_eq!(opened, Ok(Opened::Stuck));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_gate_waits_while_memory_falls() {
+        let started = Instant::now();
+        let used = move || 500.0 * MEGABYTE - started.elapsed().as_secs_f64() * 10.0 * MEGABYTE;
+        let opened = tokio::time::timeout(STUCK * 2, wait_while(|| true, used, 512.0 * MEGABYTE)).await;
+        assert!(opened.is_err(), "{opened:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_open_gate_does_not_wait() {
+        assert_eq!(wait_while(|| false, || 0.0, 512.0 * MEGABYTE).await, Opened::Freed);
+    }
+
+    #[rstest::rstest]
+    #[case::the_rows_fit_beside_the_index(1024.0, 260.0, 0.0, 373.6)]
+    #[case::the_cache_counts_as_free(1024.0, 560.0, 300.0, 373.6)]
+    #[case::a_small_limit_keeps_the_smallest_cache(512.0, 250.0, 0.0, 16.0)]
+    #[case::a_large_limit_caps_the_share(10240.0, 300.0, 0.0, 6144.0)]
+    fn the_cache_of_pages_takes_what_is_left_below_the_resume_mark(
+        #[case] limit: f64,
+        #[case] used: f64,
+        #[case] cached: f64,
+        #[case] expected: f64,
+    ) {
+        let bytes = cache_bytes(used * MEGABYTE, cached * MEGABYTE, limit * MEGABYTE);
+        assert!((bytes as f64 / MEGABYTE - expected).abs() < 1.0, "{} MB", bytes as f64 / MEGABYTE);
     }
 
     #[test]

@@ -20,7 +20,7 @@ mod node;
 mod norms;
 mod numbers;
 mod order;
-mod pages;
+pub mod pages;
 mod pattern;
 mod phrase;
 mod plan;

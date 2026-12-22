@@ -182,8 +182,9 @@ of the server, so the parts that answer commands depend on it and it on the part
   (`vector/saved.rs`, `engine/saved/chunks.rs`). A commit writes a chunk of the rows that are new;
   a chunk takes the place of the chunks before it that are no larger, so there are few, and a copy
   of the rows without the deleted ones starts a new chain. The rows in chunks are read through `engine/pages.rs`, a cache
-  of checked pages that every index shares: a 16th of the memory limit, and a quarter of what the
-  limit has above 4 GB. An exact search reads them with `Vectors::scan`, in runs of 64 pages: from
+  of checked pages that every index shares. The memory monitor sizes it every second to what is
+  left below the resume mark of the memory gate, less 32 MB, from 16 MB up to 60 % of the limit, so
+  that the rows stay in memory when there is room for them and give it up when indexing needs it. An exact search reads them with `Vectors::scan`, in runs of 64 pages: from
   the cache when the file takes at most half of it. Else a run with few accepted rows is read
   through the cache, page by page, and any other only for its pages with accepted rows and past the
   cache, so that a scan of more rows than the cache holds does not push out what other searches
