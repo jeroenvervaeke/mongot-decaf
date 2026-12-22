@@ -3,7 +3,7 @@
 //! Java has no such gate: its index is on disk and a lack of memory slows it down. The monitor
 //! also sizes the shared cache of pages of vectors to the memory that is left.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -33,6 +33,9 @@ const RESUME_GAP: f64 = 0.1;
 const STUCK: Duration = Duration::from_secs(15);
 /// The share of the limit by which memory has to fall while indexing waits to count as falling.
 const FALLING: f64 = 0.01;
+/// The share of the limit by which memory may grow, after a closed gate let a batch through, before
+/// indexing waits again: memory in use moves by some megabytes from one second to the next.
+const GROWING: f64 = 0.05;
 /// The share of the limit that the cache of pages may take at most, when that memory is free.
 const CACHE_SHARE: f64 = 0.6;
 /// The smallest cache of pages, for the pages one search reads at once.
@@ -41,6 +44,10 @@ const CACHE_MIN: f64 = 16.0 * MEGABYTE;
 const CACHE_MARGIN: f64 = 32.0 * MEGABYTE;
 
 static PAUSED: AtomicBool = AtomicBool::new(false);
+/// The memory in use, as bits of an f64, when a closed gate last let a batch through because
+/// memory did not fall; NaN when the gate opened since.
+static RELEASED: AtomicU64 = AtomicU64::new(NONE);
+const NONE: u64 = 0x7ff8_0000_0000_0000;
 static SHORT: AtomicBool = AtomicBool::new(false);
 
 /// True while the process uses too much memory to index more.
@@ -78,8 +85,12 @@ pub async fn wait_until_open(index_id: &str) {
     if !paused() {
         return;
     }
+    let (used, limit) = (resident(), limit());
+    if is_steady(&RELEASED, used, limit) {
+        return;
+    }
     crate::info!(LOGGER, "Indexing is paused until memory is freed", "indexId" => index_id);
-    if wait_while(paused, resident, limit()).await == Opened::Stuck {
+    if wait_while(paused, resident, limit, &RELEASED).await == Opened::Stuck {
         crate::warn!(LOGGER, "Memory is not freed while indexing is paused, indexing one batch", "indexId" => index_id);
     }
 }
@@ -95,6 +106,7 @@ pub async fn monitor() {
         let short = used + WIDE > pause_mark(limit);
         SHORT.store(short, Ordering::Relaxed);
         crate::engine::load::set_narrow(short);
+        crate::engine::load::set_closed(now_paused);
         let (used, limit) = (format!("{used:.0}"), format!("{limit:.0}"));
         if now_paused && !was_paused {
             crate::warn!(LOGGER, "Memory usage exceeded pause threshold, pausing indexing", "usedBytes" => used, "limitBytes" => limit);
@@ -112,23 +124,39 @@ enum Opened {
     Freed,
     /// Memory did not fall for [`STUCK`].
     Stuck,
+    /// Memory fell back to where it was when the gate last let a batch through ([`is_steady`]).
+    Settled,
 }
 
-/// Waits while `paused`, and at most [`STUCK`] after `used` last fell by a [`FALLING`] share of
-/// `limit`.
-async fn wait_while(paused: impl Fn() -> bool, used: impl Fn() -> f64, limit: f64) -> Opened {
+/// Waits while `paused`, until `used` is steady again, and at most [`STUCK`] after it last fell by
+/// a [`FALLING`] share of `limit`.
+async fn wait_while(paused: impl Fn() -> bool, used: impl Fn() -> f64, limit: f64, released: &AtomicU64) -> Opened {
     let (mut lowest, mut since) = (used(), Instant::now());
     while paused() {
         if since.elapsed() >= STUCK {
+            released.store(used().to_bits(), Ordering::Relaxed);
             return Opened::Stuck;
         }
         tokio::time::sleep(PERIOD).await;
         let now = used();
+        if is_steady(released, now, limit) {
+            return Opened::Settled;
+        }
         if now < lowest - FALLING * limit {
             (lowest, since) = (now, Instant::now());
         }
     }
+    released.store(NONE, Ordering::Relaxed);
     Opened::Freed
+}
+
+/// Whether memory stayed near where it was when a closed gate last let a batch through, within a
+/// [`GROWING`] share of `limit`, and leaves a merge its margin: indexing then goes on one batch
+/// after the other without a wait, since waiting would not free memory. Memory that grows past
+/// that waits [`STUCK`] again, and the level it then has counts.
+fn is_steady(released: &AtomicU64, used: f64, limit: f64) -> bool {
+    let level = f64::from_bits(released.load(Ordering::Relaxed));
+    used <= level + GROWING * limit && used <= limit - MERGE_MARGIN
 }
 
 /// The bytes the cache of pages may hold: what is left below the resume mark beside the memory
@@ -193,7 +221,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_closed_gate_lets_indexing_go_on_when_memory_does_not_fall() {
-        let opened = tokio::time::timeout(STUCK * 4, wait_while(|| true, || 300.0 * MEGABYTE, 512.0 * MEGABYTE)).await;
+        let released = AtomicU64::new(NONE);
+        let opened = tokio::time::timeout(STUCK * 4, wait_while(|| true, || 300.0 * MEGABYTE, 512.0 * MEGABYTE, &released)).await;
         assert_eq!(opened, Ok(Opened::Stuck));
     }
 
@@ -201,13 +230,41 @@ mod tests {
     async fn a_closed_gate_waits_while_memory_falls() {
         let started = Instant::now();
         let used = move || 500.0 * MEGABYTE - started.elapsed().as_secs_f64() * 10.0 * MEGABYTE;
-        let opened = tokio::time::timeout(STUCK * 2, wait_while(|| true, used, 512.0 * MEGABYTE)).await;
+        let opened = tokio::time::timeout(STUCK * 2, wait_while(|| true, used, 512.0 * MEGABYTE, &AtomicU64::new(NONE))).await;
         assert!(opened.is_err(), "{opened:?}");
     }
 
     #[tokio::test(start_paused = true)]
     async fn an_open_gate_does_not_wait() {
-        assert_eq!(wait_while(|| false, || 0.0, 512.0 * MEGABYTE).await, Opened::Freed);
+        assert_eq!(wait_while(|| false, || 0.0, 512.0 * MEGABYTE, &AtomicU64::new(NONE)).await, Opened::Freed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_batch_let_through_steady_memory_goes_on_and_growing_memory_waits() {
+        let (released, limit) = (AtomicU64::new(NONE), 512.0 * MEGABYTE);
+        assert!(!is_steady(&released, 300.0 * MEGABYTE, limit), "nothing was let through yet");
+        wait_while(|| true, || 300.0 * MEGABYTE, limit, &released).await;
+        assert!(is_steady(&released, 325.0 * MEGABYTE, limit));
+        assert!(!is_steady(&released, 327.0 * MEGABYTE, limit), "grew by more than 5 % of the limit");
+        wait_while(|| false, || 0.0, limit, &released).await;
+        assert!(!is_steady(&released, 300.0 * MEGABYTE, limit), "the gate opened since");
+    }
+
+    /// What a batch takes for a while, and gives back, does not make the next batch wait long.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_batch_let_through_memory_that_falls_back_goes_on() {
+        let (released, limit) = (AtomicU64::new(NONE), 512.0 * MEGABYTE);
+        wait_while(|| true, || 300.0 * MEGABYTE, limit, &released).await;
+        let started = Instant::now();
+        let used = move || 380.0 * MEGABYTE - started.elapsed().as_secs_f64() * 10.0 * MEGABYTE;
+        assert_eq!(wait_while(|| true, used, limit, &released).await, Opened::Settled);
+        assert!(started.elapsed() < STUCK, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn steady_memory_leaves_a_merge_its_margin() {
+        let (released, limit) = (AtomicU64::new((500.0 * MEGABYTE).to_bits()), 512.0 * MEGABYTE);
+        assert!(!is_steady(&released, 500.0 * MEGABYTE, limit));
     }
 
     #[rstest::rstest]

@@ -31,8 +31,10 @@ change stream from which it goes on.
   one that would take the process within 128 MB of the limit waits. When indexing on every thread
   could reach the pause mark, it takes one thread and one batch at a time, in segments of 8,000
   documents. Memory that the index itself holds is not freed by waiting, so when the memory in use
-  has not fallen by 1 % of the limit for 15 s, one batch is indexed anyway and the wait starts again:
-  an index that needs more than the gate allows syncs slowly, but it never stops. The cache of pages
+  has not fallen by 1 % of the limit for 15 s, one batch is indexed anyway. While memory then stays within 5 % of the limit of where it
+  was and 128 MB below the limit, or falls back there after a batch, the next batches follow
+  without the wait; when it grows past that, the wait starts again. An index that needs more than the gate allows syncs slowly, but it never
+  stops. The cache of pages
   of vectors gives up its memory first: it only takes what is left below the resume mark. The store of an index caches a 32nd of the limit, from 16 to 128 MB. The limit is that of
   the control group (`memory.max`), or else the memory of the host. On a small server Java indexes more. Of 200,000 documents of 2.5 KB,
   Java indexed all within 1 GB and within 600 MB. The Rust mongot indexed 110,000 within 1 GB (140,000

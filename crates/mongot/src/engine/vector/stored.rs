@@ -131,10 +131,11 @@ impl<T: Element> Vectors<T> {
     }
 
     /// Visits the accepted rows of `range` with their values, in order. A row whose values cannot
-    /// be read is left out. Rows in files come a page at a time: from the cache when all of their
-    /// file fits in it, else read past the cache in runs of pages, so that a scan of more rows than
-    /// the cache holds neither looks up every row nor pushes out what other searches read.
+    /// be read is left out. Rows in files come a page at a time: from the cache when all of the rows
+    /// fit in it, else read past the cache in runs of pages, so that a scan of more rows than the
+    /// cache holds neither looks up every row nor pushes out what other searches read.
     pub fn scan(&self, range: Range<usize>, accepted: impl Fn(usize) -> bool, mut visit: impl FnMut(usize, &[T])) {
+        let through = Through::of::<T>(self.width, self.rows);
         let mut row = range.start;
         while row < range.end {
             let (first, end) = (row - row % BLOCK, (row - row % BLOCK + BLOCK).min(range.end));
@@ -145,7 +146,6 @@ impl<T: Element> Vectors<T> {
                         let own = (row - first).max(extent.from)..(end - first).min(until);
                         let to_row = |at: usize| first + extent.from + at - extent.row;
                         let rows = extent.row + own.start.saturating_sub(extent.from)..extent.row + own.end.saturating_sub(extent.from);
-                        let through = Through::of::<T>(&extent.file);
                         extent.file.scan(rows, through, |at| accepted(to_row(at)), |at, values| visit(to_row(at), values));
                     }
                 }
@@ -439,8 +439,8 @@ enum Through {
 }
 
 impl Through {
-    fn of<T: Element>(file: &ChunkFile) -> Self {
-        if pages::fits(body_bytes::<T>(file.width, file.rows)) { Self::Cache } else { Self::Runs }
+    fn of<T: Element>(width: usize, rows: usize) -> Self {
+        if pages::fits(body_bytes::<T>(width, rows)) { Self::Cache } else { Self::Runs }
     }
 }
 

@@ -182,7 +182,7 @@ pub fn compact_within(engine: &RwLock<Engine>, has_room: impl Fn(f64) -> bool) {
             continue;
         }
         let vectors = read().vectors.clone();
-        let Some(mut upkeep) = load::indexing(|| vectors.upkeep()) else {
+        let Some(mut upkeep) = load::building(|| vectors.upkeep()) else {
             return;
         };
         drop(vectors);

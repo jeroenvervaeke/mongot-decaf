@@ -185,7 +185,7 @@ of the server, so the parts that answer commands depend on it and it on the part
   of checked pages that every index shares. The memory monitor sizes it every second to what is
   left below the resume mark of the memory gate, less 32 MB, from 16 MB up to 60 % of the limit, so
   that the rows stay in memory when there is room for them and give it up when indexing needs it. An exact search reads them with `Vectors::scan`, in runs of 64 pages: from
-  the cache when the file takes at most half of it. Else a run with few accepted rows is read
+  the cache when all the rows of the field take at most nine tenths of it. Else a run with few accepted rows is read
   through the cache, page by page, and any other only for its pages with accepted rows and past the
   cache, so that a scan of more rows than the cache holds does not push out what other searches
   read. `Files::restore(saved, empty)` reads them back and `Files::sweep(kept)`

@@ -64,10 +64,10 @@ pub fn weight() -> f64 {
     cache().weight() as f64
 }
 
-/// Whether `bytes` of pages take at most half of the cache, so that reading them all through it
-/// leaves room for others.
+/// Whether `bytes` of pages take at most nine tenths of the cache, so that reading them all
+/// through it keeps them there with room for some others.
 pub fn fits(bytes: u64) -> bool {
-    bytes <= cache().capacity() / 2
+    bytes <= cache().capacity() / 10 * 9
 }
 
 /// Whether the cache holds the page `number` of the file `id`.
