@@ -7,7 +7,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bson::{Bson, Document, Timestamp, doc};
+use bson::{Bson, Document, RawDocumentBuf, Timestamp, doc};
+use rayon::prelude::*;
 
 use super::durable::{Position, ScanPosition};
 use super::mongod::{Batch, Cause, Cursor, Failure, IDL_FAILED_TO_PARSE, INITIAL_SYNC_ID_MISMATCH, UNSUPPORTED_VERSION};
@@ -114,7 +115,7 @@ impl<T: Target> Attempt<'_, T> {
 
     /// Indexes the batches of a scan cursor until it ends or the window is over, and returns
     /// whether the cursor had more. While one batch is indexed the next one is fetched.
-    async fn read_scan(&mut self, mut cursor: Cursor, first: Batch<Document>) -> Result<bool, Failure> {
+    async fn read_scan(&mut self, mut cursor: Cursor, first: Batch<RawDocumentBuf>) -> Result<bool, Failure> {
         let deadline = Instant::now() + SCAN_WINDOW;
         if !cursor.is_open() {
             // An empty result can also mean the collection was dropped or renamed.
@@ -156,7 +157,7 @@ impl<T: Target> Attempt<'_, T> {
     }
 
     /// The batch that a scan cursor fetched, or why it could not.
-    async fn fetched(&mut self, next: Result<Batch<Document>, Failure>) -> Result<Batch<Document>, Failure> {
+    async fn fetched(&mut self, next: Result<Batch<RawDocumentBuf>, Failure>) -> Result<Batch<RawDocumentBuf>, Failure> {
         match next {
             Ok(batch) => Ok(batch),
             Err(failure) => {
@@ -167,8 +168,8 @@ impl<T: Target> Attempt<'_, T> {
         }
     }
 
-    async fn index_scanned(&mut self, batch: Batch<Document>) -> Result<(), Failure> {
-        let scanned = batch.documents.into_iter();
+    async fn index_scanned(&mut self, batch: Batch<RawDocumentBuf>) -> Result<(), Failure> {
+        let scanned = decode(&batch.documents)?.into_iter();
         let changes: Vec<Change> = scanned.map(|d| self.manager.source.scanned(d)).collect();
         let Some(Change::Upsert(last)) = changes.last() else {
             return Ok(());
@@ -235,12 +236,19 @@ impl<T: Target> Attempt<'_, T> {
 }
 
 /// The next batch of a scan cursor, timed for the meters.
-async fn more(mut cursor: Cursor, of_type: Arc<Batches>) -> (Cursor, Result<Batch<Document>, Failure>) {
+async fn more(mut cursor: Cursor, of_type: Arc<Batches>) -> (Cursor, Result<Batch<RawDocumentBuf>, Failure>) {
     let started = Instant::now();
     let next = cursor.more().await;
     SYNCS.scan_batches.since(started);
     of_type.fetched(started);
     (cursor, next)
+}
+
+/// Reads the documents of a scan batch on the indexing threads. Read on the thread that fetches,
+/// they made the next fetch wait as long as indexing the batch did.
+fn decode(documents: &[RawDocumentBuf]) -> Result<Vec<Document>, Failure> {
+    let read = || documents.par_iter().map(|raw| Document::try_from(raw.as_ref())).collect::<Result<Vec<_>, _>>();
+    tokio::task::block_in_place(|| crate::engine::load::indexing(read)).map_err(|_| Failure::malformed_reply())
 }
 
 /// The version gate of `AggregateCommandCollectionScanMongoClient`: resumable natural-order
@@ -291,6 +299,21 @@ mod tests {
     #[case(&[9, 0, 0, 0], true)]
     fn gates_natural_order_on_the_server_version(#[case] version: &[i32], #[case] allowed: bool) {
         assert_eq!(supports_natural_order(Some(version)), allowed);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scan_batch_is_read_in_order() {
+        let raws: Vec<RawDocumentBuf> = (0..100).map(|i| RawDocumentBuf::try_from(&doc! {"_id": i}).unwrap()).collect();
+        let read = decode(&raws).unwrap();
+        assert_eq!(read, (0..100).map(|i| doc! {"_id": i}).collect::<Vec<_>>());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_document_that_is_not_bson_is_a_malformed_reply() {
+        let element_of_unknown_type = RawDocumentBuf::from_bytes(vec![8, 0, 0, 0, 0x20, b'a', 0, 0]).unwrap();
+        assert!(
+            matches!(decode(&[element_of_unknown_type]), Err(failure) if failure.to_string() == Failure::malformed_reply().to_string())
+        );
     }
 
     #[test]

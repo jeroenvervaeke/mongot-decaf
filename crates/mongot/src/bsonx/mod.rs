@@ -330,6 +330,13 @@ impl FromRaw for Document {
     }
 }
 
+/// Kept as BSON, to be read into a [`Document`] later and off the thread that fetched it.
+impl FromRaw for RawDocumentBuf {
+    fn from_raw(raw: &RawDocument) -> Result<Self, String> {
+        Ok(raw.to_owned())
+    }
+}
+
 /// A list of documents, each read with [`FromRaw`]; for `deserialize_with`.
 pub fn raw_list<'de, D: de::Deserializer<'de>, T: FromRaw>(deserializer: D) -> Result<Vec<T>, D::Error> {
     let raws: Vec<RawDocumentBuf> = de::Deserialize::deserialize(deserializer)?;
