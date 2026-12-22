@@ -11,7 +11,9 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use super::load::Running;
+use rayon::prelude::*;
+
+use super::load::{self, Running};
 use super::node::Node;
 use super::node::{ANY, Hits};
 use super::plan::{self, plan};
@@ -71,45 +73,98 @@ impl Query {
     /// until there are `enough`; the windows that cannot hold a hit are then not visited.
     pub fn top(self, engine: &Engine, scope: Option<&str>, after: Option<(f32, DocId)>, limit: usize, enough: usize) -> Top {
         let _running = Running::start();
-        let mut best = BinaryHeap::with_capacity(limit.min(WINDOW));
-        let (mut total, mut found) = (0, Hits::default());
-        for (part, mut node) in engine.parts.iter().zip(plan(engine, &self.rewrite(), 1.0)) {
-            // Every matching document of such a segment is a hit, so they need not be visited.
-            let known = node.count().filter(|_| scope.is_none() && part.deletions == 0 && part.segment.embedded.is_empty());
-            total += known.unwrap_or_default();
-            for (window, live) in live(part, scope).take_while(|_| !stop::requested()) {
-                let full = best.len() >= limit;
-                let floor = best.peek().filter(|_| full).map_or(ANY, |Reverse((Score(score), _))| f64::from(*score));
-                if limit == 0 || node.bound(window) <= floor {
-                    if known.is_none() && total < enough {
-                        total += count(&node.docs(window, &live));
-                    }
-                    continue;
+        // Only while no other search runs: each segment on its own scores more than all after one
+        // another, which costs the throughput of many searches.
+        let alone = crate::metrics::server::SERVER.running.get() <= 1.0;
+        self.top_on(engine, Wanted { scope, after, limit, enough }, alone)
+    }
+
+    /// [`Query::top`], with the segments on many threads when `parallel`.
+    fn top_on(self, engine: &Engine, wanted: Wanted<'_>, parallel: bool) -> Top {
+        let query = self.rewrite();
+        let parts = engine.parts.iter().zip(plan(engine, &query, 1.0));
+        let (best, total) = if parallel && engine.parts.len() > 1 {
+            // Each segment keeps its own best hits, among which are the best of all, and counts
+            // until it has `enough`. The count shown is capped at `enough`: together they reach
+            // it exactly when one thread would, and below it each counted every match.
+            let stop = stop::current();
+            let one = |(part, node)| {
+                stop::carried(stop.clone(), || {
+                    let (mut best, mut total) = (BinaryHeap::new(), 0);
+                    wanted.search(part, node, &mut best, &mut total);
+                    (best, total)
+                })
+            };
+            let parts: Vec<_> = parts.collect();
+            let tops: Vec<_> = load::segments(|| parts.into_par_iter().map(one).collect());
+            let total = tops.iter().map(|(_, total)| total).sum();
+            let mut best = BinaryHeap::with_capacity(wanted.limit.min(WINDOW));
+            tops.into_iter().flat_map(|(hits, _)| hits).for_each(|hit| keep(&mut best, hit, wanted.limit));
+            (best, total)
+        } else {
+            let (mut best, mut total) = (BinaryHeap::with_capacity(wanted.limit.min(WINDOW)), 0);
+            parts.for_each(|(part, node)| wanted.search(part, node, &mut best, &mut total));
+            (best, total)
+        };
+        let hits = best.into_sorted_vec().into_iter().map(|Reverse((Score(score), Reverse(doc)))| (doc, score));
+        Top { hits: hits.collect(), count: total }
+    }
+}
+
+/// What [`Query::top`] wants.
+#[derive(Clone, Copy)]
+struct Wanted<'a> {
+    scope: Option<&'a str>,
+    after: Option<(f32, DocId)>,
+    limit: usize,
+    enough: usize,
+}
+
+/// A hit in the order of hits: the higher score, then the lower document.
+type Ranked = Reverse<(Score, Reverse<DocId>)>;
+
+impl Wanted<'_> {
+    /// Adds the best hits of a segment to `best` and its matches to `total`, as far as needed.
+    fn search(&self, part: &Part, mut node: Node<'_>, best: &mut BinaryHeap<Ranked>, total: &mut usize) {
+        let Self { scope, after, limit, enough } = *self;
+        // Every matching document of such a segment is a hit, so they need not be visited.
+        let known = node.count().filter(|_| scope.is_none() && part.deletions == 0 && part.segment.embedded.is_empty());
+        *total += known.unwrap_or_default();
+        let mut found = Hits::default();
+        for (window, live) in live(part, scope).take_while(|_| !stop::requested()) {
+            let full = best.len() >= limit;
+            let floor = best.peek().filter(|_| full).map_or(ANY, |Reverse((Score(score), _))| f64::from(*score));
+            if limit == 0 || node.bound(window) <= floor {
+                if known.is_none() && *total < enough {
+                    *total += count(&node.docs(window, &live));
                 }
-                if known.is_none() && total < enough {
-                    node.hits(window, &live, floor, &mut found);
-                    total += count(&found.docs);
-                } else {
-                    node.best(window, &live, floor, &mut found);
-                }
-                let first = part.base + narrow(window * WINDOW);
-                for slot in slots(&found.scored).filter(|slot| f64::from(found.score(*slot)) > floor) {
-                    let hit = Reverse((Score(found.score(slot)), Reverse(first + narrow(slot))));
-                    if after.is_some_and(|(score, doc)| hit.0 >= (Score(score), Reverse(doc))) {
-                        continue;
-                    }
-                    if best.len() < limit {
-                        best.push(hit);
-                    } else if best.peek().is_some_and(|worst| hit.0 > worst.0)
-                        && let Some(mut worst) = best.peek_mut()
-                    {
-                        *worst = hit;
-                    }
+                continue;
+            }
+            if known.is_none() && *total < enough {
+                node.hits(window, &live, floor, &mut found);
+                *total += count(&found.docs);
+            } else {
+                node.best(window, &live, floor, &mut found);
+            }
+            let first = part.base + narrow(window * WINDOW);
+            for slot in slots(&found.scored).filter(|slot| f64::from(found.score(*slot)) > floor) {
+                let hit = Reverse((Score(found.score(slot)), Reverse(first + narrow(slot))));
+                if after.is_none_or(|(score, doc)| hit.0 < (Score(score), Reverse(doc))) {
+                    keep(best, hit, limit);
                 }
             }
         }
-        let hits = best.into_sorted_vec().into_iter().map(|Reverse((Score(score), Reverse(doc)))| (doc, score));
-        Top { hits: hits.collect(), count: total }
+    }
+}
+
+/// Keeps `hit` among the `limit` best.
+fn keep(best: &mut BinaryHeap<Ranked>, hit: Ranked, limit: usize) {
+    if best.len() < limit {
+        best.push(hit);
+    } else if best.peek().is_some_and(|worst| hit.0 > worst.0)
+        && let Some(mut worst) = best.peek_mut()
+    {
+        *worst = hit;
     }
 }
 
@@ -172,7 +227,7 @@ mod tests {
     use bson::doc;
 
     use super::*;
-    use crate::engine::FieldName;
+    use crate::engine::{FieldName, Occur};
     use crate::stop::{Reason, Stop};
 
     /// The hits of the query for `word` in many documents, as far as it got with `cancelled` set.
@@ -194,5 +249,55 @@ mod tests {
     fn a_query_whose_stream_is_cancelled_visits_no_documents(#[case] ranked: bool) {
         assert_eq!(hits_with(false, ranked), (3 * WINDOW, Ok(())));
         assert_eq!(hits_with(true, ranked), (0, Err(Reason::Cancelled)));
+    }
+
+    /// Four segments of different sizes, with few distinct lengths and counts, so that many
+    /// scores tie across segments.
+    fn segments() -> Engine {
+        let mut engine = Engine::new("default", &doc! {"mappings": {"dynamic": true}});
+        let documents: Vec<_> = (0..12_000_i64)
+            .map(|id| {
+                let body = ["a", "b a", "c b", "a a c", "b"][usize::try_from(id % 5 + id % 3).unwrap() % 5];
+                doc! {"_id": id, "body": body}
+            })
+            .collect();
+        let segments = [0..2000, 2000..9000, 9000..9100, 9100..12_000].map(|range| engine.analyze(&documents[range])).into();
+        engine.merge(segments);
+        engine
+    }
+
+    fn should(words: &[&str]) -> Query {
+        Query::Boolean(words.iter().map(|word| (Occur::Should, Query::term(&FieldName::path("body"), word))).collect())
+    }
+
+    /// The best hits of the segments on many threads are those of one thread, ties included, and
+    /// so is the count up to `enough`.
+    #[rstest::rstest]
+    fn the_segments_on_many_threads_find_what_one_thread_finds(
+        #[values(vec!["a"], vec!["b"], vec!["a", "c"])] words: Vec<&str>,
+        #[values(0, 1, 10, 10_000)] limit: usize,
+        #[values(1, 500, usize::MAX)] enough: usize,
+        #[values(None, Some((1.0, 3000)))] after: Option<(f32, DocId)>,
+    ) {
+        let (engine, query) = (segments(), should(&words));
+        let wanted = Wanted { scope: None, after, limit, enough };
+        let (many, one) = (query.clone().top_on(&engine, wanted, true), query.top_on(&engine, wanted, false));
+        assert_eq!(many.hits, one.hits);
+        assert_eq!(many.count.min(enough), one.count.min(enough));
+    }
+
+    /// When one thread reaches `enough` in the second segment and counts no further, the
+    /// segments on many threads count to `enough` too.
+    #[rstest::rstest]
+    #[case::two_words(vec!["a", "c"])]
+    #[case::other_words(vec!["b", "c"])]
+    fn the_segments_on_many_threads_count_to_where_one_thread_stops(#[case] words: Vec<&str>, #[values(0, 10)] limit: usize) {
+        let (engine, query) = (segments(), should(&words));
+        let counts: Vec<usize> = query.clone().masks(&engine).iter().map(|docs| count(docs)).collect();
+        let enough = counts[0] + counts[1] / 2;
+        let wanted = Wanted { scope: None, after: None, limit, enough };
+        let (many, one) = (query.clone().top_on(&engine, wanted, true), query.clone().top_on(&engine, wanted, false));
+        assert!(one.count >= enough && one.count < counts.iter().sum(), "one thread stops counting in the second segment");
+        assert_eq!((many.count.min(enough), many.hits), (one.count.min(enough), one.hits));
     }
 }

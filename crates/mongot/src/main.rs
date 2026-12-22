@@ -66,7 +66,7 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 /// The stack of the threads that run commands. A query is a tree that is read, rewritten and run by
 /// functions that call themselves, and a full stack ends the process. Only what is used takes memory.
-const STACK_BYTES: usize = 64 << 20;
+pub(crate) const STACK_BYTES: usize = 64 << 20;
 
 fn main() -> ExitCode {
     std::panic::set_hook(Box::new(panics::logged));

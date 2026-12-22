@@ -130,16 +130,10 @@ fn a_scrape_shows_the_scrapes_before_it() {
 fn every_reference_meter_is_shown_or_listed_in_the_docs() {
     let _held = record_every_kind();
     server::SERVER.set_pool_size(1, 1);
-    // The meters of the process and the machine are made when they are first read, by readers
-    // that another test may be running at this moment.
-    let made = || registry::describe().iter().any(|(name, _)| name == "mongot_system_memory_pageSize_bytes");
-    for _ in 0..100 {
-        drop(render());
-        if made() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    // The meters of the process and the machine are made by their first update, which a reader of
+    // another test may be halfway through.
+    drop(render());
+    system::update_now();
     let mut shown: std::collections::HashSet<String> = registry::describe().into_iter().map(|(name, _)| name).collect();
     let names: Vec<&str> = REFERENCE.lines().filter_map(|line| line.split(' ').next()).collect();
     shown.extend(names.iter().filter(|name| MADE_WHERE_USED.iter().any(|made| name.starts_with(made))).map(|name| (*name).to_owned()));

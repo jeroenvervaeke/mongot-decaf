@@ -22,6 +22,12 @@ pub fn start(data_path: &Path) {
     before_reading(PERIOD, move || system.update(&data_path));
 }
 
+/// Makes every meter of the process and the machine now, as one update does.
+#[cfg(test)]
+pub(super) fn update_now() {
+    System::new().update(Path::new("/tmp"));
+}
+
 struct System {
     started: Instant,
     cpu_time: Arc<Counter>,

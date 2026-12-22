@@ -1,5 +1,6 @@
-//! The threads of the engine: queries share one pool, and indexing has another. In one pool, a
-//! query would wait until the work before it is done, and building a graph is long work.
+//! The threads of the engine: queries share one pool, indexing has another, and the segments of
+//! a query that are searched at once a third. In one pool, a query would wait until the work
+//! before it is done, and building a graph is long work.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{LazyLock, OnceLock};
@@ -17,6 +18,18 @@ pub fn indexing_threads() -> usize {
 
 /// `None` when the system refuses the threads; indexing then shares those of the queries.
 static INDEXING: LazyLock<Option<ThreadPool>> = LazyLock::new(|| ThreadPoolBuilder::new().num_threads(indexing_threads()).build().ok());
+
+/// The threads that search the segments of one query at once. They have the stack of the
+/// threads that run commands, because a query is run by functions that call themselves.
+static SEGMENTS: LazyLock<Option<ThreadPool>> = LazyLock::new(|| ThreadPoolBuilder::new().stack_size(crate::STACK_BYTES).build().ok());
+
+/// Runs `work` on the threads for the segments of one query, or on this thread without them.
+pub fn segments<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    match &*SEGMENTS {
+        Some(pool) => pool.install(work),
+        None => work(),
+    }
+}
 
 /// One thread, for indexing while memory is short: each thread holds a batch of its own.
 static ONE: LazyLock<Option<ThreadPool>> = LazyLock::new(|| ThreadPoolBuilder::new().num_threads(1).build().ok());
