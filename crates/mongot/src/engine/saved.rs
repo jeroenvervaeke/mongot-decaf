@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, ensure};
-use bson::{Bson, Document};
+use bson::Bson;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::segment::Part;
@@ -141,9 +142,10 @@ impl Files {
     /// The index that `saved` describes. `empty` gives what is not in the files: the name, the
     /// definition and the schema of the vectors.
     pub fn restore(&mut self, saved: &Saved, empty: Engine) -> Result<Engine> {
+        let segment_of = |saved: &SavedPart| self.read_segment(&saved.file).with_context(|| format!("segment {}", saved.file));
+        let segments: Vec<Segment> = saved.parts.par_iter().map(segment_of).collect::<Result<_>>()?;
         let mut parts = Vec::with_capacity(saved.parts.len());
-        for saved in &saved.parts {
-            let segment = self.read_segment(&saved.file).with_context(|| format!("segment {}", saved.file))?;
+        for (saved, segment) in saved.parts.iter().zip(segments) {
             ensure!(saved.deleted.len() == bit_set(segment.len()).len(), "the deletions of {} do not fit its documents", saved.file);
             let mut part = Part::new(segment);
             (part.base, part.deleted, part.deletions) = (saved.base, Arc::new(saved.deleted.clone()), saved.deletions);
@@ -377,12 +379,34 @@ pub mod values {
     }
 
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Option<Bson>>, D::Error> {
-        let decode = |bytes: Vec<u8>| {
-            let document: Document = bson::deserialize_from_slice(&bytes).map_err(serde::de::Error::custom)?;
-            document.get("").cloned().ok_or_else(|| serde::de::Error::custom("an _id without its value"))
-        };
-        let encoded = Vec::<Option<Vec<u8>>>::deserialize(deserializer)?;
-        encoded.into_iter().map(|bytes| bytes.map(decode).transpose()).collect()
+        let encoded = Vec::<Option<Value>>::deserialize(deserializer)?;
+        Ok(encoded.into_iter().map(|value| value.map(|Value(value)| value)).collect())
+    }
+
+    /// A value read straight from its BSON bytes. Reading a whole document around each one took
+    /// most of the time of a restore.
+    struct Value(Bson);
+
+    impl<'de> Deserialize<'de> for Value {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_bytes(ValueVisitor)
+        }
+    }
+
+    struct ValueVisitor;
+
+    impl serde::de::Visitor<'_> for ValueVisitor {
+        type Value = Value;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a value as a BSON document")
+        }
+
+        fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Value, E> {
+            let document = bson::RawDocument::from_bytes(bytes).map_err(E::custom)?;
+            let value = document.get("").map_err(E::custom)?.ok_or_else(|| E::custom("an _id without its value"))?;
+            Bson::try_from(value).map(Value).map_err(E::custom)
+        }
     }
 }
 

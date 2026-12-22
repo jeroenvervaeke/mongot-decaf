@@ -305,6 +305,20 @@ fn a_vector_index_uses_its_fields_and_their_ancestors(#[case] path: &str, #[case
     assert_eq!(source.witnessed_update(&read(event)), Some(expected));
 }
 
+/// The stored source of a vector index changes with any path that holds, is or lies below an
+/// included one, unlike Java (fault 20 of docs/java-mongot-bugs.md).
+#[rstest]
+#[case::the_included_path("meta", "meta", true)]
+#[case::below_the_included_path("meta", "meta.title", true)]
+#[case::above_the_included_path("meta.title", "meta", true)]
+#[case::beside_the_included_path("meta.title", "meta.year", false)]
+fn a_vector_index_uses_the_paths_of_its_stored_source(#[case] included: &str, #[case] path: &str, #[case] expected: bool) {
+    let field = doc! {"type": "vector", "path": "v", "numDimensions": 2, "similarity": "euclidean"};
+    let source = source(doc! {"fields": [field], "storedSource": {"include": [included]}});
+    let event = doc! {"operationType": "update", "documentKey": {"_id": 1}, "fullDocument": {"_id": 1}, "updateDescription": {"updatedFields": {path: 1}, "removedFields": []}};
+    assert_eq!(source.witnessed_update(&read(event)), Some(expected));
+}
+
 #[rstest]
 #[case::an_embedded_document_field("reviews.0.text", true)]
 #[case::the_embedded_documents("reviews", true)]

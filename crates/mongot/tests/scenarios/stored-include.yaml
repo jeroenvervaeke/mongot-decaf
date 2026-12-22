@@ -1,0 +1,29 @@
+# Updates of the stored source of a vector index, in the format of the conformance suite.
+# `view-lease.yaml` says how to run it. Java fails this scenario: its vector indexes skip every
+# update that changes no indexed field, stored ones included (fault 20 of docs/java-mongot-bugs.md).
+area: vector
+description: A vector index keeps the paths of its stored source up to date.
+scenarios:
+
+- id: vector.stored-source.update-below-an-included-path
+  title: Setting a field below an included path changes the stored source
+  source: [src/main/java/com/xgen/mongot/index/definition/VectorFieldDefinitionResolver.java]
+  tags: [replication]
+  setup:
+    mongod:
+      # returnStoredSource of a vector index needs MongoDB 8.2 or later.
+      minVersion: "8.2"
+      collections:
+      - ns: test.items
+        uuid: &items "09000000-0000-4000-8000-0000000000b1"
+        docs: [{_id: 1, v: [1.0, 0.0], meta: {title: old, year: 1}}]
+  steps:
+  - client: {stream: m, method: manage, send: {manageSearchIndex: items, collectionUUID: {$uuid: *items}, $db: test, userCommand: {createSearchIndexes: items, indexes: [{name: v, type: vectorSearch, definition: {storedSource: {include: [meta]}, fields: [{type: vector, path: v, numDimensions: 2, similarity: euclidean}]}}]}}}
+    expect: {reply: {$$partial: {ok: 1}}}
+  - wait: {index: {ns: test.items, name: v, status: READY}, timeoutMs: 90000}
+  - mongod: {update: {ns: test.items, filter: {_id: 1}, update: {$set: {meta.title: new}}}}
+  - wait:
+      until:
+        client: {stream: q, method: vectorSearch, send: {vectorSearch: items, $db: test, collectionUUID: {$uuid: *items}, index: v, path: v, queryVector: [1.0, 0.0], limit: 1, exact: true, returnStoredSource: true}}
+        expect: {reply: {$$partial: {ok: 1, cursor: {$$partial: {nextBatch: [{_id: 1, storedSource: {_id: 1, meta: {title: new, year: 1}}, $vectorSearchScore: 1.0}]}}}}}
+      timeoutMs: 30000

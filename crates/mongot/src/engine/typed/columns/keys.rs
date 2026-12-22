@@ -86,6 +86,15 @@ impl DenseKeys<'_> {
         let key = *self.keys.get(usize::try_from(doc.checked_sub(self.base)?).ok()?)?;
         Some(if self.double && f64::from_bits(sortable(key).cast_unsigned()).is_nan() { 0 } else { order_key(key) })
     }
+
+    /// Starts loading the key of a document of this segment into the caches, so that
+    /// [`DenseKeys::key`] of it soon after waits less. A hint only: it changes no result.
+    pub fn prefetch(&self, doc: DocId) {
+        let at = usize::try_from(doc.saturating_sub(self.base)).unwrap_or(usize::MAX);
+        if let Some(key) = self.keys.get(at) {
+            crate::engine::vector::kernels::prefetch(std::slice::from_ref(key));
+        }
+    }
 }
 
 impl<'a> Reader<'a> {

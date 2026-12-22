@@ -392,3 +392,43 @@ fn vector_query_latency() {
     run(&engine, "from files, again");
     run(&engine, "from files, third");
 }
+
+#[derive(Serialize, Deserialize)]
+struct Ids(#[serde(with = "values")] Vec<Option<Bson>>);
+
+/// The `_id`s come back as they were, whatever their type, and as the decoding through a whole
+/// document that the files were written for gives them.
+#[test]
+fn ids_of_every_type_are_read_back_unchanged() {
+    use bson::spec::BinarySubtype;
+    let ids = vec![
+        Some(Bson::Int32(-7)),
+        None,
+        Some(Bson::Int64(i64::MAX)),
+        Some(Bson::Double(-0.0)),
+        Some(Bson::Double(f64::NAN)),
+        Some(Bson::String("$café".into())),
+        Some(Bson::ObjectId(bson::oid::ObjectId::from_bytes([7; 12]))),
+        Some(Bson::DateTime(bson::DateTime::from_millis(-1))),
+        Some(Bson::Timestamp(bson::Timestamp { time: 1, increment: 2 })),
+        Some(Bson::Binary(bson::Binary { subtype: BinarySubtype::Generic, bytes: vec![0, 255] })),
+        Some(Bson::Binary(bson::Binary { subtype: BinarySubtype::Uuid, bytes: vec![1; 16] })),
+        Some(Bson::Binary(bson::Binary { subtype: BinarySubtype::BinaryOld, bytes: vec![2, 3] })),
+        Some(Bson::Decimal128(bson::Decimal128::from_bytes([9; 16]))),
+        Some(Bson::Document(doc! {"b": 1, "a": [1, "x", {"c": null}]})),
+        Some(Bson::Array(vec![Bson::Null, Bson::Boolean(true)])),
+        Some(Bson::Null),
+        Some(Bson::MinKey),
+        Some(Bson::MaxKey),
+        Some(Bson::Symbol("s".into())),
+        Some(Bson::RegularExpression(bson::Regex { pattern: "a.c".try_into().unwrap(), options: "ix".try_into().unwrap() })),
+        Some(Bson::JavaScriptCode("f()".into())),
+    ];
+    let bytes = postcard::to_stdvec(&Ids(ids.clone())).unwrap();
+    let Ids(read) = postcard::from_bytes(&bytes).unwrap();
+    let through_documents = |bytes: Vec<u8>| bson::deserialize_from_slice::<Document>(&bytes).unwrap().get("").cloned();
+    let encoded: Vec<Option<Vec<u8>>> = postcard::from_bytes(&bytes).unwrap();
+    let expected: Vec<Option<Bson>> = encoded.into_iter().map(|bytes| bytes.and_then(through_documents)).collect();
+    assert_eq!(format!("{read:?}"), format!("{expected:?}"));
+    assert_eq!(format!("{read:?}"), format!("{ids:?}"));
+}

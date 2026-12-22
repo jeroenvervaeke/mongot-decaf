@@ -42,6 +42,7 @@ terms:
 | 17 | Changing an index while its collection scan waits for mongod stops the process | medium |
 | 18 | The `lowerBound` count and the order of ties change from one index build to the next | low |
 | 19 | An auto-embedding index never builds when a source `_id` starts with `$$` | medium |
+| 20 | A vector index drops updates to fields it only stores | medium |
 
 ## 1. One `createSearchIndexes` keeps the server down
 
@@ -515,6 +516,25 @@ terms:
   shows the bare bound: `{$and: [{$expr: {$gte: ["$_id", "$000100"]}}, {$expr: {$lte: ["$_id",
   "$000100"]}}]}`.
 - **Suggested fix:** write the bound as `{$literal: <bound>}`, as the Rust mongot does.
+
+## 20. A vector index drops updates to fields it only stores
+
+- **Trigger:** a `vectorSearch` index with `storedSource: {include: ["title"]}` whose `fields`
+  do not contain `title`, on a collection (not a view). Then `updateOne` with
+  `{$set: {title: "new"}}` and nothing else.
+- **What happens:** the change event is judged not to touch the index and is skipped. A
+  `$vectorSearch` with `returnStoredSource: true` keeps returning the old `title` until some
+  later update touches a vector or filter field of the same document, or the index is rebuilt.
+- **Where:** `replication/mongodb/common/ChangeStreams.java` keeps an update only when a path in
+  its update description `isUsed` (lines 73 to 79). For search indexes,
+  `index/definition/SearchFieldDefinitionResolver.java` counts stored paths as used
+  (`getStoredSource().isPathToStored(path)`, line 78). For vector indexes,
+  `index/definition/VectorFieldDefinitionResolver.java` checks only the `fields` paths and the
+  `indexNamespace` path (lines 27 to 34), although `VectorIndexDefinition` has a `storedSource`
+  (line 98).
+- **How it was confirmed:** source only.
+- **Suggested fix:** let `VectorFieldDefinitionResolver.isUsed` also return true for
+  `storedSource` paths, as the search resolver does.
 
 ## Behaviour worth knowing
 

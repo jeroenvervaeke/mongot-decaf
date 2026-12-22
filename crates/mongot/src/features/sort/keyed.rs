@@ -104,6 +104,10 @@ const WALK: usize = 16;
 /// The same for matches in bit sets, in which a look up costs what reading a match costs.
 const FOUND_WALK: usize = 2;
 
+/// How many matches ahead the key of a match is asked for: enough to hide a load from memory
+/// behind the work on the matches between.
+const PREFETCH_AHEAD: usize = 16;
+
 /// Up to this many first hits are kept in a heap while the matches are read.
 const HEAP: usize = 1024;
 
@@ -184,7 +188,15 @@ impl Key {
             return None;
         }
         Some(parts.into_iter().flat_map(move |(keys, (_, docs))| {
-            docs.filter_map(move |doc| Some((keys.key(doc).map_or(no_data, number), usize::try_from(doc).ok()?)))
+            // The key of a match is mostly a cache miss, so it is asked for some matches ahead.
+            let docs: Vec<DocId> = docs.collect();
+            (0..docs.len()).filter_map(move |at| {
+                if let Some(ahead) = docs.get(at + PREFETCH_AHEAD) {
+                    keys.prefetch(*ahead);
+                }
+                let doc = *docs.get(at)?;
+                Some((keys.key(doc).map_or(no_data, number), usize::try_from(doc).ok()?))
+            })
         }))
     }
 

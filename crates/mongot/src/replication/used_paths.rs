@@ -10,8 +10,10 @@ use crate::definition::AUTO_EMBED_ROOT;
 pub enum UsedPaths {
     /// A search index uses a path that holds, is or lies below a mapped one.
     Mapped(Vec<String>),
-    /// A vector index uses a field and its ancestors (`VectorFieldDefinitionResolver.isUsed`).
-    Fields(Vec<String>),
+    /// A vector index uses its indexed fields and their ancestors
+    /// (`VectorFieldDefinitionResolver.isUsed`), and any path that holds, is or lies below a stored
+    /// one, which Java leaves out (fault 20 of docs/java-mongot-bugs.md).
+    Fields { indexed: Vec<String>, stored: Vec<String> },
 }
 
 impl UsedPaths {
@@ -19,7 +21,10 @@ impl UsedPaths {
     pub fn uses(&self, path: &str) -> bool {
         match self {
             Self::Mapped(used) => used.iter().any(|used| related(path, used)),
-            Self::Fields(used) => used.iter().any(|used| used == path || used.strip_prefix(path).is_some_and(|rest| rest.starts_with('.'))),
+            Self::Fields { indexed, stored } => {
+                let is_field_or_above = |used: &String| used == path || used.strip_prefix(path).is_some_and(|rest| rest.starts_with('.'));
+                indexed.iter().any(is_field_or_above) || stored.iter().any(|used| related(path, used))
+            }
         }
     }
 }
@@ -38,18 +43,16 @@ pub fn of(definition: &Document) -> Option<UsedPaths> {
         }
         matches!(mapping.get("dynamic"), None | Some(Bson::Boolean(false)))
     }
-    let mut paths = Vec::new();
     let stored = match definition.get("storedSource") {
         None | Some(Bson::Boolean(false)) => &[][..],
         Some(Bson::Document(stored)) => stored.get_array("include").ok()?.as_slice(),
         Some(_) => return None,
     };
-    paths.extend(stored.iter().filter_map(Bson::as_str).map(str::to_owned));
+    let mut paths: Vec<String> = stored.iter().filter_map(Bson::as_str).map(str::to_owned).collect();
     if let Ok(fields) = definition.get_array("fields") {
         let namespace = definition.get_document("indexNamespace").ok().into_iter();
         let indexed = fields.iter().filter_map(Bson::as_document).chain(namespace).filter_map(|field| field.get_str("path").ok());
-        paths.extend(indexed.map(str::to_owned));
-        return Some(UsedPaths::Fields(paths));
+        return Some(UsedPaths::Fields { indexed: indexed.map(str::to_owned).collect(), stored: paths });
     }
     mapped(definition.get_document("mappings").ok()?, "", &mut paths).then_some(UsedPaths::Mapped(paths))
 }
