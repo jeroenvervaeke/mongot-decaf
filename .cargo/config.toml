@@ -1,0 +1,10 @@
+[env]
+# Without huge pages an idle process takes 9 MB, and with them 120 MB where the system gives them to
+# everyone: jemalloc has many arenas, and each would fill a page of 2 MB.
+JEMALLOC_SYS_WITH_MALLOC_CONF = "thp:never"
+
+[build]
+# The image needs an x86-64-v2 CPU (SSE4.2, POPCNT): the bit sets of the engine count bits with
+# POPCNT. Every CPU that runs mongod 5.0 and later has it, since mongod needs AVX. AVX2 and FMA are
+# chosen at run time, where the vector kernels use them.
+rustflags = ["-C", "target-cpu=x86-64-v2"]

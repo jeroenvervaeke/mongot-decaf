@@ -57,6 +57,7 @@ These are choices.
 | Difference | What a user notices |
 | --- | --- |
 | Vector search compares the query with every vector, also for an approximate search. | The result is the exact one, whatever `numCandidates` says. A query takes longer with more vectors. A search over a graph is being built. It will replace this for approximate searches, and then `numCandidates` counts. |
+| The binary needs an x86-64-v2 CPU: SSE4.2 and POPCNT, which Intel CPUs have since Nehalem (2008) and AMD CPUs since Bulldozer (2011). | On an older CPU the process stops at once with an illegal instruction. Java runs on any x86-64 CPU. mongod 5.0 and later need AVX, which implies x86-64-v2. |
 | A document can be found as soon as its change is applied. Java shows changes at its refresh interval. | A write shows up earlier (source). |
 | Hits with the same score come in the order in which the documents were indexed, or in that of the index sort. | In Java the order depends on which indexing thread took a document. |
 | A `lowerBound` count is the exact count, but never more than max(threshold, batch size) + 1, unless the sort uses the score: then it is the exact count. | The number can differ from Java's, which depends on how the index is divided and changes between builds of the same index ([java-mongot-bugs.md](java-mongot-bugs.md) fault 18). Both are lower bounds. Where Java gives the same number on every build, it is ours. |

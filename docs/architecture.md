@@ -482,6 +482,19 @@ A failing score in the check shows a different lane order.
 `.cargo/config.toml` turns transparent huge pages off for jemalloc, which takes the idle memory from
 about 120 MB to 7 MB.
 
+The binary needs an x86-64-v2 CPU (SSE4.2 and POPCNT), which `.cargo/config.toml` sets for every
+build. The vector kernels pick AVX2 and FMA, or AVX-512, at run time. The release profile builds with
+fat LTO and one codegen unit.
+
+`scripts/image.sh` compiles with the profile in `pgo/mongot.profdata` when there is one, and
+without one otherwise. `scripts/pgo.sh` makes it again in one command: it builds an instrumented
+binary as `image.sh` builds, runs it under the searches and writes of `scripts/pgo-train.js`
+against a mongod in docker, and merges the profiles with the `llvm-profdata` of the pinned
+toolchain `nightly-2026-04-02`, whose LLVM 22.1.2 is the one of rustc 1.95 (install its
+`llvm-tools` component once). Run it after changes to the code. An older profile still builds:
+LLVM leaves out the functions that changed, and `image.sh` turns that warning off. A profile changes
+no result, only how fast the binary is.
+
 The MongoDB driver is patched, see `patches/README.md`. Run `scripts/driver.sh` once after a
 checkout and after `cargo clean`, before the first cargo command. `scripts/image.sh` runs it by
 itself.
