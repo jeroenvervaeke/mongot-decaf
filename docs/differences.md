@@ -103,7 +103,6 @@ under way, and none is promised.
 
 | Difference | What a user notices |
 | --- | --- |
-| `hnswOptions` and `indexingMethod` of a vector field describe the graph, which does not exist yet. | They change nothing. |
 | Logs and traces are not sent to an `otlp` endpoint, and the sampling settings of `tracing` are ignored. | The endpoint receives nothing. |
 | Not all metrics of the Java mongot exist: the meters of Java threads and the JVM, and those of Lucene internals and of features this server does not have. [metrics.md](metrics.md) lists every one with the reason. | A dashboard made for the Java mongot has gaps where it uses them. |
 | A request with several mistakes can report another one first. A missing field is reported after a wrong type in a later field. | The first error text differs. |
