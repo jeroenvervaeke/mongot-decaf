@@ -107,11 +107,18 @@ impl<'a> Boolean<'a> {
         }
     }
 
-    /// The sum of [`Boolean::bounds`], added in the same order.
+    /// The sum of [`Boolean::bounds`], added in the same order. The rare matches are in the order
+    /// of their clauses, so one pass over both finds those of each clause.
     pub(super) fn bound(&self, window: usize) -> f64 {
+        let mut rare = self.rare(window).iter().peekable();
         let bound = |(clause, (occur, node)): (usize, &(Occur, Node<'_>))| {
-            let own = if matches!(occur, Occur::Must | Occur::Should) { node.bound(window).max(0.0) } else { 0.0 };
-            self.rare_of(window, clause).iter().fold(own, |bound, rare| bound.max(f64::from(rare.score)))
+            let mut bound = if matches!(occur, Occur::Must | Occur::Should) { node.bound(window).max(0.0) } else { 0.0 };
+            while let Some(found) = rare.next_if(|found| found.clause <= clause) {
+                if found.clause == clause {
+                    bound = bound.max(f64::from(found.score));
+                }
+            }
+            bound
         };
         self.clauses.iter().enumerate().map(bound).sum()
     }
@@ -229,4 +236,34 @@ fn found_or_not(occur: Occur, docs: &Mask, found: &Mask) -> Mask {
     let mut kept = *docs;
     combine(&mut kept, found, |docs, found| if occur == Occur::MustNot { docs & !found } else { docs & found });
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use bson::doc;
+
+    use super::*;
+    use crate::engine::plan::plan;
+    use crate::engine::{Engine, FieldName, Query};
+
+    /// The bound of a window is the sum of the bounds of the clauses, bit for bit, also where a
+    /// clause has rare matches.
+    #[test]
+    fn the_bound_of_a_window_is_the_sum_of_the_bounds_of_its_clauses() {
+        let mut engine = Engine::new("default", &doc! {"mappings": {"dynamic": true}});
+        let body = |id: usize| match (id % 1000, id % 3) {
+            (0, _) => "a z",
+            (_, 0) => "a a b",
+            _ => "a",
+        };
+        let documents: Vec<_> = (0..3 * WINDOW).map(|id| doc! {"_id": i64::try_from(id).unwrap(), "body": body(id)}).collect();
+        engine.merge(vec![engine.analyze(&documents)]);
+        let words = ["b", "z", "a"].map(|word| (Occur::Should, Query::term(&FieldName::path("body"), word)));
+        let query = Query::Boolean(words.into());
+        let Some(Node::Boolean(boolean)) = plan(&engine, &query, 1.0).into_iter().next() else { panic!("a boolean node") };
+        assert!((0..3).any(|window| !boolean.rare(window).is_empty()), "some window has rare matches");
+        for window in 0..3 {
+            assert_eq!(boolean.bound(window).to_bits(), boolean.bounds(window).iter().sum::<f64>().to_bits());
+        }
+    }
 }

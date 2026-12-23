@@ -22,6 +22,12 @@ use super::window::{Mask, WINDOW, at, bit_set, combine, count, insert, narrow, s
 use super::{DocId, Engine, Matches, Query};
 use crate::stop;
 
+#[cfg(test)]
+thread_local! {
+    /// How often searches on this thread spread their segments over many threads.
+    static SPREADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The best matches of a query, and how many there are.
 #[derive(Debug, PartialEq)]
 pub struct Top {
@@ -79,11 +85,18 @@ impl Query {
         self.top_on(engine, Wanted { scope, after, limit, enough }, alone)
     }
 
-    /// [`Query::top`], with the segments on many threads when `parallel`.
+    /// [`Query::top`], with the segments on many threads when `parallel` and they search for
+    /// their matches.
     fn top_on(self, engine: &Engine, wanted: Wanted<'_>, parallel: bool) -> Top {
         let query = self.rewrite();
-        let parts = engine.parts.iter().zip(plan(engine, &query, 1.0));
-        let (best, total) = if parallel && engine.parts.len() > 1 {
+        let nodes = plan(engine, &query, 1.0);
+        // A node that knows its matches without looking for them, a single term or a set, finds
+        // its best hits fast with the bounds of the windows: waking the threads would take longer.
+        let spread = parallel && engine.parts.len() > 1 && nodes.iter().any(|node| node.count().is_none());
+        #[cfg(test)]
+        SPREADS.with(|spreads| spreads.set(spreads.get() + usize::from(spread)));
+        let parts = engine.parts.iter().zip(nodes);
+        let (best, total) = if spread {
             // Each segment keeps its own best hits, among which are the best of all, and counts
             // until it has `enough`. The count shown is capped at `enough`: together they reach
             // it exactly when one thread would, and below it each counted every match.
@@ -284,6 +297,18 @@ mod tests {
         let (many, one) = (query.clone().top_on(&engine, wanted, true), query.top_on(&engine, wanted, false));
         assert_eq!(many.hits, one.hits);
         assert_eq!(many.count.min(enough), one.count.min(enough));
+    }
+
+    /// A search for one term stays on its thread even when it runs alone, and a search for more
+    /// terms spreads.
+    #[rstest::rstest]
+    #[case::one_term(vec!["a"], 0)]
+    #[case::two_terms(vec!["a", "c"], 1)]
+    fn only_a_search_that_looks_for_its_matches_spreads_its_segments(#[case] words: Vec<&str>, #[case] spreads: usize) {
+        let (engine, query) = (segments(), should(&words));
+        let before = SPREADS.with(std::cell::Cell::get);
+        query.top_on(&engine, Wanted { scope: None, after: None, limit: 10, enough: usize::MAX }, true);
+        assert_eq!(SPREADS.with(std::cell::Cell::get) - before, spreads);
     }
 
     /// When one thread reaches `enough` in the second segment and counts no further, the
