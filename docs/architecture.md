@@ -486,22 +486,33 @@ A failing score in the check shows a different lane order.
 
 ## Building
 
+`scripts/image.sh [tag] [amd64|arm64]` builds the image from this checkout, for example
+`scripts/image.sh mongot-decaf:dev`. It needs only docker: it compiles in `rust:1.95-bookworm`,
+the distribution of the image, so the binary links against the image's glibc. `arm64` cross-compiles
+the image for arm64, and `scripts/push.sh` publishes an amd64 and an arm64 image under one name. Set
+`CARGO_BUILD_JOBS` to use fewer cores.
+
 `.cargo/config.toml` turns transparent huge pages off for jemalloc, which takes the idle memory from
-about 120 MB to 7 MB.
+about 120 MB to 7 MB. It also makes the amd64 binary need an x86-64-v2 CPU (SSE4.2 and POPCNT). The
+vector kernels pick AVX2 and FMA, or AVX-512, at run time. The release profile builds with fat LTO
+and one codegen unit.
 
-The binary needs an x86-64-v2 CPU (SSE4.2 and POPCNT), which `.cargo/config.toml` sets for every
-build. The vector kernels pick AVX2 and FMA, or AVX-512, at run time. The release profile builds with
-fat LTO and one codegen unit.
+The image has the licences in `/mongot-on-prem/licenses`: our own, those of the embedded data
+(`resources/THIRD-PARTY.md`), of the Rust standard library, and of every crate. `scripts/licences.py`
+writes the last from the sources of the crates, and names the ones that need a look.
 
-`scripts/image.sh` compiles with the profile in `pgo/mongot.profdata` when there is one, and
-without one otherwise. `scripts/pgo.sh` makes it again in one command: it builds an instrumented
-binary as `image.sh` builds, runs it under the searches and writes of `scripts/pgo-train.js`
-against a mongod in docker, and merges the profiles with the `llvm-profdata` of the pinned
-toolchain `nightly-2026-04-02`, whose LLVM 22.1.2 is the one of rustc 1.95 (install its
-`llvm-tools` component once). Run it after changes to the code. An older profile still builds:
-LLVM leaves out the functions that changed, and `image.sh` turns that warning off. A profile changes
-no result, only how fast the binary is.
+`scripts/image.sh` compiles the amd64 binary with the profile in `pgo/mongot.profdata` when there is
+one, and without one otherwise. `scripts/pgo.sh` makes it again in one command: it builds an
+instrumented binary exactly as `image.sh` builds, runs it under the searches and writes of
+`scripts/pgo-train.js` against a mongod in docker, and merges the profiles with the `llvm-profdata`
+of the pinned toolchain `nightly-2026-04-02`, whose LLVM 22.1.2 is the one of rustc 1.95 (install
+its `llvm-tools` component once). The profile names functions by the hashes of the crates, which
+change with the workspace layout and the `--target` flag. So a profile only fits a binary that is
+built from the same layout with the same command, which is why both scripts build the same way. Run
+`pgo.sh` after changes to the code. An older profile still builds: LLVM leaves out the functions that
+changed, and `image.sh` lists them as warnings ("no profile data available for function"). A
+profile changes no result, only how fast the binary is.
 
 The MongoDB driver is patched, see `patches/README.md`. Run `scripts/driver.sh` once after a
-checkout and after `cargo clean`, before the first cargo command. `scripts/image.sh` runs it by
-itself.
+checkout and after `cargo clean`, before the first cargo command. `scripts/image.sh` and
+`scripts/pgo.sh` run it by themselves.
