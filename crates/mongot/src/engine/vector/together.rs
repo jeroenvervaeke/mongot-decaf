@@ -6,7 +6,7 @@
 //! same rows that waited. Each search keeps its own query, rows and kernel, so its scores and hits
 //! are those that it finds alone.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use rayon::prelude::*;
 
@@ -36,11 +36,18 @@ struct Ticket {
     found: Mutex<Option<Vec<Near>>>,
 }
 
-/// The exact searches that wait for a pass, and the pass that runs.
+/// The exact searches that wait for a pass, and whether a pass runs. A search whose pass ended
+/// returns at once, also when the next pass has started meanwhile.
 #[derive(Default)]
 pub struct Passes {
-    waiting: Mutex<Vec<Arc<Ticket>>>,
-    running: Mutex<()>,
+    state: Mutex<State>,
+    ended: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    waiting: Vec<Arc<Ticket>>,
+    running: bool,
 }
 
 impl std::fmt::Debug for Passes {
@@ -55,33 +62,76 @@ impl Passes {
     pub fn scan(&self, ask: Ask, rows: &Rows<f32>) -> Vec<Near> {
         // A thread of the pool that blocks would hold up the pass that it waits for.
         if rayon::current_thread_index().is_some() {
-            return pass(rows, &[Arc::new(Ticket { ask, found: Mutex::new(None) })]).into_iter().next().unwrap_or_default();
+            return pass(rows, &[Arc::new(Ticket { ask, found: Mutex::new(None) })], 1).into_iter().next().unwrap_or_default();
         }
         let own = Arc::new(Ticket { ask, found: Mutex::new(None) });
-        lock(&self.waiting).push(own.clone());
-        let _running = lock(&self.running);
-        if let Some(found) = lock(&own.found).take() {
-            return found;
+        let mut state = lock(&self.state);
+        state.waiting.push(own.clone());
+        while state.running {
+            state = self.ended.wait(state).unwrap_or_else(PoisonError::into_inner);
+            if let Some(found) = lock(&own.found).take() {
+                return found;
+            }
         }
         // The own ticket is still waiting, unless a pass that took it failed.
+        let leading = self.lead(&mut state);
         let mut batch = vec![own.clone()];
-        {
-            let mut waiting = lock(&self.waiting);
-            waiting.retain(|ticket| !Arc::ptr_eq(ticket, &own));
-            batch.extend(waiting.extract_if(.., |ticket| ticket.ask.rows == own.ask.rows).take(MOST - 1));
-        }
-        let mut found = pass(rows, &batch).into_iter();
+        state.waiting.retain(|ticket| !Arc::ptr_eq(ticket, &own));
+        batch.extend(state.waiting.extract_if(.., |ticket| ticket.ask.rows == own.ask.rows).take(MOST - 1));
+        // The searches that wait meanwhile do not run, so the pass has their threads too.
+        let searches = batch.len() + state.waiting.len();
+        drop(state);
+        let mut found = pass(rows, &batch, searches).into_iter();
         let own_found = found.next().unwrap_or_default();
         batch.iter().skip(1).zip(found).for_each(|(ticket, found)| *lock(&ticket.found) = Some(found));
+        drop(leading);
         own_found
+    }
+
+    /// Marks a pass as running until the guard is dropped, also when the pass fails, and then
+    /// wakes the searches that wait.
+    fn lead(&self, state: &mut State) -> Leading<'_> {
+        state.running = true;
+        Leading(self)
+    }
+
+    /// The pass that holds the ticket ends and the next starts before the searches wake.
+    #[cfg(test)]
+    fn hand_over(&self) {
+        let mut state = lock(&self.state);
+        state.running = false;
+        self.ended.notify_all();
+        state.running = true;
+    }
+
+    /// A pass that runs until the guard is dropped.
+    #[cfg(test)]
+    fn hold_pass(&self) -> Leading<'_> {
+        self.lead(&mut lock(&self.state))
+    }
+
+    #[cfg(test)]
+    fn take_waiting(&self) -> Option<Arc<Ticket>> {
+        lock(&self.state).waiting.pop()
+    }
+}
+
+/// A running pass of [`Passes`].
+struct Leading<'a>(&'a Passes);
+
+impl Drop for Leading<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.state).running = false;
+        self.0.ended.notify_all();
     }
 }
 
 /// Scores every row once for all searches of the batch, in parts as `rows::scan_values` does, and gives
 /// per search what it keeps of each part, one part after the other.
-fn pass(rows: &Rows<f32>, batch: &[Arc<Ticket>]) -> Vec<Vec<Near>> {
+/// The pass has the share of the threads of `searches` of the running queries.
+fn pass(rows: &Rows<f32>, batch: &[Arc<Ticket>], searches: usize) -> Vec<Vec<Near>> {
     let len = rows.len();
-    let parts = load::threads_of(batch.len()).min(len / SCAN).max(1);
+    let parts = load::threads_of(searches).min(len / SCAN).max(1);
     let part = |part: usize| {
         let of = |part: usize| len * part / parts;
         let mut nearest: Vec<Nearest> = batch.iter().map(|ticket| Nearest::new(ticket.ask.keep)).collect();
@@ -121,10 +171,30 @@ mod tests {
         Ask { rows: (0, 0), score, accepted, keep }
     }
 
-    /// One pass for several searches gives each what a scan of its own gives, with the rows it
-    /// may find, a vector that scores NaN or -0.0, and fewer rows than it keeps.
+    /// A search whose pass ended returns at once, also when the next pass started before it woke:
+    /// waiting for that pass would leave its thread idle and hold up its client.
     #[test]
-    fn a_pass_for_many_searches_scans_as_each_search_alone() {
+    fn a_search_whose_pass_ended_returns_while_the_next_pass_runs() {
+        let engine = engine(10);
+        let (rows, passes) = (&engine.vectors.columns[0].floats, Passes::default());
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let running = passes.hold_pass();
+            scope.spawn(|| sent.send(passes.scan(ask(1.0, None, 3), rows)).unwrap());
+            let ticket = loop {
+                match passes.take_waiting() {
+                    Some(ticket) => break ticket,
+                    None => std::thread::yield_now(),
+                }
+            };
+            *lock(&ticket.found) = Some(vec![Near(1.0, 7)]);
+            passes.hand_over();
+            assert_eq!(received.recv_timeout(std::time::Duration::from_secs(5)), Ok(vec![Near(1.0, 7)]));
+            drop(running);
+        });
+    }
+
+    fn engine(documents: i32) -> Engine {
         let definition = doc! {"fields": [{"type": "vector", "path": "v", "numDimensions": 2, "similarity": "euclidean"}]};
         let schema = Schema::from(&parse_stored(IndexKind::VectorSearch, &definition).unwrap());
         let mut engine = Engine::new("i", &definition).with_vectors(schema);
@@ -133,9 +203,17 @@ mod tests {
             1 => vec![-0.0, 0.0],
             _ => vec![f64::from(id % 13), f64::from(id % 5) / 4.0],
         };
-        let documents: Vec<_> = (0..5000).map(|id| doc! {"_id": id, "v": value(id)}).collect();
+        let documents: Vec<_> = (0..documents).map(|id| doc! {"_id": id, "v": value(id)}).collect();
         let read = engine.read(&documents.iter().collect::<Vec<_>>(), |_| ());
         read.into_iter().for_each(|(analyzed, _)| engine.append(analyzed));
+        engine
+    }
+
+    /// One pass for several searches gives each what a scan of its own gives, with the rows it
+    /// may find, a vector that scores NaN or -0.0, and fewer rows than it keeps.
+    #[test]
+    fn a_pass_for_many_searches_scans_as_each_search_alone() {
+        let engine = engine(5000);
         let rows = &engine.vectors.columns[0].floats;
         let some: Vec<u64> =
             (0..rows.len().div_ceil(64)).map(|word| 0x5555_0000_ffff_0f0f_u64.rotate_left(u32::try_from(word % 64).unwrap())).collect();
@@ -153,7 +231,7 @@ mod tests {
             found.sort_by(|a, b| b.cmp(a));
             found.iter().map(|near| (near.0.to_bits(), near.1)).collect::<Vec<_>>()
         };
-        for (alone, together) in alone.into_iter().zip(pass(rows, &batch)) {
+        for (alone, together) in alone.into_iter().zip(pass(rows, &batch, batch.len())) {
             assert_eq!(sorted(together), sorted(alone));
         }
     }
