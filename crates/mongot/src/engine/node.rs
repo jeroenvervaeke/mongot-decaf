@@ -8,9 +8,17 @@ use super::bm25::Scorer;
 use super::field::Term;
 use super::phrase::Phrase;
 use super::typed::{Checked, Column, Nearest};
-use super::window::{EMPTY, FULL, Mask, WINDOW, at, combine, count, insert, narrow, slots, window_of};
+use super::window::{EMPTY, FULL, Mask, WINDOW, at, combine, combine_window, count, insert, narrow, retain, slots};
 use super::{Expression, Matches, Occur};
 pub use boolean::Boolean;
+
+#[cfg(test)]
+thread_local! {
+    /// How many documents single terms, and checks, on this thread were asked about to find those
+    /// that may score above a floor.
+    pub static TERMS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static CHECKS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// No score is below this.
 pub const ANY: f64 = f64::NEG_INFINITY;
@@ -43,6 +51,14 @@ impl Hits {
             *own = score;
         }
     }
+
+    /// Gives every document of `docs` the same score.
+    fn score_docs(&mut self, score: f32) {
+        let Self { docs, scores, .. } = self;
+        for slot in slots(docs) {
+            scores.get_mut(slot).into_iter().for_each(|own| *own = score);
+        }
+    }
 }
 
 /// A planned query on one segment.
@@ -67,23 +83,43 @@ pub enum Node<'a> {
 impl<'a> Node<'a> {
     /// The matching documents in a window that `accept` has.
     pub fn docs(&self, window: usize, accept: &Mask) -> Mask {
-        let mut found = EMPTY;
-        match self {
-            Self::Nothing => {}
-            Self::Same(docs, ..) => found = window_of(docs, window),
-            Self::Check(checked, _) => {
-                slots(accept).filter(|slot| checked.holds(narrow(window * WINDOW + slot))).for_each(|slot| insert(&mut found, slot))
-            }
-            Self::Scored(matches) => in_window(matches, window).for_each(|(slot, _)| insert(&mut found, slot)),
-            Self::Terms(terms, _) => terms.iter().for_each(|term| term.docs(window, accept, &mut found)),
-            Self::Phrase(phrase) => phrase.each(window, accept, |slot, _| insert(&mut found, slot)),
-            Self::Near(near) => found = near.docs(window),
-            Self::Constant(node, _) | Self::Function(node, ..) => found = node.docs(window, accept),
-            Self::Boolean(boolean) => found = boolean.docs(window, accept),
-            Self::DisMax(nodes, _) => nodes.iter().for_each(|node| combine(&mut found, &node.docs(window, accept), |a, b| a | b)),
-        }
-        combine(&mut found, accept, |a, b| a & b);
+        let mut found = *accept;
+        self.keep(window, &mut found);
         found
+    }
+
+    /// Keeps of `docs` the matching documents in a window. A mask is 512 bytes, so it is changed
+    /// in place rather than copied from clause to clause.
+    pub fn keep(&self, window: usize, docs: &mut Mask) {
+        let accept = |found: &Mask, docs: &mut Mask| combine(docs, found, |a, b| a & b);
+        match self {
+            Self::Nothing => *docs = EMPTY,
+            Self::Same(bits, ..) => combine_window(docs, bits, window, |a, b| a & b),
+            Self::Check(checked, _) => retain(docs, |slot| checked.holds(narrow(window * WINDOW + slot))),
+            Self::Scored(matches) => {
+                let mut found = EMPTY;
+                in_window(matches, window).for_each(|(slot, _)| insert(&mut found, slot));
+                accept(&found, docs);
+            }
+            Self::Terms(terms, _) => {
+                let mut found = EMPTY;
+                terms.iter().for_each(|term| term.docs(window, docs, &mut found));
+                *docs = found;
+            }
+            Self::Phrase(phrase) => {
+                let mut found = EMPTY;
+                phrase.each(window, docs, |slot, _| insert(&mut found, slot));
+                accept(&found, docs);
+            }
+            Self::Near(near) => accept(&near.docs(window), docs),
+            Self::Constant(node, _) | Self::Function(node, ..) => node.keep(window, docs),
+            Self::Boolean(boolean) => boolean.keep(window, docs),
+            Self::DisMax(nodes, _) => {
+                let mut found = EMPTY;
+                nodes.iter().for_each(|node| combine(&mut found, &node.docs(window, docs), |a, b| a | b));
+                *docs = found;
+            }
+        }
     }
 
     /// The matches in a window that may score above `floor`, with their scores, as [`Node::hits`]
@@ -109,16 +145,16 @@ impl<'a> Node<'a> {
             Self::Boolean(boolean) => return boolean.hits(window, accept, floor, hits),
             // The scores of the query inside are replaced by the values of the function.
             Self::Function(node, ..) => node.hits(window, accept, ANY, hits),
-            _ => hits.docs = self.docs(window, accept),
+            _ => {
+                hits.docs = *accept;
+                self.keep(window, &mut hits.docs);
+            }
         }
         hits.scored = hits.docs;
         match self {
             Self::Nothing | Self::Phrase(_) | Self::Boolean(_) => {}
             // Only the matching documents are read, and in a clause of a boolean query they are few.
-            Self::Same(_, _, score) | Self::Check(_, score) | Self::Constant(_, score) => {
-                let docs = hits.docs;
-                slots(&docs).for_each(|slot| hits.set(slot, *score));
-            }
+            Self::Same(_, _, score) | Self::Check(_, score) | Self::Constant(_, score) => hits.score_docs(*score),
             Self::Scored(matches) => in_window(matches, window).for_each(|(slot, score)| hits.set(slot, score)),
             Self::Terms(terms, scorer) => match terms.as_slice() {
                 [term] => {
@@ -268,24 +304,30 @@ impl<'a> Node<'a> {
 }
 
 impl Node<'_> {
-    /// The matching documents among `accept` that may score above `floor`.
-    fn above(&self, window: usize, accept: &Mask, floor: f64) -> Mask {
+    /// Keeps of `docs` the matching documents that may score above `floor`.
+    fn keep_above(&self, window: usize, docs: &mut Mask, floor: f64) {
+        #[cfg(test)]
+        match self {
+            Self::Terms(..) => TERMS_ASKED.with(|asked| asked.set(asked.get() + count(docs))),
+            Self::Check(..) => CHECKS_ASKED.with(|asked| asked.set(asked.get() + count(docs))),
+            _ => {}
+        }
         let Self::Terms(terms, scorer) = self else {
-            return self.docs(window, accept);
+            return self.keep(window, docs);
         };
         let [term] = terms.as_slice() else {
-            return self.docs(window, accept);
+            return self.keep(window, docs);
         };
         if floor <= 0.0 {
-            return self.docs(window, accept);
+            return self.keep(window, docs);
         }
         let (mut found, norms) = (EMPTY, term.norms(window));
-        term.each(window, accept, least_freq(*term, scorer, window, floor), |slot, posting| {
+        term.each(window, docs, least_freq(*term, scorer, window, floor), |slot, posting| {
             if f64::from(scorer.score(float(term.freq(posting)), norm(&norms, slot))) > floor {
                 insert(&mut found, slot);
             }
         });
-        found
+        *docs = found;
     }
 }
 

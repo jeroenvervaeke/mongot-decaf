@@ -306,4 +306,6 @@ fn row(presenter: &Presenter<'_>, hit: &Hit, sort_values: bool, token: Option<Or
 }
 
 #[cfg(test)]
+mod latency;
+#[cfg(test)]
 mod tests;

@@ -2,7 +2,7 @@
 
 use super::{ANY, Hits, Node, ROUNDING, float};
 use crate::engine::Occur;
-use crate::engine::window::{EMPTY, Mask, WINDOW, combine, contains, count, insert, is_empty, narrow, slots};
+use crate::engine::window::{EMPTY, Mask, Ranks, WINDOW, combine, contains, count, insert, is_empty, narrow, slots};
 
 /// Scoring fewer documents than this in a window takes less time than finding out which of them
 /// can be left out.
@@ -29,8 +29,9 @@ pub struct Boolean<'a> {
     /// They are collected once, because looking a rare term up in every window takes longer than
     /// reading it. Their places in `clauses` hold `Nothing`.
     rare: Vec<Vec<Rare>>,
-    /// What one clause finds, and the sums of the required and of the optional clauses. They
-    /// are kept from window to window because filling them takes time.
+    /// What one clause finds, and the sums of the required and of the optional clauses of the
+    /// documents being scored, in their order. They are kept from window to window because
+    /// filling them takes time.
     found: Hits,
     sums: Vec<(f64, f64)>,
     /// The clauses that are not optional, cheapest first, as `docs` asks them.
@@ -71,40 +72,50 @@ impl<'a> Boolean<'a> {
         self.rare.get(window).map_or(&[], Vec::as_slice)
     }
 
-    pub(super) fn docs(&self, window: usize, accept: &Mask) -> Mask {
-        let mut docs = *accept;
+    /// Keeps of `docs` the documents that match in a window.
+    pub(super) fn keep(&self, window: usize, docs: &mut Mask) {
         let clauses = || self.order.iter().filter_map(|clause| self.clauses.get(*clause));
         for (occur, node) in clauses() {
-            let found = node.docs(window, &docs);
-            docs = found_or_not(*occur, &docs, &found);
-            if is_empty(&docs) {
-                return docs;
+            if *occur == Occur::MustNot {
+                let found = node.docs(window, docs);
+                combine(docs, &found, |docs, found| docs & !found);
+            } else {
+                node.keep(window, docs);
+            }
+            if is_empty(docs) {
+                return;
             }
         }
-        let optional = || self.clauses.iter().filter(|(occur, _)| *occur == Occur::Should).map(|(_, node)| node.docs(window, &docs));
         let required = clauses().any(|(occur, _)| *occur != Occur::MustNot);
-        match self.minimum.max(u32::from(!required)) {
-            0 => docs,
+        let kept = match self.minimum.max(u32::from(!required)) {
+            0 => return,
             1 => {
                 let mut any = EMPTY;
                 self.rare(window).iter().for_each(|rare| insert(&mut any, rare.slot));
-                combine(&mut any, &docs, |a, b| a & b);
-                optional().for_each(|found| combine(&mut any, &found, |a, b| a | b));
+                combine(&mut any, docs, |a, b| a & b);
+                self.optional(window, docs).for_each(|found| combine(&mut any, &found, |a, b| a | b));
                 any
             }
             minimum => {
                 let mut counts = vec![0_u32; WINDOW];
-                for rare in self.rare(window).iter().filter(|rare| contains(&docs, rare.slot)) {
+                for rare in self.rare(window).iter().filter(|rare| contains(docs, rare.slot)) {
                     counts.get_mut(rare.slot).into_iter().for_each(|count| *count += 1);
                 }
-                for found in optional() {
+                for found in self.optional(window, docs) {
                     slots(&found).filter_map(|slot| counts.get_mut(slot).map(|count| *count += 1)).for_each(drop);
                 }
                 let mut enough = EMPTY;
                 counts.iter().enumerate().filter(|(_, count)| **count >= minimum).for_each(|(slot, _)| insert(&mut enough, slot));
                 enough
             }
-        }
+        };
+        *docs = kept;
+    }
+
+    /// What each optional clause finds among `docs`.
+    fn optional<'s>(&'s self, window: usize, docs: &'s Mask) -> impl Iterator<Item = Mask> + 's {
+        let should = self.clauses.iter().filter(|(occur, _)| *occur == Occur::Should);
+        should.map(move |(_, node)| node.docs(window, docs))
     }
 
     /// The sum of [`Boolean::bounds`], added in the same order. The rare matches are in the order
@@ -143,108 +154,155 @@ impl<'a> Boolean<'a> {
         rare.get(place(clause)..place(clause + 1)).unwrap_or_default()
     }
 
-    /// The documents among `docs` that may score above `floor`. A document that does, has in
-    /// every clause it matches more than the floor without the most the other clauses can add.
-    fn candidates(&self, window: usize, docs: &Mask, floor: f64) -> Mask {
+    /// Keeps of `docs` those that may score above `floor`. A document that does, has in every
+    /// clause it matches more than the floor without the most the other clauses can add.
+    /// Each clause keeps the documents that pass it, whatever else it is asked about, so the
+    /// optional clauses that a candidate needs are asked first when they cost less than the
+    /// required ones; the required ones are then asked only about the few documents left.
+    fn keep_candidates(&self, window: usize, docs: &mut Mask, floor: f64) {
         if floor == ANY || count(docs) < FEW {
-            return *docs;
+            return;
         }
         let bounds = self.bounds(window);
         let total = bounds.iter().sum::<f64>() * ROUNDING;
-        let mut candidates = *docs;
         let mut without_optional = 0.0;
         let mut optional = Vec::new();
         for (clause, ((occur, node), bound)) in self.clauses.iter().zip(&bounds).enumerate() {
             match occur {
-                Occur::Must => {
-                    candidates = node.above(window, &candidates, floor - (total - bound));
-                    without_optional += bound;
-                }
-                Occur::Should => optional.push((clause, node, bound)),
+                Occur::Must => without_optional += bound,
+                Occur::Should => optional.push((clause, node, *bound)),
                 Occur::Filter | Occur::MustNot => {}
             }
         }
-        if without_optional * ROUNDING > floor {
-            return candidates;
+        let needed = (without_optional * ROUNDING <= floor).then(|| needed(optional, without_optional, floor, total));
+        let required = || self.clauses.iter().zip(&bounds).filter(|((occur, _), _)| *occur == Occur::Must);
+        let keep_required = |docs: &mut Mask| {
+            for ((_, node), bound) in required() {
+                if is_empty(docs) {
+                    return;
+                }
+                node.keep_above(window, docs, floor - (total - bound));
+            }
+        };
+        let Some(needed) = needed else {
+            return keep_required(docs);
+        };
+        let optional_cost = needed.iter().map(|(_, node, _)| asking_cost(node)).fold(0, usize::saturating_add);
+        let required_cost = required().map(|((_, node), _)| asking_cost(node)).min().unwrap_or(usize::MAX);
+        if optional_cost < required_cost {
+            self.keep_any(window, &needed, docs);
+            keep_required(docs);
+        } else {
+            keep_required(docs);
+            self.keep_any(window, &needed, docs);
         }
-        // The optional clauses with the lowest bounds do not reach the floor together, so a
-        // candidate matches one of the others too.
-        optional.sort_by(|a, b| a.2.total_cmp(b.2));
-        let mut reach = without_optional;
-        let needed = optional.iter().skip_while(|(.., bound)| {
-            reach += *bound;
-            reach * ROUNDING <= floor
-        });
+    }
+
+    /// Keeps of `docs` those that match one of the `needed` optional clauses with more than its
+    /// least score.
+    fn keep_any(&self, window: usize, needed: &[(usize, &Node<'_>, f64)], docs: &mut Mask) {
         let mut any = EMPTY;
-        for (clause, node, bound) in needed {
-            let least = floor - (total - *bound);
-            let rare = self.rare_of(window, *clause).iter().filter(|rare| f64::from(rare.score) > least);
-            rare.filter(|rare| contains(&candidates, rare.slot)).for_each(|rare| insert(&mut any, rare.slot));
-            combine(&mut any, &node.above(window, &candidates, least), |a, b| a | b);
+        for (clause, node, least) in needed {
+            let rare = self.rare_of(window, *clause).iter().filter(|rare| f64::from(rare.score) > *least);
+            rare.filter(|rare| contains(docs, rare.slot)).for_each(|rare| insert(&mut any, rare.slot));
+            let mut found = *docs;
+            node.keep_above(window, &mut found, *least);
+            combine(&mut any, &found, |a, b| a | b);
         }
-        any
+        *docs = any;
     }
 
     /// Required clauses are summed in double, optional clauses are summed in double, and the two
     /// sums are added as floats.
     pub(super) fn hits(&mut self, window: usize, accept: &Mask, floor: f64, hits: &mut Hits) {
-        hits.docs = self.docs(window, accept);
-        hits.scored = self.candidates(window, &hits.docs, floor);
+        hits.docs = *accept;
+        self.keep(window, &mut hits.docs);
+        hits.scored = hits.docs;
+        self.keep_candidates(window, &mut hits.scored, floor);
         self.score(window, hits);
     }
 
     /// The same scores, of only the matches that may score above `floor`: the candidates are
     /// found first, and only they are matched against every clause.
     pub(super) fn best(&mut self, window: usize, accept: &Mask, floor: f64, hits: &mut Hits) {
-        let candidates = self.candidates(window, accept, floor);
-        hits.docs = self.docs(window, &candidates);
+        hits.docs = *accept;
+        self.keep_candidates(window, &mut hits.docs, floor);
+        self.keep(window, &mut hits.docs);
         hits.scored = hits.docs;
         self.score(window, hits);
     }
 
-    /// Scores the documents of `hits.scored`.
+    /// Scores the documents of `hits.scored`. The sums of a document are at its rank among them,
+    /// so that only as many are cleared as there are documents to score.
     fn score(&mut self, window: usize, hits: &mut Hits) {
         if is_empty(&hits.scored) {
             return;
         }
-        self.sums.resize(WINDOW, (0.0, 0.0));
+        let ranks = Ranks::new(&hits.scored);
+        self.sums.clear();
+        self.sums.resize(ranks.len(), (0.0, 0.0));
         let mut rare = self.rare.get(window).map_or(&[][..], Vec::as_slice).iter().peekable();
         for (clause, (occur, node)) in self.clauses.iter_mut().enumerate() {
             while let Some(rare) = rare.next_if(|rare| rare.clause == clause) {
-                if let Some((_, optional)) = self.sums.get_mut(rare.slot).filter(|_| contains(&hits.scored, rare.slot)) {
+                if let Some((_, optional)) = ranks.of(rare.slot).and_then(|rank| self.sums.get_mut(rank)) {
                     *optional += f64::from(rare.score);
                 }
             }
             if matches!(occur, Occur::Must | Occur::Should) && !matches!(node, Node::Nothing) {
-                node.hits(window, &hits.scored, ANY, &mut self.found);
+                node.hits(window, ranks.docs(), ANY, &mut self.found);
                 for slot in slots(&self.found.docs) {
-                    if let Some((required, optional)) = self.sums.get_mut(slot) {
+                    if let Some((required, optional)) = ranks.of(slot).and_then(|rank| self.sums.get_mut(rank)) {
                         *(if *occur == Occur::Must { required } else { optional }) += f64::from(self.found.score(slot));
                     }
                 }
             }
         }
+        let Hits { scored, scores, .. } = hits;
         #[expect(clippy::cast_possible_truncation, clippy::as_conversions, reason = "the double sums narrow to float, as in Lucene")]
-        for slot in slots(&hits.scored.clone()) {
-            let (required, optional) = self.sums.get_mut(slot).map(std::mem::take).unwrap_or_default();
-            hits.set(slot, required as f32 + optional as f32);
+        for (slot, (required, optional)) in slots(scored).zip(&self.sums) {
+            scores.get_mut(slot).into_iter().for_each(|score| *score = *required as f32 + *optional as f32);
         }
     }
 }
 
-fn found_or_not(occur: Occur, docs: &Mask, found: &Mask) -> Mask {
-    let mut kept = *docs;
-    combine(&mut kept, found, |docs, found| if occur == Occur::MustNot { docs & !found } else { docs & found });
-    kept
+/// The optional clauses of which a candidate matches one, each with the least score it needs
+/// there: the optional clauses with the lowest bounds do not reach the floor together, so a
+/// candidate matches one of the others too.
+fn needed<'n, 'a>(
+    mut optional: Vec<(usize, &'n Node<'a>, f64)>,
+    without_optional: f64,
+    floor: f64,
+    total: f64,
+) -> Vec<(usize, &'n Node<'a>, f64)> {
+    optional.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let mut reach = without_optional;
+    let needed = optional.into_iter().skip_while(|(.., bound)| {
+        reach += *bound;
+        reach * ROUNDING <= floor
+    });
+    needed.map(|(clause, node, bound)| (clause, node, floor - (total - bound))).collect()
+}
+
+/// Roughly how much work asking a clause about the documents of a window is. A check reads every
+/// document it is asked about, so it is asked last.
+fn asking_cost(node: &Node<'_>) -> usize {
+    match node {
+        Node::Check(..) => usize::MAX,
+        node => node.cost(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Bound;
+
     use bson::doc;
 
     use super::*;
+    use crate::engine::node::{CHECKS_ASKED, TERMS_ASKED};
     use crate::engine::plan::plan;
-    use crate::engine::{Engine, FieldName, Query};
+    use crate::engine::typed::Value;
+    use crate::engine::{Engine, FieldName, Predicate, Query};
 
     /// The bound of a window is the sum of the bounds of the clauses, bit for bit, also where a
     /// clause has rare matches.
@@ -265,5 +323,46 @@ mod tests {
         for window in 0..3 {
             assert_eq!(boolean.bound(window).to_bits(), boolean.bounds(window).iter().sum::<f64>().to_bits());
         }
+    }
+
+    /// 3 windows of documents with `a` in each, `b` in every 100th and `x` at `c` in every 100th
+    /// or in every other one.
+    fn tokens(x_every: usize) -> Engine {
+        let fields = doc! {"t": {"type": "string"}, "c": {"type": "token"}};
+        let mut engine = Engine::new("default", &doc! {"mappings": {"fields": fields}});
+        let document = |id: usize| {
+            let body = if id % 100 == 7 { "a b" } else { "a" };
+            let c = if id % x_every == 7 % x_every { "x" } else { "y" };
+            doc! {"_id": i64::try_from(id).unwrap(), "t": body, "c": c}
+        };
+        let documents: Vec<_> = (0..3 * WINDOW).map(document).collect();
+        engine.merge(vec![engine.analyze(&documents)]);
+        engine
+    }
+
+    /// Once the best hits need an optional clause, the cheaper of it and the required term is asked
+    /// about every candidate and the other only about those left: a term in every document only
+    /// about the documents of a rare value, and a check of a common value, which reads every
+    /// document it is asked about, only about the documents of a rare term. The hits stay those
+    /// of every match scored.
+    #[rstest::rstest]
+    #[case::common_term_and_rare_value("a", 100, &TERMS_ASKED, 3 * WINDOW / 100)]
+    #[case::rare_term_and_common_value("b", 2, &CHECKS_ASKED, 3 * WINDOW / 100)]
+    fn the_cheaper_clause_is_asked_first(
+        #[case] word: &str,
+        #[case] x_every: usize,
+        #[case] asked: &'static std::thread::LocalKey<std::cell::Cell<usize>>,
+        #[case] most: usize,
+    ) {
+        let engine = tokens(x_every);
+        let x = Value::Token("x".to_owned());
+        let equals = Query::Typed("c".to_owned(), Predicate::Range(Bound::Included(x.clone()), Bound::Included(x)));
+        let query = Query::Boolean(vec![(Occur::Must, Query::term(&FieldName::path("t"), word)), (Occur::Should, equals)]);
+        let before = asked.with(std::cell::Cell::get);
+        let top = query.clone().top(&engine, None, None, 3, 1);
+        assert!(asked.with(std::cell::Cell::get) - before <= most, "asked about {}", asked.with(std::cell::Cell::get) - before);
+        let mut all = query.run(&engine);
+        all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        assert_eq!(top.hits, all[..3].to_vec());
     }
 }

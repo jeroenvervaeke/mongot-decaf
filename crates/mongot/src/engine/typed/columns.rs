@@ -296,6 +296,8 @@ impl Columns {
             // entry up in value order, which misses the cache once per entry.
             match numbers_between(column, predicate) {
                 Some(keys) if selected.len() * DENSE.1 > column.docs.len() * DENSE.0 => column.insert_with_keys(&keys, &mut found),
+                // Every document has one entry, its own number: no need to look its document up.
+                _ if column.keys_by_doc().is_some() => selected.iter().for_each(|entry| insert(&mut found, at(*entry))),
                 _ => selected.iter().filter_map(|entry| column.docs.get(at(*entry))).for_each(|doc| insert(&mut found, at(*doc))),
             }
             unique &= selected.is_empty() || (entries == 0 && column.unique);

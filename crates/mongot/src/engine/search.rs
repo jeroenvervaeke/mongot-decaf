@@ -18,7 +18,7 @@ use super::node::Node;
 use super::node::{ANY, Hits};
 use super::plan::{self, plan};
 use super::segment::Part;
-use super::window::{Mask, WINDOW, at, bit_set, combine, count, insert, narrow, slots, window_of};
+use super::window::{EMPTY, Mask, WINDOW, at, bit_set, combine_window, count, insert, narrow, slots};
 use super::{DocId, Engine, Matches, Query};
 use crate::stop;
 
@@ -104,7 +104,7 @@ impl Query {
             let one = |(part, node)| {
                 stop::carried(stop.clone(), || {
                     let (mut best, mut total) = (BinaryHeap::new(), 0);
-                    wanted.search(part, node, &mut best, &mut total);
+                    wanted.search(part, node, &mut best, &mut total, &mut Hits::default());
                     (best, total)
                 })
             };
@@ -115,8 +115,8 @@ impl Query {
             tops.into_iter().flat_map(|(hits, _)| hits).for_each(|hit| keep(&mut best, hit, wanted.limit));
             (best, total)
         } else {
-            let (mut best, mut total) = (BinaryHeap::with_capacity(wanted.limit.min(WINDOW)), 0);
-            parts.for_each(|(part, node)| wanted.search(part, node, &mut best, &mut total));
+            let (mut best, mut total, mut found) = (BinaryHeap::with_capacity(wanted.limit.min(WINDOW)), 0, Hits::default());
+            parts.for_each(|(part, node)| wanted.search(part, node, &mut best, &mut total, &mut found));
             (best, total)
         };
         let hits = best.into_sorted_vec().into_iter().map(|Reverse((Score(score), Reverse(doc)))| (doc, score));
@@ -138,13 +138,15 @@ type Ranked = Reverse<(Score, Reverse<DocId>)>;
 
 impl Wanted<'_> {
     /// Adds the best hits of a segment to `best` and its matches to `total`, as far as needed.
-    fn search(&self, part: &Part, mut node: Node<'_>, best: &mut BinaryHeap<Ranked>, total: &mut usize) {
+    /// `found` is room for the hits of a window, which the segments share.
+    fn search(&self, part: &Part, mut node: Node<'_>, best: &mut BinaryHeap<Ranked>, total: &mut usize, found: &mut Hits) {
         let Self { scope, after, limit, enough } = *self;
         // Every matching document of such a segment is a hit, so they need not be visited.
         let known = node.count().filter(|_| scope.is_none() && part.deletions == 0 && part.segment.embedded.is_empty());
         *total += known.unwrap_or_default();
-        let mut found = Hits::default();
-        for (window, live) in live(part, scope).take_while(|_| !stop::requested()) {
+        let (windows, mut live) = (Live::new(part, scope), EMPTY);
+        for window in (0..windows.windows()).take_while(|_| !stop::requested()) {
+            windows.fill(window, &mut live);
             let full = best.len() >= limit;
             let floor = best.peek().filter(|_| full).map_or(ANY, |Reverse((Score(score), _))| f64::from(*score));
             if limit == 0 || node.bound(window) <= floor {
@@ -154,10 +156,10 @@ impl Wanted<'_> {
                 continue;
             }
             if known.is_none() && *total < enough {
-                node.hits(window, &live, floor, &mut found);
+                node.hits(window, &live, floor, found);
                 *total += count(&found.docs);
             } else {
-                node.best(window, &live, floor, &mut found);
+                node.best(window, &live, floor, found);
             }
             let first = part.base + narrow(window * WINDOW);
             for slot in slots(&found.scored).filter(|slot| f64::from(found.score(*slot)) > floor) {
@@ -214,22 +216,46 @@ fn everywhere(engine: &Engine, nodes: Vec<Node<'_>>) -> Matches {
 
 /// The windows of a segment, each with the live root documents, or those embedded at `scope`.
 pub(super) fn live(part: &Part, scope: Option<&str>) -> impl Iterator<Item = (usize, Mask)> {
-    let segment = &part.segment;
-    let wanted = match scope {
-        None => Cow::Borrowed(&segment.roots),
-        Some(scope) => {
-            let mut inside = bit_set(segment.len());
-            let embedded = segment.embedded.iter().filter(|(doc, embedded)| *embedded.path == *scope && part.is_live(**doc));
-            embedded.for_each(|(doc, _)| insert(&mut inside, at(*doc)));
-            Cow::Owned(inside)
-        }
-    };
-    (0..segment.len().div_ceil(WINDOW)).map(move |window| {
-        let mut live = window_of(&wanted, window);
-        // Only root documents are marked as deleted.
-        combine(&mut live, &window_of(&part.deleted, window), |wanted, deleted| wanted & !deleted);
-        (window, live)
+    let live = Live::new(part, scope);
+    (0..live.windows()).map(move |window| {
+        let mut docs = EMPTY;
+        live.fill(window, &mut docs);
+        (window, docs)
     })
+}
+
+/// The live root documents of a segment, or those embedded at `scope`, window by window.
+struct Live<'a> {
+    wanted: Cow<'a, [u64]>,
+    deleted: &'a [u64],
+    len: usize,
+}
+
+impl<'a> Live<'a> {
+    fn new(part: &'a Part, scope: Option<&str>) -> Self {
+        let segment = &part.segment;
+        let wanted = match scope {
+            None => Cow::Borrowed(segment.roots.as_slice()),
+            Some(scope) => {
+                let mut inside = bit_set(segment.len());
+                let embedded = segment.embedded.iter().filter(|(doc, embedded)| *embedded.path == *scope && part.is_live(**doc));
+                embedded.for_each(|(doc, _)| insert(&mut inside, at(*doc)));
+                Cow::Owned(inside)
+            }
+        };
+        Self { wanted, deleted: &part.deleted, len: segment.len() }
+    }
+
+    fn windows(&self) -> usize {
+        self.len.div_ceil(WINDOW)
+    }
+
+    /// Puts the documents of a window in `docs`, in place of what it had. Only root documents are
+    /// marked as deleted.
+    fn fill(&self, window: usize, docs: &mut Mask) {
+        combine_window(docs, &self.wanted, window, |_, wanted| wanted);
+        combine_window(docs, self.deleted, window, |wanted, deleted| wanted & !deleted);
+    }
 }
 
 #[cfg(test)]
