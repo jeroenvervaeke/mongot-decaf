@@ -30,6 +30,14 @@ const ROWS_PER_CANDIDATE: usize = 30;
 /// A walk looks for at least this many rows. It costs little, and a few more find the last of the
 /// nearest rows more often.
 const LEAST_BEAM: usize = 64;
+/// Lucene writes the vectors of a field to a new segment about every this many bytes of them, at
+/// mongot's default `ramBufferSizeMb` for a heap of a few GB, and walks the graph of every segment
+/// with a beam of `numCandidates`. The one graph here is walked with a beam as wide as those
+/// together: where neighbours are hard to tell apart, as among random vectors of many dimensions,
+/// what a walk finds grows with its beam, and a beam of `numCandidates` finds far fewer.
+const SEGMENT_BYTES: usize = 32 << 20;
+/// Lucene's `TieredMergePolicy` merges segments of about the same size once there are this many.
+const SEGMENTS_PER_TIER: usize = 10;
 /// Rows of deleted documents are dropped when there are more than this, and a third of all.
 const REMOVABLE: usize = 1_000;
 /// The least rows that are worth a thread of their own.
@@ -227,9 +235,16 @@ impl<T: Element> Rows<T> {
         }
         let accept = accepted.map(|rows| Accept { rows, share: allowed as f64 / self.len() as f64 });
         let prefetch = |row| kernels::prefetch(self.coarse.row(index(row)));
-        let mut found = self.graph.search(count.max(LEAST_BEAM), &|row, precision| near(index(row), precision), &prefetch, accept);
+        let least = count.max(LEAST_BEAM);
+        let mut found =
+            self.graph.search((least, least * self.segments(linked)), &|row, precision| near(index(row), precision), &prefetch, accept);
         found.extend(look(linked..self.len(), count));
         Some(found)
+    }
+
+    /// How many segments Lucene would walk for the first `rows` rows.
+    fn segments(&self, rows: usize) -> usize {
+        (rows * self.data.width() * T::SIZE).div_ceil(SEGMENT_BYTES).clamp(1, SEGMENTS_PER_TIER)
     }
 
     /// Whether rows wait to join the graph.
@@ -370,3 +385,7 @@ pub(super) fn bit(words: &[u64], row: usize) -> bool {
 pub fn index(number: u32) -> usize {
     usize::try_from(number).unwrap_or(usize::MAX)
 }
+
+#[cfg(test)]
+#[path = "rows_tests.rs"]
+mod tests;

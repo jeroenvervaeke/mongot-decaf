@@ -115,19 +115,21 @@ impl Graph {
         }
     }
 
-    /// The `count` accepted rows nearest to a query that a beam of `count` finds, nearest first.
+    /// The `count` accepted rows nearest to a query that a beam of `beam` finds, nearest first.
     /// `near` is how near a row is to the query, and `prefetch` gets a row ready to be compared
     /// with it coarsely.
     pub fn search(
         &self,
-        count: usize,
+        (count, beam): (usize, usize),
         near: &impl Fn(Row, Precision) -> f32,
         prefetch: &impl Fn(Row),
         accept: Option<Accept<'_>>,
     ) -> Vec<Near> {
         let mut visited = Visited::new(self.rows);
-        let found = self.walk(&mut visited, count, &Prefetched(|row| near(row, Precision::Coarse), prefetch), accept);
-        self.settle(&mut visited, &found, count, near, accept).0
+        let found = self.walk(&mut visited, beam.max(count), &Prefetched(|row| near(row, Precision::Coarse), prefetch), accept);
+        // Only the nearest are read in full.
+        let nearest = found.get(..count).unwrap_or(&found);
+        self.settle(&mut visited, nearest, count, near, accept).0
     }
 
     /// The search with one precision.
@@ -342,7 +344,7 @@ impl Graph {
                 continue;
             }
             let parents = self.search(
-                self.build_beam,
+                (self.build_beam, self.build_beam),
                 &|other, precision| near(row, other, precision),
                 &|_| (),
                 Some(Accept { rows: &reached, share: 1.0 }),
