@@ -5,8 +5,10 @@
 //! row, as a number that is greater for what is nearer. A clone shares the links: rows join the
 //! graph while queries walk it, and no query waits for that.
 
+mod bridges;
 mod links;
 mod nearest;
+mod spread;
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -33,6 +35,8 @@ const LOCKS: usize = 1 << 12;
 const SPARSE: f64 = 0.4;
 /// The least beam of a walk with so few accepted rows.
 const SPARSE_BEAM: usize = 200;
+/// How many rows of a layer that is looked at as a whole are asked for from memory at once.
+const PREFETCHED: usize = 16;
 /// How many rows of an upper layer the search of the next one starts from. With only the nearest
 /// row, as in Lucene, a walk misses some groups of vectors in a large graph, where Lucene would
 /// walk a graph per segment.
@@ -134,6 +138,12 @@ impl Graph {
 
     /// The search with one precision.
     fn walk(&self, visited: &mut Visited, count: usize, near: &impl Measure, accept: Option<Accept<'_>>) -> Vec<Near> {
+        let starts = self.starts(visited, near);
+        self.search_layer(visited, &starts, count, 0, near, accept)
+    }
+
+    /// The rows that the search of the bottom layer starts from, nearest first.
+    fn starts(&self, visited: &mut Visited, near: &impl Measure) -> Vec<Near> {
         let mut nearest = Vec::new();
         for layer in (1..=self.lowest_scanned()).rev() {
             nearest = self.look(visited, &nearest, UPPER_BEAM, layer, near);
@@ -141,7 +151,7 @@ impl Graph {
         if nearest.is_empty() {
             nearest.extend(self.entry().map(|entry| Near(near.near(entry), entry)));
         }
-        self.search_layer(visited, &nearest, count, 0, near, accept)
+        nearest
     }
 
     /// One of the rows of the highest layer.
@@ -161,7 +171,11 @@ impl Graph {
         match self.layers.get(layer - 1) {
             Some(rows) if rows.len() <= SCANNED || above.is_empty() => {
                 let mut nearest = Nearest::new(beam);
-                rows.iter().for_each(|row| nearest.add(Near(near.near(*row), *row)));
+                // As in a walk, the loads of rows overlap when a few are asked for first.
+                for some in rows.chunks(PREFETCHED) {
+                    some.iter().for_each(|row| near.prefetch(*row));
+                    some.iter().for_each(|row| nearest.add(Near(near.near(*row), *row)));
+                }
                 nearest.into_sorted()
             }
             _ => self.search_layer(visited, above, beam, layer, near, None),
@@ -331,68 +345,6 @@ impl Graph {
         let links: Vec<Row> = diverse(&links, limit, near).iter().map(|near| near.1).collect();
         write(list, &links);
     }
-
-    /// Puts a bridge to every row the bottom layer does not reach, from a near row that it does
-    /// reach. Pruning, and rows added at the same time, can leave a row or a whole group of them
-    /// without a link from the others. Pruning leaves bridges alone.
-    fn connect(&self, near: &impl Fn(Row, Row, Precision) -> f32) {
-        let is_reached = |reached: &[u64], row: Row| Accept { rows: reached, share: 1.0 }.has(row);
-        let mut reached = vec![0_u64; self.rows / 64 + 1];
-        self.entry().into_iter().for_each(|entry| self.reach(entry, &mut reached));
-        for row in (0..self.rows).filter_map(|row| Row::try_from(row).ok()) {
-            if is_reached(&reached, row) {
-                continue;
-            }
-            let parents = self.search(
-                (self.build_beam, self.build_beam),
-                &|other, precision| near(row, other, precision),
-                &|_| (),
-                Some(Accept { rows: &reached, share: 1.0 }),
-            );
-            // When every near row has a bridge already, any other row is better than none.
-            let others = (0..self.rows).filter_map(|other| Row::try_from(other).ok()).filter(|other| is_reached(&reached, *other));
-            if self.bridge(parents.iter().map(|near| near.1).chain(others), row) {
-                self.reach(row, &mut reached);
-            }
-        }
-    }
-
-    /// Puts a bridge to every row of the upper layers that a search for it does not come near to, from
-    /// the rows where that search ends. A group of rows can have links from far rows only, which a
-    /// search does not pass.
-    fn mend(&self, near: &(impl Fn(Row, Row, Precision) -> f32 + Sync)) {
-        self.layers.first().into_par_iter().flatten().for_each(|row| {
-            let to_row = |other: Row| near(*row, other, Precision::Coarse);
-            let (sum, count) = self.neighbours(*row, 0).fold((0.0, 0.0), |(sum, count), other| (sum + to_row(other), count + 1.0));
-            let found = self.walk(&mut Visited::new(self.rows), UPPER_BEAM, &to_row, None);
-            if count > 0.0 && found.first().is_none_or(|nearest| nearest.0 < sum / count) {
-                self.bridge(found.iter().map(|near| near.1), *row);
-            }
-        });
-    }
-
-    /// Puts a bridge to a row from the first of `parents` that has none yet, if there is one.
-    fn bridge(&self, mut parents: impl Iterator<Item = Row>, row: Row) -> bool {
-        let free = |bridge: &AtomicU32| bridge.compare_exchange(0, row + 1, Ordering::Relaxed, Ordering::Relaxed).is_ok();
-        // Under the lock of the parent, so that a copy of the graph sees all of a change or none.
-        parents.any(|parent| {
-            parent != row && {
-                let _guard = self.lock(parent);
-                self.list(parent, 0).last().is_some_and(free)
-            }
-        })
-    }
-
-    /// Marks the rows that a walk over the bottom layer reaches from a row.
-    fn reach(&self, from: Row, reached: &mut [u64]) {
-        let mut pending = vec![from];
-        while let Some(row) = pending.pop() {
-            let bit = 1_u64 << (row % 64);
-            if reached.get_mut(index(row) / 64).is_some_and(|word| std::mem::replace(word, *word | bit) & bit == 0) {
-                pending.extend(self.neighbours(row, 0));
-            }
-        }
-    }
 }
 
 /// The locks of a new graph, or of one read from a file.
@@ -429,13 +381,3 @@ impl<F: Fn(Row) -> f32, P: Fn(Row)> Measure for Prefetched<F, P> {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-impl Graph {
-    /// How many rows a walk over the bottom layer reaches from the entry point.
-    pub fn reachable(&self) -> usize {
-        let mut reached = vec![0; self.rows / 64 + 1];
-        self.entry().into_iter().for_each(|entry| self.reach(entry, &mut reached));
-        reached.iter().map(|word| word.count_ones() as usize).sum()
-    }
-}

@@ -52,6 +52,11 @@ impl Nearest {
         self.heap.len() < self.limit || self.heap.peek().is_some_and(|worst| near > worst.0)
     }
 
+    /// The farthest row kept once there are `limit`: no row as far as that is wanted.
+    pub fn floor(&self) -> Option<Near> {
+        self.heap.peek().filter(|_| self.heap.len() >= self.limit).map(|worst| worst.0)
+    }
+
     pub fn add(&mut self, near: Near) {
         if self.wants(near) {
             self.heap.push(Reverse(near));

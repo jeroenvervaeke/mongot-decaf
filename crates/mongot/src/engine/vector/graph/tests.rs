@@ -47,3 +47,25 @@ fn links(graph: &Graph) -> Vec<Vec<Row>> {
 fn unit(hash: u64) -> f32 {
     (hash >> 40) as f32 / (1_u64 << 24) as f32
 }
+
+/// Several threads that walk together find the nearest rows about as often as one walk does.
+#[test]
+fn a_walk_on_several_threads_finds_the_nearest_rows_as_one_walk_does() {
+    let points: Vec<(f32, f32)> = (0..20_000_u64).map(|row| (unit(mix(row)), unit(mix(!row)))).collect();
+    let point = |row: Row| points.get(index(row)).copied().unwrap_or_default();
+    let distance = |a: (f32, f32), b: (f32, f32)| -((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2));
+    let mut graph = Graph::new(8, 32);
+    graph.extend(points.len(), &|a, b, _| distance(point(a), point(b)), &|_| ());
+    let (mut alone, mut together) = (0, 0);
+    for query in (0..50_u64).map(|seed| (unit(mix((seed + 1) << 40)), unit(mix((seed + 3) << 40)))) {
+        let near = |row: Row, _: Precision| distance(query, point(row));
+        let mut exact: Vec<Near> = (0..Row::try_from(points.len()).unwrap()).map(|row| Near(near(row, Precision::Full), row)).collect();
+        exact.sort_unstable_by(|a, b| b.cmp(a));
+        let nearest: Vec<Row> = exact.iter().take(10).map(|near| near.1).collect();
+        let hits = |found: Vec<Near>| found.iter().take(10).filter(|near| nearest.contains(&near.1)).count();
+        alone += hits(graph.search((10, 40), &near, &|_| (), None));
+        together += hits(graph.search_spread((10, 40), 4, &near, &|_| (), None));
+    }
+    assert!(together + 10 >= alone, "{together} of the nearest on 4 threads, {alone} on one");
+    assert!(together >= 450, "{together} of 500");
+}

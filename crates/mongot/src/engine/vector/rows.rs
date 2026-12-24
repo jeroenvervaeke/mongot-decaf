@@ -236,8 +236,10 @@ impl<T: Element> Rows<T> {
         let accept = accepted.map(|rows| Accept { rows, share: allowed as f64 / self.len() as f64 });
         let prefetch = |row| kernels::prefetch(self.coarse.row(index(row)));
         let least = count.max(LEAST_BEAM);
+        let beam = least * self.segments(linked);
+        // On the threads that other queries leave free, as Lucene walks segments at once.
         let mut found =
-            self.graph.search((least, least * self.segments(linked)), &|row, precision| near(index(row), precision), &prefetch, accept);
+            self.graph.search_spread((least, beam), load::threads(), &|row, precision| near(index(row), precision), &prefetch, accept);
         found.extend(look(linked..self.len(), count));
         Some(found)
     }
