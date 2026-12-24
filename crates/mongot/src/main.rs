@@ -33,6 +33,7 @@ mod models;
 mod mongod;
 mod overrides;
 mod panics;
+mod probe;
 mod query;
 mod replication;
 mod scoped;
@@ -101,6 +102,9 @@ async fn run() -> ExitCode {
             return ExitCode::SUCCESS;
         }
     };
+    if cli.health_check {
+        return probe::run(&cli).await;
+    }
     info!("com.xgen.mongot.community.MongotCommunity", "[Starting Mongot]", "mongotVersion" => config::cli::VERSION);
     if let Some(file) = &cli.test_overrides {
         overrides::enable(file).or_crash("failed to read --internalTestOverrides");

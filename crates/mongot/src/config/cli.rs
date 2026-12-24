@@ -85,6 +85,9 @@ pub const VERSION: &str = "1.80.0";
 pub struct Cli {
     pub config: Option<PathBuf>,
     pub list_all_indexes_for_testing: bool,
+    /// Asks the health endpoint of a running server instead of starting one. Java mongot has no
+    /// such option; the image's HEALTHCHECK uses it, as the image has no HTTP client.
+    pub health_check: bool,
     pub test_overrides: Option<PathBuf>,
     /// Config values by dot-delimited path.
     pub values: Vec<(&'static str, Bson)>,
@@ -99,6 +102,7 @@ pub fn parse(args: &[String]) -> Result<Cli, (String, bool)> {
         .version(VERSION)
         .arg(Arg::new("config").long("config").value_parser(path()))
         .arg(option("internalListAllIndexesForTesting", "flag").hide(true))
+        .arg(option("internalHealthCheck", "flag").hide(true))
         .arg(Arg::new("internalTestOverrides").long("internalTestOverrides").hide(true).value_parser(path()));
     for (name, _, kind) in options() {
         command = command.arg(option(name, kind));
@@ -117,6 +121,7 @@ pub fn parse(args: &[String]) -> Result<Cli, (String, bool)> {
     Ok(Cli {
         config: matches.get_one("config").cloned(),
         list_all_indexes_for_testing: matches.get_one("internalListAllIndexesForTesting") == Some(&true),
+        health_check: matches.get_one("internalHealthCheck") == Some(&true),
         test_overrides: matches.get_one("internalTestOverrides").cloned(),
         values: options().filter_map(|(name, path, kind)| Some((path, value(&matches, name, kind)?))).collect(),
     })
@@ -217,6 +222,13 @@ mod tests {
     fn help_and_version_go_to_stdout(#[case] argument: &str, #[case] text: &str) {
         let (printed, to_stderr) = parse(&args(&[argument])).unwrap_err();
         assert!(printed.contains(text) && !to_stderr, "{printed}");
+    }
+
+    #[test]
+    fn the_health_check_option_asks_instead_of_serving_and_is_not_in_the_help() {
+        assert!(parse(&args(&["--config", "c.yml", "--internalHealthCheck"])).unwrap().health_check);
+        assert!(!parse(&args(&["--config", "c.yml"])).unwrap().health_check);
+        assert!(!parse(&args(&["--help"])).unwrap_err().0.contains("internalHealthCheck"));
     }
 
     #[test]

@@ -300,6 +300,11 @@ fn one_or_many<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>
 }
 
 impl Config {
+    /// Where the HTTP health probes listen.
+    pub fn health_address(&self) -> &str {
+        self.health_check.as_ref().and_then(|health| health.address.as_deref()).unwrap_or("localhost:8080")
+    }
+
     /// The most clauses a query may have.
     pub fn max_clause_count(&self) -> usize {
         let lucene = self.advanced_configs.querying.as_ref().and_then(|querying| querying.lucene.as_ref());

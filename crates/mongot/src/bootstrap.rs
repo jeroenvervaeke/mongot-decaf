@@ -200,8 +200,7 @@ pub(crate) async fn serve(config: Config, data_path: &std::path::Path, server_id
             .or_crash("Failed to initialize SSL key manager")
     });
     let grpc_listener = bind(&config.server.grpc.address).await.or_crash("failed to bootstrap");
-    let health_address = config.health_check.as_ref().and_then(|health| health.address.as_deref()).unwrap_or("localhost:8080");
-    let health_listener = bind(health_address).await.or_crash("failed to start health check server");
+    let health_listener = bind(config.health_address()).await.or_crash("failed to start health check server");
     let period = Duration::from_secs(if config.list_all_indexes_for_testing { 2 } else { 30 });
     let admission = &advanced.search_query_admission_control;
     let bulkhead = bulkhead::Bulkhead::new(
