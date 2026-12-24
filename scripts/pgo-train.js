@@ -2,7 +2,13 @@
 // instrumented mongot. `phase` is "load" (documents and indexes) or "query" (one client's queries
 // and writes). The documents and the queries come from fixed seeds, so every run trains the same.
 let seed = typeof client === "number" ? 1000 + client : 12345;
-const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+// mulberry32: an LCG in float arithmetic repeats after about 10k draws, which is 14 vectors.
+const rnd = () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
 const word = () => { const r = Math.floor(Math.pow(rnd(), 2.5) * 5000); return "w" + r.toString(36) + ["", "ing", "ed", "s"][r % 4]; };
 const words = (n) => Array.from({length: n}, word).join(" ");
 const vector = () => { const v = Array.from({length: 768}, () => rnd() * 2 - 1); const n = Math.hypot(...v); return v.map((x) => x / n); };
