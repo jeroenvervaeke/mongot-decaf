@@ -10,8 +10,8 @@ const FEW: usize = 64;
 /// The matches of an optional term are collected once when it has fewer than this in a window,
 /// and fewer than the second number when there are more than `MANY` clauses.
 const RARE: usize = 8;
-const RARE_AMONG_MANY: usize = 100;
-const MANY: usize = 8;
+pub(super) const RARE_AMONG_MANY: usize = 100;
+pub(super) const MANY: usize = 8;
 
 /// A match of a clause that has few.
 #[derive(Clone, Copy)]

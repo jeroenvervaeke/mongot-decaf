@@ -1,5 +1,5 @@
-//! Throughput of the public benchmark's `compound` query over its 1,000,000 text documents, with
-//! 1, 8 and 32 clients, after a warm-up with 4 that also fills the filter cache.
+//! Throughput of the public benchmark's `compound` and `fuzzy` queries over its 1,000,000 text
+//! documents, with 1, 8 and 32 clients, after a warm-up with 4 that also fills the filter cache.
 //! `cargo test --release -p mongot compound_query_throughput -- --ignored --nocapture`
 
 use std::sync::RwLock;
@@ -82,13 +82,18 @@ fn engine() -> Engine {
     engine.into_inner().unwrap()
 }
 
-fn queries() -> Vec<Document> {
+fn queries(query: impl Fn(String) -> Document) -> Vec<Document> {
     let mut random = Random(1);
-    let compound = |word: String| {
-        doc! {"compound": {"must": [{"text": {"query": word, "path": "body"}}], "filter": [{"range": {"path": "year", "gte": 1980}}],
-        "should": [{"equals": {"path": "category", "value": "c01"}}]}}
-    };
-    (0..QUERIES).map(|_| compound(random.word())).collect()
+    (0..QUERIES).map(|_| query(random.word())).collect()
+}
+
+fn compound(word: String) -> Document {
+    doc! {"compound": {"must": [{"text": {"query": word, "path": "body"}}], "filter": [{"range": {"path": "year", "gte": 1980}}],
+    "should": [{"equals": {"path": "category", "value": "c01"}}]}}
+}
+
+fn fuzzy(word: String) -> Document {
+    doc! {"text": {"query": word, "path": "body", "fuzzy": {"maxEdits": 1}}}
 }
 
 /// The ids and scores of the first batch, as the cursor gives them.
@@ -129,21 +134,31 @@ fn measure(engine: &Engine, queries: &[Document], clients: usize) -> (f64, Durat
 #[test]
 #[ignore = "a measurement that takes minutes"]
 fn compound_query_throughput() {
+    throughput(&queries(compound));
+}
+
+/// `cargo test --release -p mongot fuzzy_query_throughput -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement that takes minutes"]
+fn fuzzy_query_throughput() {
+    throughput(&queries(fuzzy));
+}
+
+fn throughput(queries: &[Document]) {
     let started = Instant::now();
     let engine = engine();
     let segments = engine.segments();
     println!("indexed in {:?}, (segments, documents) {segments:?}", started.elapsed());
-    let queries = queries();
     // A digest of every first batch, to see that a change keeps the results.
     let digest = queries.iter().flat_map(|query| first_batch(&engine, query)).fold(0_u64, |digest, row| {
         row.as_bytes().iter().fold(digest, |digest, byte| digest.wrapping_mul(31).wrapping_add(u64::from(*byte)))
     });
     println!("digest of the first batches {digest:016x}");
-    measure(&engine, &queries, 4);
+    measure(&engine, queries, 4);
     // `CLIENTS=32` measures only that, to profile it.
     let only = std::env::var("CLIENTS").ok().and_then(|clients| clients.parse().ok());
     for clients in only.map_or(vec![1, 8, 32], |clients| vec![clients]) {
-        let (rate, median) = measure(&engine, &queries, clients);
+        let (rate, median) = measure(&engine, queries, clients);
         println!("{clients} clients: {rate:.0} queries/s, p50 {median:?}");
     }
 }

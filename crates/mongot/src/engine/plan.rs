@@ -8,7 +8,7 @@ use super::cache;
 use super::field::{Field, Term};
 use super::graph::{ANY, graph_matches};
 use super::load;
-use super::node::{Boolean, Node};
+use super::node::{Boolean, Node, Sums};
 use super::phrase::Phrase;
 use super::query::scored_as;
 use super::segment::Part;
@@ -224,7 +224,10 @@ fn plan_boolean<'a>(engine: &'a Engine, clauses: &'a [(Occur, Query)], minimum: 
             Some((Occur::Must | Occur::Should, only)) if clauses.is_empty() && !matches!(only, Node::Function(..)) => only,
             last => {
                 clauses.extend(last);
-                Node::Boolean(Box::new(Boolean::new(clauses, minimum)))
+                match Sums::new(&clauses, minimum, part.segment.len()) {
+                    Some(sums) => Node::Summed(sums),
+                    None => Node::Boolean(Box::new(Boolean::new(clauses, minimum))),
+                }
             }
         }
     });

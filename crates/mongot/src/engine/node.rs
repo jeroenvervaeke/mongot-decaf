@@ -1,6 +1,7 @@
 //! The nodes of a planned query: each gives the matches and the scores of one window.
 
 mod boolean;
+mod sum;
 
 use std::sync::Arc;
 
@@ -11,6 +12,7 @@ use super::typed::{Checked, Column, Nearest};
 use super::window::{EMPTY, FULL, Mask, WINDOW, at, combine, combine_window, count, insert, narrow, retain, slots};
 use super::{Expression, Matches, Occur};
 pub use boolean::Boolean;
+pub use sum::Sums;
 
 #[cfg(test)]
 thread_local! {
@@ -70,6 +72,8 @@ pub enum Node<'a> {
     Check(Checked<'a>, f32),
     /// Documents with their scores, in document order.
     Scored(Matches),
+    /// The sums of a disjunction, whose number of matches is not known without looking for them.
+    Summed(Sums),
     Terms(Vec<Term<'a>>, Arc<Scorer>),
     Phrase(Phrase<'a>),
     Constant(Box<Node<'a>>, f32),
@@ -96,6 +100,7 @@ impl<'a> Node<'a> {
             Self::Nothing => *docs = EMPTY,
             Self::Same(bits, ..) => combine_window(docs, bits, window, |a, b| a & b),
             Self::Check(checked, _) => retain(docs, |slot| checked.holds(narrow(window * WINDOW + slot))),
+            Self::Summed(sums) => sums.keep(window, docs),
             Self::Scored(matches) => {
                 let mut found = EMPTY;
                 in_window(matches, window).for_each(|(slot, _)| insert(&mut found, slot));
@@ -156,6 +161,7 @@ impl<'a> Node<'a> {
             // Only the matching documents are read, and in a clause of a boolean query they are few.
             Self::Same(_, _, score) | Self::Check(_, score) | Self::Constant(_, score) => hits.score_docs(*score),
             Self::Scored(matches) => in_window(matches, window).for_each(|(slot, score)| hits.set(slot, score)),
+            Self::Summed(sums) => sums.score(window, hits),
             Self::Terms(terms, scorer) => match terms.as_slice() {
                 [term] => {
                     hits.scored = EMPTY;
@@ -230,6 +236,7 @@ impl<'a> Node<'a> {
             Self::Nothing => ANY,
             Self::Same(_, _, score) | Self::Check(_, score) | Self::Constant(_, score) => f64::from(*score),
             Self::Scored(matches) => in_window(matches, window).map(|(_, score)| f64::from(score)).fold(ANY, f64::max),
+            Self::Summed(sums) => sums.bound(window),
             Self::Terms(terms, scorer) => match terms.as_slice() {
                 [term] => term_bound(*term, scorer, window),
                 _ => f64::from(scorer.weight),
@@ -251,7 +258,7 @@ impl<'a> Node<'a> {
         match self {
             Self::Nothing => Some(0),
             Self::Same(_, count, _) => *count,
-            Self::Check(..) => None,
+            Self::Check(..) | Self::Summed(_) => None,
             Self::Scored(matches) => Some(matches.len()),
             Self::Near(near) => near.count(),
             Self::Terms(terms, _) => match terms.as_slice() {
@@ -284,6 +291,7 @@ impl<'a> Node<'a> {
             Self::Nothing | Self::Same(..) | Self::Near(_) => 0,
             Self::Check(checked, _) => checked.cost(),
             Self::Scored(matches) => matches.len(),
+            Self::Summed(sums) => sums.matches(),
             Self::Terms(terms, _) => terms.iter().map(|term| term.doc_freq()).sum(),
             Self::Phrase(phrase) => phrase.cost(),
             Self::Constant(node, _) | Self::Function(node, ..) => node.cost(),
