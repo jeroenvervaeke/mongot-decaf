@@ -14,6 +14,7 @@ mod quantize;
 mod rows;
 mod saved;
 mod schema;
+mod similarity;
 mod stored;
 mod together;
 mod value;

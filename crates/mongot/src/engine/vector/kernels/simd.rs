@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use multiversion::multiversion;
 use multiversion::target::match_target;
 
-use super::{accumulate, dot_step, in_order, in_pairs, square_distance_step};
+use super::{accumulate, accumulate_many, dot_step, in_order, in_pairs, square_distance_step};
 
 /// The bytes of an SVE register, `None` without SVE. The kernel gives every process the width in
 /// this file, and the JVM uses all of it (`VM_Version::initialize`).
@@ -21,6 +21,22 @@ pub fn without_avx<const U: usize>(sve: Option<usize>, a: &[f32], b: &[f32], ste
         Some(32) => accumulate::<8, U>(a, b, step, in_order),
         None if cfg!(target_arch = "aarch64") => accumulate::<4, U>(a, b, step, in_pairs),
         _ => accumulate::<4, U>(a, b, step, in_order),
+    }
+}
+
+/// [`without_avx`] for several vectors `a` of the same length at once.
+#[inline(always)]
+pub fn many_without_avx<const U: usize, const N: usize>(
+    sve: Option<usize>,
+    a: [&[f32]; N],
+    b: &[f32],
+    step: impl Fn(f32, f32, f32) -> f32,
+) -> Option<[f32; N]> {
+    match sve {
+        Some(64) => accumulate_many::<16, U, N>(a, b, step, in_order),
+        Some(32) => accumulate_many::<8, U, N>(a, b, step, in_order),
+        None if cfg!(target_arch = "aarch64") => accumulate_many::<4, U, N>(a, b, step, in_pairs),
+        _ => accumulate_many::<4, U, N>(a, b, step, in_order),
     }
 }
 
@@ -46,6 +62,27 @@ kernels! {
     cosine_dot => dot_step, 2;
     bulk_dot => dot_step, 1;
     bulk_square_distance => square_distance_step, 1;
+}
+
+/// Kernels that give what one of [`kernels!`] gives for each of several vectors `a` of the same
+/// length with one `b` (`accumulate_many`), `None` when they differ in length.
+macro_rules! many_kernels {
+    ($($name:ident => $step:ident, $unroll:literal;)+) => {$(
+        #[multiversion(targets("x86_64+avx512f+fma", "x86_64+avx2+fma"))]
+        pub fn $name<const N: usize>(a: [&[f32]; N], b: &[f32]) -> Option<[f32; N]> {
+            match_target! {
+                "x86_64+avx512f+fma" => accumulate_many::<16, $unroll, N>(a, b, $step, in_order),
+                "x86_64+avx2+fma" => accumulate_many::<8, $unroll, N>(a, b, $step, in_order),
+                _ => many_without_avx::<$unroll, N>(*SVE, a, b, $step),
+            }
+        }
+    )+};
+}
+
+many_kernels! {
+    dots => dot_step, 4;
+    square_distances => square_distance_step, 4;
+    cosine_dots => dot_step, 2;
 }
 
 /// The codes of a vector and their correction, summed over the lanes that Lucene has.

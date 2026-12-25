@@ -18,10 +18,10 @@ const DIMENSIONS: usize = 768;
 const BATCH_BYTES: usize = 16 << 20;
 
 /// `mulberry32`, the generator of `gen.js`, so that the documents are the same.
-struct Random(u32);
+pub(super) struct Random(pub(super) u32);
 
 impl Random {
-    fn next(&mut self) -> f64 {
+    pub(super) fn next(&mut self) -> f64 {
         self.0 = self.0.wrapping_add(0x6d2b_79f5);
         let seed = self.0;
         let mut t = (seed ^ (seed >> 15)).wrapping_mul(1 | seed);
@@ -30,7 +30,7 @@ impl Random {
     }
 }
 
-fn documents() -> Vec<RawDocumentBuf> {
+pub(super) fn documents() -> Vec<RawDocumentBuf> {
     let mut random = Random(12345);
     (0..DOCS)
         .map(|id| {
@@ -48,7 +48,7 @@ fn batches(documents: &[RawDocumentBuf]) -> Vec<&[RawDocumentBuf]> {
     documents.chunks(per_batch).collect()
 }
 
-fn live_index() -> Arc<LiveIndex> {
+pub(super) fn live_index() -> Arc<LiveIndex> {
     let (index_id, collection_uuid) = (bson::oid::ObjectId::from_bytes([1; 12]), bson::Uuid::from_bytes([2; 16]));
     let fields = vec![
         doc! {"type": "vector", "path": "v", "numDimensions": 768, "similarity": "cosine"},

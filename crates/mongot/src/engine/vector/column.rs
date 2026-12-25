@@ -10,6 +10,7 @@ use super::blocks::Blocks;
 use super::quantize::{Quantized, Quantizer};
 use super::rows::{Element, Rows, Serial, Upkeep, index, scan, scan_values};
 use super::schema::Field;
+use super::similarity::{FloatQuery, unit_interval};
 use super::together::{Ask, Passes};
 use super::{Search, Vector, kernels};
 use crate::definition::{Quantization, VectorSimilarity};
@@ -166,7 +167,7 @@ impl Column {
     }
 
     /// The documents whose vectors score highest, best first, among the rows that `matching` has.
-    /// An exact search of floats scans the rows in a pass of `passes`; `rows` names them there.
+    /// An exact search of floats scans the rows in a sweep of `passes`; `rows` names them there.
     pub fn search(
         &self,
         field: &Field,
@@ -200,8 +201,8 @@ impl Column {
         matching: Option<&[u64]>,
         (passes, named): (&Passes, (u64, usize)),
     ) -> Vec<(f32, Serial)> {
-        let (rows, query_norm) = (&self.floats, f32::norm(query));
-        let raw = |row: &[f32], norm: f32| score_floats(field.similarity, query, query_norm, row, norm);
+        let (rows, scored) = (&self.floats, FloatQuery::new(field.similarity, query));
+        let raw = |row: &[f32], norm: f32| scored.score(row, norm);
         let bulk_norm = kernels::simd::bulk_dot(query, query);
         let bulk_near = |_, values: &[f32]| score_in_bulk(field.similarity, query, bulk_norm, values);
         let near = |row: usize, values: &[f32]| raw(values, rows.norms.get(row).copied().unwrap_or_default());
@@ -214,9 +215,8 @@ impl Column {
                 if search.average { documents(field, search, rows, found, score) } else { documents(field, search, rows, found, bulk) }
             }
             (_, None) => {
-                let (similarity, owned, keep) = (field.similarity, query.to_vec(), if field.nested { usize::MAX } else { search.limit });
-                let scorer = Box::new(move |row: &[f32], norm: f32| score_floats(similarity, &owned, query_norm, row, norm));
-                let ask = Ask { rows: named, score: scorer, accepted: rows.accepted(matching), keep };
+                let keep = if field.nested { usize::MAX } else { search.limit };
+                let ask = Ask { rows: named, query: FloatQuery::new(field.similarity, query), accepted: rows.accepted(matching), keep };
                 let found = passes.scan(ask, rows).iter().map(|near| (near.0, index(near.1))).collect();
                 documents(field, search, rows, best(found, keep), score)
             }
@@ -349,20 +349,6 @@ fn best<D: Ord>(mut hits: Vec<(f32, D)>, count: usize) -> Vec<(f32, D)> {
     hits
 }
 
-/// `VectorSimilarityFunction.compare` for floats; the norms are the squared
-/// lengths.
-#[expect(clippy::cast_possible_truncation, clippy::as_conversions, reason = "Lucene narrows the cosine to float")]
-fn score_floats(similarity: VectorSimilarity, query: &[f32], query_norm: f32, row: &[f32], row_norm: f32) -> f32 {
-    match similarity {
-        VectorSimilarity::Euclidean => 1.0 / (1.0 + kernels::simd::square_distance(query, row)),
-        VectorSimilarity::DotProduct => unit_interval(kernels::simd::dot(query, row)),
-        VectorSimilarity::Cosine => {
-            let norms = f64::from(query_norm) * f64::from(row_norm);
-            unit_interval((f64::from(kernels::simd::cosine_dot(query, row)) / norms.sqrt()) as f32)
-        }
-    }
-}
-
 /// The score of a candidate of an approximate search. Lucene scores those several at a time, with
 /// kernels that add up in another order (`MemorySegmentBulkVectorOps`).
 #[expect(clippy::cast_possible_truncation, clippy::as_conversions, reason = "Lucene narrows the cosine to float")]
@@ -376,10 +362,6 @@ fn score_in_bulk(similarity: VectorSimilarity, query: &[f32], query_norm: f32, r
             unit_interval((f64::from(dot()) / norms.sqrt()) as f32)
         }
     }
-}
-
-fn unit_interval(similarity: f32) -> f32 {
-    ((1.0 + similarity) / 2.0).max(0.0)
 }
 
 /// `VectorSimilarityFunction.compare` for int8 vectors.

@@ -75,6 +75,59 @@ fn accumulate<const L: usize, const U: usize>(
     tail_a.iter().zip(tail_b).fold(body, |sum, (x, y)| step(*x, *y, sum))
 }
 
+/// What [`accumulate`] gives for each of `N` vectors `a` of the same length with `b`, summed
+/// together so that the processor adds up `N` times as many accumulators at once, each in the
+/// order of [`accumulate`]. `None` when the vectors `a` differ in length. A single vector goes
+/// through `accumulate`, which compiles to faster code for one.
+#[inline(always)]
+fn accumulate_many<const L: usize, const U: usize, const N: usize>(
+    a: [&[f32]; N],
+    b: &[f32],
+    step: impl Fn(f32, f32, f32) -> f32,
+    reduce: impl Fn([f32; L]) -> f32,
+) -> Option<[f32; N]> {
+    let length = a.first().map_or(0, |a| a.len());
+    if a.iter().any(|a| a.len() != length) {
+        return None;
+    }
+    let vectorized = if U == 1 || length > 2 * L { length - length % L } else { 0 };
+    let Some((body_b, tail_b)) = b.split_at_checked(vectorized) else {
+        return Some([f32::NAN; N]);
+    };
+    let split = a.map(|a| a.split_at(vectorized));
+    let registers_a = split.map(|(body, _)| body.as_chunks::<L>().0);
+    let registers_b = body_b.as_chunks::<L>().0;
+    let (unrolled_b, rest_b) = registers_b.split_at(registers_b.len() - registers_b.len() % U);
+    let mut sums = [[[0.0_f32; L]; U]; N];
+    let add =
+        |sums: &mut [f32; L], x: &[f32; L], y: &[f32; L]| sums.iter_mut().zip(x).zip(y).for_each(|((sum, x), y)| *sum = step(*x, *y, *sum));
+    for (chunk, ys) in unrolled_b.chunks_exact(U).enumerate() {
+        // A copy, so that the registers of `b` are read once for all vectors `a`.
+        let mut copy = [[0.0_f32; L]; U];
+        copy.iter_mut().zip(ys).for_each(|(copy, y)| *copy = *y);
+        let ys = copy;
+        for (sums, registers) in sums.iter_mut().zip(&registers_a) {
+            let xs = registers.get(chunk * U..chunk * U + U).unwrap_or_default();
+            sums.iter_mut().zip(xs).zip(&ys).for_each(|((sums, x), y)| add(sums, x, y));
+        }
+    }
+    for (sums, registers) in sums.iter_mut().zip(&registers_a) {
+        if let Some(first) = sums.first_mut() {
+            registers.get(unrolled_b.len()..).unwrap_or_default().iter().zip(rest_b).for_each(|(x, y)| add(first, x, y));
+        }
+    }
+    let mut totals = [0.0_f32; N];
+    for ((total, sums), (_, tail_a)) in totals.iter_mut().zip(&sums).zip(&split) {
+        let mut lanes = [0.0_f32; L];
+        for (lane, sum) in lanes.iter_mut().enumerate() {
+            *sum = sums.chunks(2).map(|pair| pair.iter().filter_map(|sums| sums.get(lane)).sum::<f32>()).sum::<f32>();
+        }
+        let body = reduce(lanes);
+        *total = tail_a.iter().zip(tail_b).fold(body, |sum, (x, y)| step(*x, *y, sum));
+    }
+    Some(totals)
+}
+
 #[inline(always)]
 fn in_order<const L: usize>(lanes: [f32; L]) -> f32 {
     lanes.into_iter().fold(0.0, |sum, lane| sum + lane)
@@ -151,6 +204,28 @@ mod tests {
         let (a, b) = (vector(1, length), vector(2, length));
         assert_eq!(simd::dot(&a, &b).to_bits(), scalar(&a, &b, dot_step).to_bits());
         assert_eq!(simd::square_distance(&a, &b).to_bits(), scalar(&a, &b, square_distance_step).to_bits());
+    }
+
+    /// Several vectors at once sum each as it is summed alone, on every register width, and
+    /// vectors that differ in length are not summed at once.
+    #[rstest::rstest]
+    fn vectors_summed_at_once_sum_as_each_alone(
+        #[values(None, Some(16), Some(32), Some(64))] sve: Option<usize>,
+        #[values(0, 1, 7, 16, 17, 33, 40, 100, 257, 768, 1536)] length: usize,
+    ) {
+        let (a, b, c, row) = (vector(5, length), vector(6, length), vector(7, length), vector(8, length));
+        let alone = |a: &[f32]| simd::without_avx::<2>(sve, a, &row, dot_step).to_bits();
+        let at_once = simd::many_without_avx::<2, 3>(sve, [&a, &b, &c], &row, dot_step).unwrap();
+        assert_eq!(at_once.map(f32::to_bits), [alone(&a), alone(&b), alone(&c)]);
+        let three = |a: &[f32], b: &[f32], c: &[f32]| [simd::cosine_dot(a, &row), simd::cosine_dot(b, &row), simd::cosine_dot(c, &row)];
+        assert_eq!(simd::cosine_dots([&a, &b, &c], &row).unwrap().map(f32::to_bits), three(&a, &b, &c).map(f32::to_bits));
+        let dots = [simd::dot(&a, &row), simd::dot(&b, &row)].map(f32::to_bits);
+        assert_eq!(simd::dots([&a, &b], &row).unwrap().map(f32::to_bits), dots);
+        let distances = [simd::square_distance(&a, &row), simd::square_distance(&c, &row)].map(f32::to_bits);
+        assert_eq!(simd::square_distances([&a, &c], &row).unwrap().map(f32::to_bits), distances);
+        if length > 0 {
+            assert_eq!(simd::cosine_dots([&a, &row[..length / 2]], &row), None);
+        }
     }
 
     #[test]

@@ -509,3 +509,7 @@ pub(super) mod tests {
 #[cfg(test)]
 #[path = "sync_bench.rs"]
 mod sync_bench;
+
+#[cfg(test)]
+#[path = "exact_bench.rs"]
+mod exact_bench;
