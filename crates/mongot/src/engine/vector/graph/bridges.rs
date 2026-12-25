@@ -39,8 +39,14 @@ impl Graph {
         self.layers.first().into_par_iter().flatten().for_each(|row| {
             let to_row = |other: Row| near(*row, other, Precision::Coarse);
             let (sum, count) = self.neighbours(*row, 0).fold((0.0, 0.0), |(sum, count), other| (sum + to_row(other), count + 1.0));
-            let found = self.walk(&mut Visited::new(self.rows), UPPER_BEAM, &to_row, None);
-            if count > 0.0 && found.first().is_none_or(|nearest| nearest.0 < sum / count) {
+            let mut visited = Visited::new(self.rows);
+            let starts = self.starts(&mut visited, &to_row);
+            // A walk from the row itself ends at least as near as that.
+            if count == 0.0 || starts.iter().any(|near| near.1 == *row && near.0 >= sum / count) {
+                return;
+            }
+            let found = self.search_layer(&mut visited, &starts, UPPER_BEAM, 0, &to_row, None);
+            if found.first().is_none_or(|nearest| nearest.0 < sum / count) {
                 self.bridge(found.iter().map(|near| near.1), *row);
             }
         });

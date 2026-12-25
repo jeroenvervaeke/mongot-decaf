@@ -199,12 +199,21 @@ impl<T: Element> Rows<T> {
             let near = T::near(similarity, vector, &self.data.row(row));
             return if similarity == VectorSimilarity::Cosine { near / (norm * self.norm(row)).sqrt() } else { near };
         };
-        let dot = kernels::simd::dot_i8(coarse, self.coarse.row(row)) as f32 * scale * own;
+        let dot = kernels::simd::dot_coarse(coarse, self.coarse.row(row)) as f32 * scale * own;
         match similarity {
             VectorSimilarity::DotProduct => dot,
             VectorSimilarity::Cosine => dot / (norm * self.norm(row)).sqrt(),
             VectorSimilarity::Euclidean => 2.0 * dot - norm - self.norm(row),
         }
+    }
+
+    /// Gets what a coarse comparison with a row reads ready: its coarse form, its scale and its
+    /// norm, which lie apart in memory.
+    #[inline]
+    fn prefetch(&self, row: usize) {
+        kernels::prefetch(self.coarse.row(row));
+        kernels::prefetch(self.scales.row(row));
+        kernels::prefetch(self.norms.row(row));
     }
 
     #[inline]
@@ -234,7 +243,7 @@ impl<T: Element> Rows<T> {
             return Some(look(0..self.len(), 2 * count));
         }
         let accept = accepted.map(|rows| Accept { rows, share: allowed as f64 / self.len() as f64 });
-        let prefetch = |row| kernels::prefetch(self.coarse.row(index(row)));
+        let prefetch = |row| self.prefetch(index(row));
         let least = count.max(LEAST_BEAM);
         let beam = least * self.segments(linked);
         // On the threads that other queries leave free, as Lucene walks segments at once.
@@ -287,7 +296,7 @@ impl<T: Element> Rows<T> {
     fn link(&mut self, field: &Field) {
         let end = self.len().min(self.graph.len() + GRAPH_STEP);
         let mut graph = self.graph.clone();
-        let prefetch = |row| kernels::prefetch(self.coarse.row(index(row)));
+        let prefetch = |row| self.prefetch(index(row));
         graph.extend(end, &|a, b, precision| self.between(field.similarity, index(a), index(b), precision), &prefetch);
         self.graph = graph;
     }

@@ -218,6 +218,18 @@ mod tests {
         assert_eq!(simd::square_distance_i8(&cases[0].0, shorter), square_distance_i8(&cases[0].0, shorter));
     }
 
+    /// The kernel of coarse forms, which never hold -128, counts as the scalar one, also where
+    /// two products are largest.
+    #[rstest::rstest]
+    fn the_coarse_kernel_counts_as_the_scalar_one(#[values(0, 1, 31, 32, 127, 128, 129, 300, 767, 768, 1000)] len: usize) {
+        let bytes = |seed| -> Vec<i8> { vector(seed, len).iter().map(|value| (value * 254.0) as i8).collect() };
+        let cases =
+            [(bytes(1), bytes(2)), (vec![-127; len], vec![-127; len]), (vec![-127; len], vec![127; len]), (vec![127; len], vec![127; len])];
+        for (a, b) in &cases {
+            assert_eq!(simd::dot_coarse(a, b), dot_i8(a, b));
+        }
+    }
+
     #[test]
     fn integer_kernels_count_exactly() {
         assert_eq!(dot_i8(&[1, -2, 127], &[3, 4, 127]), 3 - 8 + 16129);

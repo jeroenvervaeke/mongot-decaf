@@ -505,3 +505,7 @@ pub(super) mod tests {
         assert!(path_still_names_the_store);
     }
 }
+
+#[cfg(test)]
+#[path = "sync_bench.rs"]
+mod sync_bench;

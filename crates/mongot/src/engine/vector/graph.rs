@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use rayon::prelude::*;
 
 use super::blocks::BLOCK;
-use links::{Block, bottom_width, diverse, mix, read, write};
+use links::{Block, Selection, bottom_width, diverse, diverse_again, mix, read, selection, write};
 pub use nearest::{Accept, Near, Nearest, Precision, Row, is_blurred};
 use nearest::{Visited, index};
 
@@ -234,6 +234,9 @@ impl Graph {
             }
             next.clear();
             rejected.clear();
+            if let Some(after) = candidates.peek() {
+                super::kernels::prefetch(self.list(after.1, layer));
+            }
             for row in self.neighbours(candidate.1, layer).filter(|row| visit(*row)) {
                 let through = sparse.is_some_and(|accept| !accept.has(row));
                 if through { rejected.push(row) } else { next.push(row) }
@@ -300,16 +303,19 @@ impl Graph {
             }
             let mut precision = Precision::Coarse;
             if layer == 0 {
-                (nearest, precision) = self.settle(&mut visited, &nearest, beam, &|row, precision| near(new, row, precision), None);
+                let (settled, settled_by) = self.settle(&mut visited, &nearest, beam, &|row, precision| near(new, row, precision), None);
+                // Found by the coarse distances, nearest first, unless the full ones were needed.
+                if settled_by == Precision::Full {
+                    (nearest, precision) = (settled, Precision::Full);
+                }
             }
             let near = |a: Row, b: Row| near(a, b, precision);
-            nearest = nearest.iter().filter(|near| near.1 != new).map(|other| Near(near(new, other.1), other.1)).collect();
-            nearest.sort_unstable_by(|a, b| b.cmp(a));
+            nearest.retain(|near| near.1 != new);
             let chosen = diverse(&nearest, self.links, &near);
             // Others may have linked to the new row already.
-            self.relink(new, layer, &near, &chosen);
+            self.relink(new, layer, (&near, precision), &chosen);
             for neighbour in chosen {
-                self.relink(neighbour.1, layer, &near, &[Near(neighbour.0, new)]);
+                self.relink(neighbour.1, layer, (&near, precision), &[Near(neighbour.0, new)]);
             }
         }
     }
@@ -329,21 +335,29 @@ impl Graph {
         self.locks.get(index(row) % LOCKS).map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Adds links to a row in one layer. When there are too many, the best stay.
-    fn relink(&self, row: Row, layer: usize, near: &impl Fn(Row, Row) -> f32, added: &[Near]) {
+    /// Adds links to a row in one layer. When there are too many, the best stay. What was chosen
+    /// of the coarse distances is kept with the links, so that the next time only the new links
+    /// need to be compared with it.
+    fn relink(&self, row: Row, layer: usize, (near, precision): (&impl Fn(Row, Row) -> f32, Precision), added: &[Near]) {
         let limit = if layer == 0 { 2 * self.links } else { self.links };
         let list = self.list(row, layer);
         let _guard = self.lock(row);
-        let old: Vec<Row> = read(list).collect();
+        let (old, selection): (Vec<Row>, _) = (read(list).collect(), selection(list));
         let added = added.iter().filter(|near| !old.contains(&near.1));
         if old.len() + added.clone().count() <= limit {
             let links: Vec<Row> = old.iter().copied().chain(added.map(|near| near.1)).collect();
-            return write(list, &links);
+            return write(list, &links, selection);
         }
-        let mut links: Vec<Near> = old.iter().map(|other| Near(near(row, *other), *other)).chain(added.copied()).collect();
-        links.sort_unstable_by(|a, b| b.cmp(a));
-        let links: Vec<Row> = diverse(&links, limit, near).iter().map(|near| near.1).collect();
-        write(list, &links);
+        let is_coarse = precision == Precision::Coarse;
+        let known = |at: usize| selection.of(at).filter(|_| is_coarse);
+        let mut links: Vec<(Near, Option<bool>)> =
+            old.iter().enumerate().map(|(at, other)| (Near(near(row, *other), *other), known(at))).collect();
+        links.extend(added.map(|near| (*near, None)));
+        links.sort_unstable_by_key(|link| Reverse(link.0));
+        let (links, known): (Vec<Near>, Vec<Option<bool>>) = links.into_iter().unzip();
+        let (links, chosen) = diverse_again(&links, &known, limit, near);
+        let selection = if is_coarse { Selection { chosen, checked: links.len() } } else { Selection::default() };
+        write(list, &links.iter().map(|near| near.1).collect::<Vec<_>>(), selection);
     }
 }
 

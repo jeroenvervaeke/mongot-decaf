@@ -71,6 +71,16 @@ pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
     super::dot_i8(a, b)
 }
 
+/// The dot product of two int8 vectors without -128, as the coarse forms of vectors are. With
+/// -128 in both at the same place the result is wrong.
+pub fn dot_coarse(a: &[i8], b: &[i8]) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(simd) = pulp::x86::V3::try_new() {
+        return pulp::Simd::vectorize(simd, || int8::coarse_dot(simd, a, b));
+    }
+    super::dot_i8(a, b)
+}
+
 /// The squared distance of two int8 vectors.
 pub fn square_distance_i8(a: &[i8], b: &[i8]) -> i32 {
     #[cfg(target_arch = "x86_64")]
@@ -122,6 +132,28 @@ mod int8 {
         let done = whole_a.len().min(whole_b.len()) * 64;
         let (rest_a, rest_b) = (a.get(done..).unwrap_or_default(), b.get(done..).unwrap_or_default());
         lanes.iter().sum::<i32>() + rest(rest_a, rest_b)
+    }
+
+    /// `vpmaddubsw` multiplies the size of one byte by the other byte with the sign of both and
+    /// adds pairs into 16 bits, which two products of bytes from -127 to 127 cannot overflow;
+    /// `vpmaddwd` with ones adds those pairs into 32 bits.
+    #[inline(always)]
+    pub fn coarse_dot(simd: V3, a: &[i8], b: &[i8]) -> i32 {
+        let ones = simd.avx._mm256_set1_epi16(1);
+        let (whole_a, _) = a.as_chunks::<128>();
+        let (whole_b, _) = b.as_chunks::<128>();
+        let mut sums = [simd.avx._mm256_setzero_si256(); 4];
+        for (x, y) in whole_a.iter().zip(whole_b) {
+            for ((sum, x), y) in sums.iter_mut().zip(x.as_chunks::<32>().0).zip(y.as_chunks::<32>().0) {
+                let (x, y) = (pulp::cast::<[i8; 32], __m256i>(*x), pulp::cast::<[i8; 32], __m256i>(*y));
+                let pairs = simd.avx2._mm256_maddubs_epi16(simd.avx2._mm256_abs_epi8(x), simd.avx2._mm256_sign_epi8(y, x));
+                *sum = simd.avx2._mm256_add_epi32(*sum, simd.avx2._mm256_madd_epi16(pairs, ones));
+            }
+        }
+        let lanes: [i32; 32] = pulp::cast(sums);
+        let done = whole_a.len().min(whole_b.len()) * 128;
+        let (rest_a, rest_b) = (a.get(done..).unwrap_or_default(), b.get(done..).unwrap_or_default());
+        lanes.iter().sum::<i32>() + super::super::dot_i8(rest_a, rest_b)
     }
 }
 

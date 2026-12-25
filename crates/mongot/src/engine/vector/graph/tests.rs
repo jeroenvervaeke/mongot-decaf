@@ -69,3 +69,39 @@ fn a_walk_on_several_threads_finds_the_nearest_rows_as_one_walk_does() {
     assert!(together + 10 >= alone, "{together} of the nearest on 4 threads, {alone} on one");
     assert!(together >= 450, "{together} of 500");
 }
+
+/// Links chosen again from what was chosen before, with new candidates among them, are those that
+/// a choice from scratch makes, for points so close that many are not diverse.
+#[rstest::rstest]
+fn links_chosen_again_are_those_chosen_from_scratch(#[values(1, 2, 5)] added: Row) {
+    for seed in 0..300_u64 {
+        let point = |row: Row| (unit(mix(u64::from(row) ^ seed << 20)), unit(mix(!u64::from(row) ^ seed << 20)));
+        let near = |a: Row, b: Row| -((point(a).0 - point(b).0).powi(2) + (point(a).1 - point(b).1).powi(2));
+        let base = 1_000;
+        let by_nearness = |rows: &mut Vec<Near>| rows.sort_unstable_by(|a, b| b.cmp(a));
+        let mut candidates: Vec<Near> = (0..40).map(|row| Near(near(base, row), row)).collect();
+        by_nearness(&mut candidates);
+        let (kept, chosen) = diverse_again(&candidates, &[], 16, &near);
+        let mut again: Vec<(Near, Option<bool>)> = kept.iter().enumerate().map(|(at, link)| (*link, Some(at < chosen))).collect();
+        again.extend((100..100 + added).map(|row| (Near(near(base, row), row), None)));
+        again.sort_unstable_by_key(|link| Reverse(link.0));
+        let (links, known): (Vec<Near>, Vec<Option<bool>>) = again.into_iter().unzip();
+        assert_eq!(diverse_again(&links, &known, 16, &near), diverse_again(&links, &[], 16, &near), "seed {seed}");
+    }
+}
+
+/// A copy, which is what is saved, has the lists as before the selection was kept with them.
+#[test]
+fn a_copy_of_the_links_leaves_the_selection_out() {
+    let points: Vec<(f32, f32)> = (0..8_000_u64).map(|row| (unit(mix(row)), unit(mix(!row)))).collect();
+    let point = |row: Row| points.get(index(row)).copied().unwrap_or_default();
+    let mut graph = Graph::new(8, 32);
+    graph.extend(points.len(), &|a, b, _| -((point(a).0 - point(b).0).powi(2) + (point(a).1 - point(b).1).powi(2)), &|_| ());
+    let heads = |graph: &Graph| {
+        (0..graph.len())
+            .filter_map(|row| graph.list(Row::try_from(row).ok()?, 0).first().map(|head| head.load(Ordering::Relaxed)))
+            .collect::<Vec<_>>()
+    };
+    assert!(heads(&graph).iter().any(|head| *head > u32::from(u16::MAX)), "the live graph keeps selections");
+    assert!(heads(&graph.frozen()).iter().all(|head| *head <= 2 * 8), "a copy has only lengths");
+}
