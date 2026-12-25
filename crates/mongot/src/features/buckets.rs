@@ -27,6 +27,43 @@ pub struct Found {
     pub values: usize,
 }
 
+/// The matches whose facets are counted, in document order: with their scores, or only the
+/// documents when no hit needs a score.
+pub trait Counted {
+    fn total(&self) -> usize;
+    fn contains(&self, doc: DocId) -> bool;
+    fn docs(&self) -> impl Iterator<Item = DocId> + Clone + '_;
+}
+
+impl Counted for Matches {
+    fn total(&self) -> usize {
+        self.len()
+    }
+
+    fn contains(&self, doc: DocId) -> bool {
+        self.binary_search_by_key(&doc, |(doc, _)| *doc).is_ok()
+    }
+
+    fn docs(&self) -> impl Iterator<Item = DocId> + Clone + '_ {
+        self.iter().map(|(doc, _)| *doc)
+    }
+}
+
+/// The matches without their scores.
+impl Counted for crate::engine::Found {
+    fn total(&self) -> usize {
+        self.len()
+    }
+
+    fn contains(&self, doc: DocId) -> bool {
+        crate::engine::Found::contains(self, doc)
+    }
+
+    fn docs(&self) -> impl Iterator<Item = DocId> + Clone + '_ {
+        crate::engine::Found::docs(self)
+    }
+}
+
 /// The buckets per facet, in the order of the query, each with its number of documents.
 pub type Counts = Vec<(String, Vec<(Bson, i64)>)>;
 
@@ -167,10 +204,10 @@ impl<'a> Grouping<'a> {
     }
 
     /// Counts the documents of `hits`, in document order, each on its own.
-    fn tally(&self, hits: &Matches, tally: &mut Tally) {
+    fn tally(&self, hits: &impl Counted, tally: &mut Tally) {
         match self.ranges {
-            None => self.values.tally_strings(hits.iter().map(|(doc, _)| *doc), &mut tally.counts),
-            Some(_) => hits.iter().for_each(|(doc, _)| tally.add(self, &[*doc])),
+            None => self.values.tally_strings(hits.docs(), &mut tally.counts),
+            Some(_) => hits.docs().for_each(|doc| tally.add(self, &[doc])),
         }
     }
 
@@ -188,7 +225,7 @@ impl<'a> Grouping<'a> {
 /// Every facet with the number of documents per bucket, in the order of the query. `all` also
 /// lists the strings beyond the size of a facet, for a merge with other shards.
 /// `return_scope` is the path of the embedded documents that the hits are.
-pub fn count(facets: &Facets, engine: &Engine, return_scope: Option<&str>, hits: &Matches, all: bool) -> Result<Counts, String> {
+pub fn count(facets: &Facets, engine: &Engine, return_scope: Option<&str>, hits: &impl Counted, all: bool) -> Result<Counts, String> {
     let groupings: Vec<Grouping> =
         facets.facets.iter().map(|(_, facet)| Grouping::of_facet(engine, facet, return_scope)).collect::<Result<_, _>>()?;
     let scoped = facets.facets.iter().any(|(_, facet)| facet.scope.is_some());
@@ -202,18 +239,17 @@ pub fn count(facets: &Facets, engine: &Engine, return_scope: Option<&str>, hits:
         let mut tally = Tally { counts: vec![0; grouping.len()], outside: 0, found: Found::default() };
         match (&facet.scope, counting) {
             (Some(scope), _) => {
-                let is_hit = |root: &DocId| hits.binary_search_by_key(root, |(doc, _)| *doc).is_ok();
                 let children = scope.children(engine)?;
-                children.iter().filter(|(root, _)| is_hit(root)).for_each(|(_, children)| tally.add(grouping, children));
+                children.iter().filter(|(root, _)| hits.contains(**root)).for_each(|(_, children)| tally.add(grouping, children));
             }
             (None, Counting::Filtered) => grouping.tally(hits, &mut tally),
             (None, Counting::Sideways) => {
                 let operator = facets.operator_without(name).map_err(|e| e.to_string())?;
-                let matches = super::built(operator.as_deref(), engine, return_scope)?.run(engine);
+                let matches = super::built(operator.as_deref(), engine, return_scope)?.found_in(engine, None);
                 grouping.tally(&matches, &mut tally);
             }
         }
-        Ok::<_, String>((name.clone(), facet.count(grouping, &tally, hits.len(), counting, all)))
+        Ok::<_, String>((name.clone(), facet.count(grouping, &tally, hits.total(), counting, all)))
     };
     let mut counts: Counts = facets.facets.iter().zip(&groupings).map(count).collect::<Result<_, _>>()?;
     if all {

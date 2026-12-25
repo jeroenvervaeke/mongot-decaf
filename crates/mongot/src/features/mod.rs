@@ -297,6 +297,19 @@ impl SearchQuery {
         Ok(())
     }
 
+    /// The counts of facets in [`Mode::Counts`] over the matches: the document for `SEARCH_META`,
+    /// or rows for mongos when `intermediate`.
+    fn count_facets(
+        &self,
+        facets: &Facets,
+        engine: &Engine,
+        matches: &impl buckets::Counted,
+        intermediate: bool,
+    ) -> Result<(Document, Vec<Document>), String> {
+        let counts = buckets::count(facets, engine, self.scope(), matches, intermediate)?;
+        Ok(if intermediate { (Document::new(), buckets::to_rows(counts)) } else { (buckets::to_document(counts), Vec::new()) })
+    }
+
     /// The facets over the matches: the document for `SEARCH_META`, or rows for mongos when
     /// `intermediate`. `ordered` has the matches in the order of the sort, if a facet needs that.
     fn collect(
@@ -309,8 +322,7 @@ impl SearchQuery {
         intermediate: bool,
     ) -> Result<(Document, Vec<Document>), String> {
         if facets.mode == Mode::Counts {
-            let counts = buckets::count(facets, engine, self.scope(), matches, intermediate)?;
-            return Ok(if intermediate { (Document::new(), buckets::to_rows(counts)) } else { (buckets::to_document(counts), Vec::new()) });
+            return self.count_facets(facets, engine, matches, intermediate);
         }
         let member = |(rank, doc)| Member { doc, rank, multiple: false };
         let mut members: Vec<Member> = match &self.sort {

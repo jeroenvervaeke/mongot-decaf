@@ -116,8 +116,11 @@ impl Execution {
         let presenter = self.presenter(searched)?;
         let facets = self.query.facets.as_ref();
         // Facets and sorts read every match; the best hits are found faster without, and a sort
-        // without the score finds them in the matches without their scores.
-        let all = (facets.is_some() || !(self.ranks_by_score() || self.sorts_without_scores())).then(|| self.matches());
+        // without the score finds them in the matches without their scores. Facet counts take
+        // only the matching documents, so the best hits by score are found as without facets.
+        let counted = facets.is_some_and(|facets| facets.mode == Mode::Counts) && self.ranks_by_score();
+        let all = (facets.is_some() && !counted || !(self.ranks_by_score() || self.sorts_without_scores())).then(|| self.matches());
+        let found = counted.then(|| self.ranked().found_in(&self.engine, self.query.scope()));
         let ordered = match (&self.query.sort, facets, &all) {
             (Some(sort), Some(facets), Some(all)) => {
                 let limit = if facets.mode == Mode::Aggregation { usize::MAX } else { 0 };
@@ -125,19 +128,21 @@ impl Execution {
             }
             _ => Vec::new(),
         };
-        let collected = match (facets, &all) {
-            (Some(facets), Some(all)) => {
+        let collected = match (facets, &all, &found) {
+            (Some(facets), Some(all), _) => {
                 Some(self.query.collect(facets, &self.engine, self.engine.definition(), all, ordered, self.options.intermediate)?)
             }
+            (Some(facets), None, Some(found)) => Some(self.query.count_facets(facets, &self.engine, found, self.options.intermediate)?),
             _ => None,
         };
         let wanted = if self.options.omit_rows { 0 } else { first };
         let (hits, total) = self.top_docs(wanted, all.as_ref(), self.query.count.enough(first, self.query.counts_all()))?;
         // The collectors of an explain have work once a segment has a scorer.
-        let any = match &all {
-            Some(all) => !all.is_empty(),
-            None if self.sorts_without_scores() => total > 0,
-            None => !hits.is_empty(),
+        let any = match (&all, &found) {
+            (Some(all), _) => !all.is_empty(),
+            (None, Some(found)) => !found.is_empty(),
+            (None, None) if self.sorts_without_scores() => total > 0,
+            (None, None) => !hits.is_empty(),
         } || (explain.is_some() && self.ranked().has_scorer(&self.engine, self.scores(), self.collection()));
         let matched = if any { Matched::Some } else { Matched::None };
         let total = self.query.count.shown(total, first, self.query.counts_all());

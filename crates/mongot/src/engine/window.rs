@@ -83,6 +83,7 @@ pub fn slots(words: &[u64]) -> Slots<'_> {
 
 /// The iterator of [`slots`]. A window has 64 words and most are often empty, so it passes over
 /// those in a tight loop.
+#[derive(Clone)]
 pub struct Slots<'a> {
     words: std::slice::Iter<'a, u64>,
     /// The place of the first bit of the next word, and of the current one.

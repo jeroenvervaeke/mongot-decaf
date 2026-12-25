@@ -36,12 +36,12 @@ impl Found {
     }
 
     /// The matches in document order.
-    pub fn docs(&self) -> impl Iterator<Item = DocId> + '_ {
+    pub fn docs(&self) -> impl Iterator<Item = DocId> + Clone + '_ {
         self.parts().flat_map(|(_, docs)| docs)
     }
 
     /// Per segment its first document and its matches in document order.
-    pub fn parts(&self) -> impl Iterator<Item = (DocId, impl Iterator<Item = DocId> + '_)> + '_ {
+    pub fn parts(&self) -> impl Iterator<Item = (DocId, impl Iterator<Item = DocId> + Clone + '_)> + Clone + '_ {
         self.parts.iter().map(|(base, docs)| (*base, slots(docs).map(move |slot| base + narrow(slot))))
     }
 }

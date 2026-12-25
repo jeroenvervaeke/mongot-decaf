@@ -112,6 +112,8 @@ pub struct Column {
     pub(super) unique: bool,
     /// No value is in an array.
     pub(super) single: bool,
+    #[serde(skip)]
+    narrow: std::sync::OnceLock<Option<Vec<u16>>>,
 }
 
 /// How the keys of a column stand for its values.
@@ -173,7 +175,18 @@ impl Column {
         let values: Vec<Value> = entries.into_iter().map(|entry| entry.2).collect();
         let unique = docs.is_sorted_by(|a, b| a < b);
         let nans = (0..).zip(&values).filter(|(_, value)| **value == Value::NanInteger).map(|(entry, _)| entry).collect();
-        let mut column = Self { layout, docs, arities, keys: Vec::new(), distinct: Vec::new(), order: Vec::new(), nans, unique, single };
+        let mut column = Self {
+            layout,
+            docs,
+            arities,
+            keys: Vec::new(),
+            distinct: Vec::new(),
+            order: Vec::new(),
+            nans,
+            unique,
+            single,
+            narrow: std::sync::OnceLock::new(),
+        };
         match layout {
             Layout::Geo => column.distinct = values,
             Layout::Distinct => {

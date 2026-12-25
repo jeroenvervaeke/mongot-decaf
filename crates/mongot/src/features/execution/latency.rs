@@ -1,6 +1,7 @@
 //! Throughput of the public benchmark's `compound` and `fuzzy` queries over its 1,000,000 text
 //! documents, with 1, 8 and 32 clients, after a warm-up with 4 that also fills the filter cache.
 //! `cargo test --release -p mongot compound_query_throughput -- --ignored --nocapture`
+//! `facet_query_throughput` measures the benchmark's string facet over a text operator.
 
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
@@ -96,18 +97,24 @@ fn fuzzy(word: String) -> Document {
     doc! {"text": {"query": word, "path": "body", "fuzzy": {"maxEdits": 1}}}
 }
 
-/// The ids and scores of the first batch, as the cursor gives them.
+fn facet(word: String) -> Document {
+    doc! {"facet": {"operator": {"text": {"query": word, "path": "body"}}, "facets": {"c": {"type": "string", "path": "category"}}}}
+}
+
+/// `SEARCH_META` and the ids and scores of the first batch, as the cursor gives them.
 fn first_batch(engine: &Engine, query: &Document) -> Vec<RawDocumentBuf> {
     let _running = crate::metrics::server::SERVER.running.hold();
     let options = RowOptions { sequence_tokens: false, intermediate: false, omit_rows: false, explained: false };
     let mut execution = Execution::new(SearchQuery::parse(query).unwrap(), engine, options, 1024).unwrap();
-    execution.start(10, None).unwrap();
-    execution.rows(10).unwrap()
+    let summary = execution.start(10, None).unwrap();
+    let mut rows = vec![crate::bsonx::encode(&summary.meta).unwrap()];
+    rows.extend(execution.rows(10).unwrap());
+    rows
 }
 
-/// Queries per second and the median latency of `clients` threads that each send the queries
-/// one after another.
-fn measure(engine: &Engine, queries: &[Document], clients: usize) -> (f64, Duration) {
+/// Queries per second and the median and 99th percentile latency of `clients` threads that each
+/// send the queries one after another.
+fn measure(engine: &Engine, queries: &[Document], clients: usize) -> (f64, Duration, Duration) {
     let deadline = Instant::now() + Duration::from_secs(SECONDS);
     let mut times: Vec<Duration> = std::thread::scope(|scope| {
         let client = |first: usize| {
@@ -128,7 +135,7 @@ fn measure(engine: &Engine, queries: &[Document], clients: usize) -> (f64, Durat
     times.sort();
     #[expect(clippy::cast_precision_loss, clippy::as_conversions, reason = "a rate")]
     let rate = times.len() as f64 / SECONDS as f64;
-    (rate, times[times.len() / 2])
+    (rate, times[times.len() / 2], times[times.len() * 99 / 100])
 }
 
 #[test]
@@ -142,6 +149,13 @@ fn compound_query_throughput() {
 #[ignore = "a measurement that takes minutes"]
 fn fuzzy_query_throughput() {
     throughput(&queries(fuzzy));
+}
+
+/// `cargo test --release -p mongot facet_query_throughput -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement that takes minutes"]
+fn facet_query_throughput() {
+    throughput(&queries(facet));
 }
 
 fn throughput(queries: &[Document]) {
@@ -158,7 +172,7 @@ fn throughput(queries: &[Document]) {
     // `CLIENTS=32` measures only that, to profile it.
     let only = std::env::var("CLIENTS").ok().and_then(|clients| clients.parse().ok());
     for clients in only.map_or(vec![1, 8, 32], |clients| vec![clients]) {
-        let (rate, median) = measure(&engine, queries, clients);
-        println!("{clients} clients: {rate:.0} queries/s, p50 {median:?}");
+        let (rate, median, p99) = measure(&engine, queries, clients);
+        println!("{clients} clients: {rate:.0} queries/s, p50 {median:?}, p99 {p99:?}");
     }
 }

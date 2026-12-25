@@ -51,7 +51,7 @@ fn count_colors(kinds: &Bson) -> Result<Document, String> {
     engine.upsert(&doc! {"_id": 1, "items": [{"color": "red"}, {"color": "blue"}, {"color": "red"}]});
     let collector = doc! {"facets": {"c": {"type": "string", "path": "items.color"}}};
     let facets = Facets::parse(&crate::bsonx::Context::root(), &collector).unwrap();
-    count(&facets, &engine, Some("items"), &(0..4).map(|doc| (doc, 1.0)).collect(), false).map(to_document)
+    count(&facets, &engine, Some("items"), &(0..4).map(|doc| (doc, 1.0)).collect::<Matches>(), false).map(to_document)
 }
 
 #[rstest]
