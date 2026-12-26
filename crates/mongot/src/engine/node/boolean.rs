@@ -118,20 +118,22 @@ impl<'a> Boolean<'a> {
         should.map(move |(_, node)| node.docs(window, docs))
     }
 
-    /// The sum of [`Boolean::bounds`], added in the same order. The rare matches are in the order
-    /// of their clauses, so one pass over both finds those of each clause.
+    /// The highest score a document of the window can have: the bounds of the clauses summed as
+    /// [`Boolean::score`] sums their scores, so that rounding cannot take a score above it. The
+    /// rare matches are in the order of their clauses, so one pass over both finds those of each.
     pub(super) fn bound(&self, window: usize) -> f64 {
         let mut rare = self.rare(window).iter().peekable();
-        let bound = |(clause, (occur, node)): (usize, &(Occur, Node<'_>))| {
+        let (mut required, mut optional) = (0.0, 0.0);
+        for (clause, (occur, node)) in self.clauses.iter().enumerate() {
             let mut bound = if matches!(occur, Occur::Must | Occur::Should) { node.bound(window).max(0.0) } else { 0.0 };
             while let Some(found) = rare.next_if(|found| found.clause <= clause) {
                 if found.clause == clause {
                     bound = bound.max(f64::from(found.score));
                 }
             }
-            bound
-        };
-        self.clauses.iter().enumerate().map(bound).sum()
+            *(if *occur == Occur::Must { &mut required } else { &mut optional }) += bound;
+        }
+        f64::from(narrow_sum(required) + narrow_sum(optional))
     }
 
     /// The bounds of the clauses; 0 for those that do not score.
@@ -249,20 +251,25 @@ impl<'a> Boolean<'a> {
                 }
             }
             if matches!(occur, Occur::Must | Occur::Should) && !matches!(node, Node::Nothing) {
-                node.hits(window, ranks.docs(), ANY, &mut self.found);
-                for slot in slots(&self.found.docs) {
-                    if let Some((required, optional)) = ranks.of(slot).and_then(|rank| self.sums.get_mut(rank)) {
-                        *(if *occur == Occur::Must { required } else { optional }) += f64::from(self.found.score(slot));
+                let sums = &mut self.sums;
+                node.each_score(window, ranks.docs(), &mut self.found, |slot, score| {
+                    if let Some((required, optional)) = ranks.of(slot).and_then(|rank| sums.get_mut(rank)) {
+                        *(if *occur == Occur::Must { required } else { optional }) += f64::from(score);
                     }
-                }
+                });
             }
         }
         let Hits { scored, scores, .. } = hits;
-        #[expect(clippy::cast_possible_truncation, clippy::as_conversions, reason = "the double sums narrow to float, as in Lucene")]
         for (slot, (required, optional)) in slots(scored).zip(&self.sums) {
-            scores.get_mut(slot).into_iter().for_each(|score| *score = *required as f32 + *optional as f32);
+            scores.get_mut(slot).into_iter().for_each(|score| *score = narrow_sum(*required) + narrow_sum(*optional));
         }
     }
+}
+
+/// A sum of clauses, which is added in double, as a float, as in Lucene.
+#[expect(clippy::cast_possible_truncation, clippy::as_conversions, reason = "the double sums narrow to float, as in Lucene")]
+fn narrow_sum(sum: f64) -> f32 {
+    sum as f32
 }
 
 /// The optional clauses of which a candidate matches one, each with the least score it needs
@@ -304,10 +311,18 @@ mod tests {
     use crate::engine::typed::Value;
     use crate::engine::{Engine, FieldName, Predicate, Query};
 
-    /// The bound of a window is the sum of the bounds of the clauses, bit for bit, also where a
-    /// clause has rare matches.
+    /// The best score of each window of the first segment.
+    fn best_scores(engine: &Engine, query: &Query) -> Vec<f64> {
+        let mut best = vec![ANY; 3];
+        for (doc, score) in query.clone().run(engine) {
+            best.get_mut(usize::try_from(doc).unwrap() / WINDOW).into_iter().for_each(|best| *best = best.max(f64::from(score)));
+        }
+        best
+    }
+
+    /// No document scores above the bound of its window, also where a clause has rare matches.
     #[test]
-    fn the_bound_of_a_window_is_the_sum_of_the_bounds_of_its_clauses() {
+    fn the_bound_of_a_window_is_at_least_every_score_in_it() {
         let mut engine = Engine::new("default", &doc! {"mappings": {"dynamic": true}});
         let body = |id: usize| match (id % 1000, id % 3) {
             (0, _) => "a z",
@@ -320,9 +335,23 @@ mod tests {
         let query = Query::Boolean(words.into());
         let Some(Node::Boolean(boolean)) = plan(&engine, &query, 1.0).into_iter().next() else { panic!("a boolean node") };
         assert!((0..3).any(|window| !boolean.rare(window).is_empty()), "some window has rare matches");
-        for window in 0..3 {
-            assert_eq!(boolean.bound(window).to_bits(), boolean.bounds(window).iter().sum::<f64>().to_bits());
+        for (window, best) in best_scores(&engine, &query).into_iter().enumerate() {
+            assert!(boolean.bound(window) >= best, "window {window}: bound {} below {best}", boolean.bound(window));
         }
+    }
+
+    /// Where a document reaches the bound of every clause, the bound of its window is its score,
+    /// without a margin: a window whose best document ties the worst of the best hits so far
+    /// cannot add a hit, and is not scored.
+    #[test]
+    fn the_bound_of_a_window_is_the_score_of_a_document_that_reaches_every_clause() {
+        let engine = tokens(2);
+        let x = Value::Token("x".to_owned());
+        let equals = Query::Typed("c".to_owned(), Predicate::Range(Bound::Included(x.clone()), Bound::Included(x)));
+        let query = Query::Boolean(vec![(Occur::Must, Query::term(&FieldName::path("t"), "a")), (Occur::Should, equals)]);
+        let node = plan(&engine, &query, 1.0).into_iter().next().unwrap();
+        let bounds: Vec<f64> = (0..3).map(|window| node.bound(window)).collect();
+        assert_eq!(bounds, best_scores(&engine, &query));
     }
 
     /// 3 windows of documents with `a` in each, `b` in every 100th and `x` at `c` in every 100th

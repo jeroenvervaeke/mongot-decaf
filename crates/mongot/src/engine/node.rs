@@ -230,6 +230,32 @@ impl<'a> Node<'a> {
         }
     }
 
+    /// Visits the matching documents in a window that `accept` has, each with its score, as
+    /// [`Node::hits`] gives them. The nodes that score each document on its own visit them
+    /// without filling `found`, which takes longer than scoring the few documents asked about.
+    pub fn each_score(&mut self, window: usize, accept: &Mask, found: &mut Hits, mut visit: impl FnMut(usize, f32)) {
+        match self {
+            Self::Same(bits, _, score) => {
+                let mut docs = *accept;
+                combine_window(&mut docs, bits, window, |a, b| a & b);
+                slots(&docs).for_each(|slot| visit(slot, *score));
+            }
+            Self::Check(checked, score) => {
+                slots(accept).filter(|slot| checked.holds(narrow(window * WINDOW + slot))).for_each(|slot| visit(slot, *score));
+            }
+            Self::Terms(terms, scorer) if terms.len() == 1 => {
+                for term in terms.iter() {
+                    let norms = term.norms(window);
+                    term.each(window, accept, 0, |slot, posting| visit(slot, scorer.score(float(term.freq(posting)), norm(&norms, slot))));
+                }
+            }
+            node => {
+                node.hits(window, accept, ANY, found);
+                slots(&found.docs).for_each(|slot| visit(slot, found.score(slot)));
+            }
+        }
+    }
+
     /// No document in the window scores higher than this.
     pub fn bound(&self, window: usize) -> f64 {
         match self {
@@ -244,7 +270,7 @@ impl<'a> Node<'a> {
             Self::Phrase(phrase) => f64::from(phrase.scorer.weight),
             Self::Near(near) => f64::from(near.boost),
             Self::Function(..) => f64::INFINITY,
-            Self::Boolean(boolean) => boolean.bound(window) * ROUNDING,
+            Self::Boolean(boolean) => boolean.bound(window),
             Self::DisMax(nodes, tie_breaker) => {
                 let bounds = nodes.iter().map(|node| node.bound(window).max(0.0));
                 let (best, others) = bounds.fold((0.0, 0.0), |(best, others), bound| (bound.max(best), others + bound.min(best)));

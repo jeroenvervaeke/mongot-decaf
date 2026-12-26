@@ -4,7 +4,7 @@ use bson::{Bson, Document, RawDocumentBuf, doc};
 use tonic::Status;
 
 use crate::app::App;
-use crate::bsonx::{Context, encode, from_document};
+use crate::bsonx::{Context, encode, with_value};
 use crate::bulkhead::Rejection;
 use crate::errors::{COMMAND_NOT_FOUND, CommandError, ErrorCode, coded_error, error_body};
 use crate::metrics::commands::{COMMANDS, QUERIES};
@@ -89,7 +89,8 @@ async fn dispatch(app: &App, context: &StreamContext, name: &str, body: &RawDocu
         "buildinfo" => doc! {"version": "4.2.0", "versionArray": [4, 2, 0, 0], "ok": 1},
         "ping" => doc! {"ok": 1},
         "search" | "searchBeta" => {
-            let request = from_document(&Context::root(), &body()?)?;
+            // The decoded command is read where it is, without a copy.
+            let request = with_value(&Context::root(), &Bson::Document(body()?))?;
             let outcome = app.bulkhead.run(cancelled, search::run(app, context, &request)).await.map_err(admit)?;
             return outcome
                 .inspect_err(|error| QUERIES.count_failure("search", error, &QUERIES.invalid_searches, &QUERIES.searches_timed_out));

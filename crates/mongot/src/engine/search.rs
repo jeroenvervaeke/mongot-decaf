@@ -227,7 +227,8 @@ pub(super) fn live(part: &Part, scope: Option<&str>) -> impl Iterator<Item = (us
 /// The live root documents of a segment, or those embedded at `scope`, window by window.
 struct Live<'a> {
     wanted: Cow<'a, [u64]>,
-    deleted: &'a [u64],
+    /// The deleted root documents, if there are any.
+    deleted: Option<&'a [u64]>,
     len: usize,
 }
 
@@ -243,7 +244,7 @@ impl<'a> Live<'a> {
                 Cow::Owned(inside)
             }
         };
-        Self { wanted, deleted: &part.deleted, len: segment.len() }
+        Self { wanted, deleted: (part.deletions > 0).then_some(part.deleted.as_slice()), len: segment.len() }
     }
 
     fn windows(&self) -> usize {
@@ -254,7 +255,9 @@ impl<'a> Live<'a> {
     /// marked as deleted.
     fn fill(&self, window: usize, docs: &mut Mask) {
         combine_window(docs, &self.wanted, window, |_, wanted| wanted);
-        combine_window(docs, self.deleted, window, |wanted, deleted| wanted & !deleted);
+        if let Some(deleted) = self.deleted {
+            combine_window(docs, deleted, window, |wanted, deleted| wanted & !deleted);
+        }
     }
 }
 
