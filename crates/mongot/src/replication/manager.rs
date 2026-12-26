@@ -217,6 +217,8 @@ impl<T: Target> Manager<T> {
                 Step::Resume
             }
             Failure::Fenced => resync_fenced_view(),
+            // `ReplicationIndexManager`, case `SHUT_DOWN`: no more work, and no marker.
+            Failure::ShutDown => Step::Stop,
             terminal => {
                 crate::info!(MANAGER, "Initial sync ended", "indexId" => self.source.index_id.to_hex(), "reason" => terminal.to_string());
                 if matches!(terminal, Failure::NotableScan) {
@@ -259,6 +261,7 @@ impl<T: Target> Manager<T> {
             }
             rejected @ Failure::Rejected(_) => self.rebuild(&rejected.to_string()).await,
             Failure::Fenced => resync_fenced_view(),
+            Failure::ShutDown => Step::Stop,
             terminal => self.end(terminal).await,
         }
     }

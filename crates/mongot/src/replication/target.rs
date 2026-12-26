@@ -155,7 +155,7 @@ impl Target for IndexTarget {
         let stop = Stop::new(self.index.retired.clone(), None);
         let bytes = block_in_place(|| stop::within(stop, || index(&self.index.engine, &changes, self.field_limit)));
         // Nothing of a retired index is kept, and its task ends.
-        let bytes = whole(bytes.map_err(|_retired| Failure::Dropped)??);
+        let bytes = whole(bytes.map_err(|_retired| Failure::ShutDown)??);
         meters.deletes.add(whole(deletes));
         meters.updates.add(whole(updates));
         meters.inserts.add(whole(total - deletes - updates));

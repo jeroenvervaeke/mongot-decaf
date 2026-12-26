@@ -95,6 +95,10 @@ pub enum Failure {
     Dropped,
     #[error("the collection does not exist")]
     DoesNotExist,
+    /// The index was retired: the server shuts down or the index is gone. Nothing more is
+    /// written to it, so a restart goes on from its last commit.
+    #[error("replication was shut down")]
+    ShutDown,
     /// The target refused a write for good.
     #[error("{0}")]
     Rejected(String),

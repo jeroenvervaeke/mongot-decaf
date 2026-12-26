@@ -310,6 +310,7 @@ impl Replication {
             Failure::Resync(_) => "REQUIRES_RESYNC",
             Failure::Dropped => "DROPPED",
             Failure::DoesNotExist => "DOES_NOT_EXIST",
+            Failure::ShutDown => "SHUT_DOWN",
             Failure::Exceeded(_) => "FIELD_EXCEEDED",
             Failure::NotableScan | Failure::Unexpected(_) | Failure::Rejected(_) | Failure::Fenced => "FAILED",
         };
@@ -440,7 +441,7 @@ pub fn batch_failed(failure: &Failure) {
 fn is_failed_batch(failure: &Failure) -> bool {
     match failure {
         Failure::Transient(cause) | Failure::Resync(cause) => cause.code != STREAM_EVENT,
-        Failure::Dropped | Failure::DoesNotExist => false,
+        Failure::Dropped | Failure::DoesNotExist | Failure::ShutDown => false,
         _ => true,
     }
 }

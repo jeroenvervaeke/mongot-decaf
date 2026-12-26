@@ -308,6 +308,37 @@ mod tests {
         assert!(!sync.0.lock().unwrap().iter().any(|name| name == "replSetGetStatus" || name == "find"));
     }
 
+    /// A collection `movies` of one document, which an `_id`-order scan reads.
+    struct OneDocument;
+
+    impl fake_mongod::Answer for OneDocument {
+        async fn answer(&self, command: Document, address: SocketAddr) -> Document {
+            match command.keys().next().map(String::as_str) {
+                Some("listCollections") => cursor(0, vec![doc! {"name": "movies", "type": "collection"}]),
+                Some("replSetGetStatus") => doc! {"optimes": {"readConcernMajorityOpTime": {"ts": fake_mongod::NOW}}},
+                Some("aggregate") => cursor(0, vec![doc! {"_id": 1, "title": "heat"}]),
+                _ => hello(address),
+            }
+        }
+    }
+
+    /// A batch that a shutdown interrupts leaves the store as it was, so that a restart syncs the
+    /// index again instead of taking it for dropped (`ReplicationIndexManager`, case `SHUT_DOWN`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shutdown_during_the_initial_sync_writes_nothing_into_the_store() {
+        let data = crate::scratch::Scratch::new("replication-shutdown");
+        let client = fake_mongod::client(fake_mongod::start(Arc::new(OneDocument)).await, 2);
+        let member = Member::new("member".into(), client.clone(), Mongod::new(client));
+        let replicator = Arc::new(Replicator::new(SyncSource::fixed(member), Settings::of_tests(), &data));
+        let index = target::tests::index_with(bson::oid::ObjectId::new());
+        let target = replicator.open(&index).await.unwrap();
+        let store = target.store.clone();
+        index.retired.store(true, Ordering::Relaxed);
+        let source = Source::new(&index.entry, &[]);
+        tokio::time::timeout(Duration::from_secs(60), replicator.run_in_id_order(source, target)).await.unwrap();
+        assert_eq!(store.committed_position().await, None);
+    }
+
     #[rstest::rstest]
     #[case::no_view(96, false, &[])]
     #[case::view(96, true, &[VIEW_PIPELINE_ERROR])]
