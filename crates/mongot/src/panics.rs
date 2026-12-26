@@ -37,9 +37,13 @@ pub fn attempt<T>(logger: &'static str, work: impl FnOnce() -> T) -> Result<T, S
 /// The panic hook: one line in the log, in place of the text that Rust writes to stderr.
 pub fn logged(panic: &PanicHookInfo<'_>) {
     let trace = format!("{panic}\n{}", Backtrace::force_capture());
-    // A panic that nothing handles is for `Crash`, as an uncaught exception is in the reference.
-    let logger = TASK_LOGGER.try_with(|logger| *logger).ok().or_else(|| THREAD_LOGGER.get()).unwrap_or(CRASH);
-    crate::warn!(logger, "unexpected exception", "stack_trace" => trace);
+    crate::warn!(task_logger(), "unexpected exception", "stack_trace" => trace);
+}
+
+/// The logger of the work that runs here. A panic that nothing handles is for `Crash`, as an
+/// uncaught exception is in the reference.
+pub fn task_logger() -> &'static str {
+    TASK_LOGGER.try_with(|logger| *logger).ok().or_else(|| THREAD_LOGGER.get()).unwrap_or(CRASH)
 }
 
 /// Starts a task that the process cannot do without: a panic in it ends the process for `reason`,

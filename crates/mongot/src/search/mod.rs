@@ -20,6 +20,7 @@ use crate::features::explain::{self, Usage, Verbosity};
 use crate::features::{Execution, RowOptions, SearchQuery, Summary};
 use crate::journal::Quarantined;
 use crate::live::LiveIndex;
+use crate::metrics::Counter;
 use crate::metrics::commands::{COMMANDS, QUERIES};
 use crate::metrics::features::Features;
 use crate::model::Status;
@@ -116,7 +117,7 @@ pub fn namespace(db: &str, collection: &str, view: Option<&str>) -> String {
 }
 
 /// Runs a `search` or `searchBeta`.
-pub async fn run(app: &App, context: &StreamContext, request: &Search) -> Result<Outcome, CommandError> {
+pub async fn run(app: &Arc<App>, context: &StreamContext, request: Search) -> Result<Outcome, CommandError> {
     QUERIES.searches.inc();
     request.deadline_timestamp_ms.iter().for_each(|_| QUERIES.searches_with_deadline.inc());
     let options = request.cursor_options;
@@ -149,27 +150,53 @@ pub async fn run(app: &App, context: &StreamContext, request: &Search) -> Result
     }
     let explained = request.explain.as_ref().map(|explain| request.explained(explain.verbosity, &query.index));
     let started = std::time::Instant::now();
+    let ns = namespace(db, collection, view);
+    if let Some(index) = &index {
+        check_kind(index, &query.index, request.intermediate.is_some())?;
+        // Counted before the query is embedded, so that a failure to embed counts too.
+        if let Some((queries, _)) = vector_searches(index, &request) {
+            queries.inc();
+        }
+        if let Some(operator) = query.operator_mut() {
+            resolve_operator(app.embedder.as_deref(), index, operator).await.inspect_err(|_| count_vector_failure(index, &request))?;
+        }
+    }
+    let (app, prepared) = (app.clone(), Prepared { index, query, stop, explained, started, ns });
+    crate::offload::run(move || answer(&app, &request, prepared)).await
+}
+
+/// What a `search` has when its query is ready to run.
+struct Prepared {
+    index: Option<Arc<LiveIndex>>,
+    query: SearchQuery,
+    stop: Stop,
+    explained: Option<explain::Request>,
+    started: std::time::Instant,
+    ns: String,
+}
+
+/// The counters of the `vectorSearch` operators of a query on a search index, if it has one.
+fn vector_searches<'a>(index: &'a LiveIndex, request: &Search) -> Option<&'a (Arc<Counter>, Arc<Counter>)> {
+    index.meters.search_vector_searches.as_ref().filter(|_| request.query.contains_key("vectorSearch"))
+}
+
+fn count_vector_failure(index: &LiveIndex, request: &Search) {
+    vector_searches(index, request).iter().for_each(|(_, failed)| failed.inc());
+}
+
+/// Runs the query of a `search`, opens its cursor and answers with the first batch.
+fn answer(app: &App, request: &Search, Prepared { index, query, stop, explained, started, ns }: Prepared) -> Result<Outcome, CommandError> {
+    let options = request.cursor_options;
     let stored_source = query.return_stored_source;
     let (Summary { meta, meta_rows, mut explain }, rows) = match &index {
         Some(index) => {
-            check_kind(index, &query.index, request.intermediate.is_some())?;
-            // Counted before the query is embedded, so that a failure to embed counts too.
-            let vector_search = index.meters.search_vector_searches.as_ref().filter(|_| request.query.contains_key("vectorSearch"));
-            if let Some((queries, _)) = vector_search {
-                queries.inc();
-            }
-            let count_failure = || vector_search.iter().for_each(|(_, failed)| failed.inc());
-            if let Some(operator) = query.operator_mut() {
-                resolve_operator(app.embedder.as_deref(), index, operator).await.inspect_err(|_| count_failure())?;
-            }
-            // The query runs here, so other tasks of this thread have to move to another one.
             index.meters.queries.inc();
             let features = Features::of_search(&request.query, request.explain.is_some(), options.requires_search_sequence_token);
-            let executed = tokio::task::block_in_place(|| stop::within(stop.clone(), || execute(app, index, query, request, explained)));
+            let executed = stop::within(stop.clone(), || execute(app, index, query, request, explained));
             let executed = executed.map_err(|reason| stopped(&reason, EXPIRED)).and_then(|executed| executed);
             let executed = executed.inspect_err(|_| {
                 index.meters.count_failed_query();
-                count_failure();
+                count_vector_failure(index, request);
             })?;
             features.count();
             executed
@@ -189,7 +216,6 @@ pub async fn run(app: &App, context: &StreamContext, request: &Search) -> Result
         };
         return Ok((COMMANDS.search.encode(&reply)?, Vec::new()));
     }
-    let ns = namespace(db, collection, view);
     let spent = started.elapsed();
     let open = |rows, options, stored_source| {
         let mut cursor = Cursor::new(rows, ns.clone(), options, stored_source, index.clone());
@@ -201,7 +227,7 @@ pub async fn run(app: &App, context: &StreamContext, request: &Search) -> Result
     if request.intermediate.is_none() {
         let vars = Some(doc! {"SEARCH_META": meta});
         let limit = SOFT_LIMIT_BYTES.saturating_sub(BatchReply::envelope_bytes(vars.clone(), None));
-        let cursor = tokio::task::block_in_place(|| first_batch(app, &stop, results, limit, options, None))?;
+        let cursor = first_batch(app, &stop, results, limit, options, None)?;
         return Ok((COMMANDS.search.encode(&BatchReply { explain, ..BatchReply::new(cursor, vars) })?, vec![results]));
     }
     // Only its size limits a batch of meta rows.
@@ -213,7 +239,7 @@ pub async fn run(app: &App, context: &StreamContext, request: &Search) -> Result
     // The results share the reply with the meta batch and the two envelopes.
     let envelopes = 2 * BatchReply::envelope_bytes(None, Some("results")) + 32;
     let limit = SOFT_LIMIT_BYTES.saturating_sub(encode(&meta_batch)?.as_bytes().len() + envelopes);
-    let cursor = tokio::task::block_in_place(|| first_batch(app, &stop, results, limit, options, Some("results")))?;
+    let cursor = first_batch(app, &stop, results, limit, options, Some("results"))?;
     let cursors = [meta_batch, BatchReply { explain, ..BatchReply::new(cursor, None) }];
     Ok((COMMANDS.search.encode(&IntermediateReply { cursors, ok: 1 })?, vec![results, meta]))
 }

@@ -1,5 +1,7 @@
 //! Command dispatch: the first key of a request document names the command.
 
+use std::sync::Arc;
+
 use bson::{Bson, Document, RawDocumentBuf, doc};
 use tonic::Status;
 
@@ -20,7 +22,11 @@ async fn unwound<T>(work: impl Future<Output = Result<T, CommandError>>) -> Resu
 }
 
 /// Runs the command in `body` and returns its reply document. `Err` ends the gRPC call.
-pub async fn run(app: &App, context: &StreamContext, body: Result<RawDocumentBuf, &'static str>) -> Result<RawDocumentBuf, Status> {
+pub async fn run(
+    app: &Arc<App>,
+    context: &Arc<StreamContext>,
+    body: Result<RawDocumentBuf, &'static str>,
+) -> Result<RawDocumentBuf, Status> {
     let outcome = match &body {
         Err(message) => Err((*message).into()),
         Ok(body) => match body.iter().next() {
@@ -75,7 +81,7 @@ fn envoy_retry(error: &CommandError, context: &StreamContext, via_load_balancer:
     }
 }
 
-async fn dispatch(app: &App, context: &StreamContext, name: &str, body: &RawDocumentBuf) -> Result<Outcome, CommandError> {
+async fn dispatch(app: &Arc<App>, context: &Arc<StreamContext>, name: &str, body: &RawDocumentBuf) -> Result<Outcome, CommandError> {
     let body = || crate::bsonx::decode(body);
     // A query is parsed before it is admitted, so a malformed one is never shed.
     let admit = |rejection: Rejection| match rejection {
@@ -91,17 +97,20 @@ async fn dispatch(app: &App, context: &StreamContext, name: &str, body: &RawDocu
         "search" | "searchBeta" => {
             // The decoded command is read where it is, without a copy.
             let request = with_value(&Context::root(), &Bson::Document(body()?))?;
-            let outcome = app.bulkhead.run(cancelled, search::run(app, context, &request)).await.map_err(admit)?;
+            let outcome = app.bulkhead.run(cancelled, search::run(app, context, request)).await.map_err(admit)?;
             return outcome
                 .inspect_err(|error| QUERIES.count_failure("search", error, &QUERIES.invalid_searches, &QUERIES.searches_timed_out));
         }
         "vectorSearch" => {
-            let command = VectorCommand::parse(&body()?)?;
-            let outcome = app.bulkhead.run(cancelled, vector_search::run(app, context, &command)).await.map_err(admit)?;
+            let command = VectorCommand::parse(body()?)?;
+            let outcome = app.bulkhead.run(cancelled, vector_search::run(app, context, command)).await.map_err(admit)?;
             let (invalid, timed_out) = (&QUERIES.invalid_vector_searches, &QUERIES.vector_searches_timed_out);
             return outcome.inspect_err(|error| QUERIES.count_failure("vectorSearch", error, invalid, timed_out));
         }
-        "getMore" => return tokio::task::block_in_place(|| getmore::get_more(app, context, &body()?)),
+        "getMore" => {
+            let (app, context, body) = (app.clone(), context.clone(), body()?);
+            return crate::offload::run(move || getmore::get_more(&app, &context, &body)).await;
+        }
         "killCursors" => return getmore::kill_cursors(app, context, &body()?),
         "planShardedSearch" => return Ok((COMMANDS.plan_sharded_search.encode(&plan::run(&body()?)?)?, Vec::new())),
         "materializeVectorSearch" => {

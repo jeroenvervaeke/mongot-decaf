@@ -3,6 +3,7 @@
 
 pub mod explain;
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use bson::{Bson, Document, doc};
@@ -58,17 +59,21 @@ pub struct VectorCommand {
 }
 
 impl VectorCommand {
-    pub fn parse(body: &Document) -> Parsed<Self> {
-        Ok(Self { envelope: bsonx::from_document(&Context::root(), body)?, body: body.clone() })
+    pub fn parse(body: Document) -> Parsed<Self> {
+        Ok(Self { envelope: bsonx::from_document(&Context::root(), &body)?, body })
     }
 }
 
 /// Runs a `vectorSearch`: every result comes in one batch.
-pub async fn run(app: &App, context: &StreamContext, VectorCommand { envelope, body }: &VectorCommand) -> Result<Outcome, CommandError> {
+pub async fn run(
+    app: &Arc<App>,
+    context: &StreamContext,
+    VectorCommand { envelope, body }: VectorCommand,
+) -> Result<Outcome, CommandError> {
     QUERIES.vector_searches.inc();
     envelope.deadline_timestamp_ms.iter().for_each(|_| QUERIES.vector_searches_with_deadline.inc());
-    let mut query = VectorQuery::parse(body)?;
-    let _running = count_kind(&query, body);
+    let mut query = VectorQuery::parse(&body)?;
+    let _running = count_kind(&query, &body);
     let view = envelope.view_name.as_deref();
     let ns = namespace(&envelope.db, &envelope.vector_search, view);
     let found = search::resolve(app, &envelope.db, envelope.collection_uuid, view, &query.index).inspect_err(|error| {
@@ -104,24 +109,29 @@ pub async fn run(app: &App, context: &StreamContext, VectorCommand { envelope, b
         INDEXES.vector_searches_over_search_indexes.inc();
     }
     resolve_command(app.embedder.as_deref(), &index, &mut query, expected_model).await?;
-    let (started, meters) = (Instant::now(), &index.meters);
-    meters.queries.inc();
-    let features = Features::of_vector_search(body, envelope.explain.is_some());
+    let started = Instant::now();
+    index.meters.queries.inc();
+    let features = Features::of_vector_search(&body, envelope.explain.is_some());
     let stop = search::stop_for(context, envelope.deadline_timestamp_ms, TIMEOUT);
-    let reply = tokio::task::block_in_place(|| crate::stop::within(stop, || search(app, &index, envelope, &query, &ns)));
-    let reply = reply.map_err(|reason| search::stopped(&reason, EXPIRED)).and_then(|reply| reply);
-    let reply = reply.inspect_err(|_| meters.count_failed_query())?;
-    features.count();
-    meters.vector_queries.inc();
-    meters.vector_query_time.since(started);
-    if crate::overrides::feature_flag("enableIndexSizeQuantizationMetrics") == Some(true) {
-        record_by_index_size(&index, &query.criteria.path, started);
-    }
-    INDEXES.limits.record(query.criteria.limit.try_into().unwrap_or(u64::MAX));
-    let encoded = COMMANDS.vector_search.encode(&reply)?;
-    let results = reply.get_document("cursor").and_then(|cursor| cursor.get_array("nextBatch")).map_or(0, Vec::len);
-    INDEXES.record_batch(results, encoded.as_bytes().len());
-    Ok((encoded, Vec::new()))
+    let app = app.clone();
+    crate::offload::run(move || {
+        let meters = &index.meters;
+        let reply = crate::stop::within(stop, || search(&app, &index, &envelope, &query, &ns));
+        let reply = reply.map_err(|reason| search::stopped(&reason, EXPIRED)).and_then(|reply| reply);
+        let reply = reply.inspect_err(|_| meters.count_failed_query())?;
+        features.count();
+        meters.vector_queries.inc();
+        meters.vector_query_time.since(started);
+        if crate::overrides::feature_flag("enableIndexSizeQuantizationMetrics") == Some(true) {
+            record_by_index_size(&index, &query.criteria.path, started);
+        }
+        INDEXES.limits.record(query.criteria.limit.try_into().unwrap_or(u64::MAX));
+        let encoded = COMMANDS.vector_search.encode(&reply)?;
+        let results = reply.get_document("cursor").and_then(|cursor| cursor.get_array("nextBatch")).map_or(0, Vec::len);
+        INDEXES.record_batch(results, encoded.as_bytes().len());
+        Ok((encoded, Vec::new()))
+    })
+    .await
 }
 
 /// Counts the query by how it finds its results and by its vector, and shows it as running until
@@ -205,7 +215,7 @@ fn search(app: &App, index: &LiveIndex, envelope: &Envelope, query: &VectorQuery
         INDEXES.record_candidates(field.quantization, candidates, query.criteria.candidates == Some(None));
     }
     let started = Instant::now();
-    let found = executes.then(|| tokio::task::block_in_place(|| engine.nearest(&search)));
+    let found = executes.then(|| engine.nearest(&search));
     if executes {
         INDEXES.nearest.since(started);
     }

@@ -31,6 +31,7 @@ mod metrics;
 mod model;
 mod models;
 mod mongod;
+mod offload;
 mod overrides;
 mod panics;
 mod probe;
