@@ -62,10 +62,23 @@ pub struct Unreadable(pub CatalogEntry, pub Option<IndexKind>, pub String);
 /// A generation with the task that replicates into it, which ends with it.
 struct Generation(Arc<LiveIndex>, JoinHandle<()>);
 
-impl Drop for Generation {
-    fn drop(&mut self) {
+impl Generation {
+    /// Stops what still builds the generation; its store finishes the job it is doing.
+    fn retire(&self) {
         self.0.retired.store(true, Ordering::Relaxed);
         self.1.abort();
+    }
+
+    /// True once nothing writes the files of the retired generation any more: its task, which
+    /// opens stores, has ended and every store has closed.
+    fn is_closed(&self) -> bool {
+        self.1.is_finished() && self.0.store_threads.receiver_count() == 0
+    }
+}
+
+impl Drop for Generation {
+    fn drop(&mut self) {
+        self.retire();
     }
 }
 
@@ -84,6 +97,9 @@ pub struct Indexes {
     views: Option<Views>,
     slots: RwLock<HashMap<ObjectId, Slot>>,
     unreadable: RwLock<Vec<Unreadable>>,
+    /// The dropped and replaced generations whose files are still written, which are deleted
+    /// once they are closed (`ReplicationIndexManager.drop`: shut down, then drop the index).
+    closing: Mutex<Vec<Generation>>,
     journal: Journal,
     /// The builds of the last run, until the catalog was read for the first time.
     last_run: Mutex<Vec<Build>>,
@@ -100,14 +116,14 @@ pub struct Indexes {
 impl Indexes {
     /// `last_run` are the builds to go on with.
     pub fn new(store: Store, replicator: Replicator, views: Option<Views>, journal: Journal, last_run: Vec<Build>) -> Self {
-        let (slots, unreadable, started, initialized) = Default::default();
+        let (slots, unreadable, closing, started, initialized) = Default::default();
         let mut last_numbers: HashMap<ObjectId, u32> = HashMap::new();
         for build in &last_run {
             last_numbers.entry(build.entry.index_id).and_modify(|last| *last = build.number.max(*last)).or_insert(build.number);
         }
         let last_users = Mutex::new(last_numbers.clone());
         let (replicator, last_run, last_numbers) = (Arc::new(replicator), Mutex::new(last_run), Mutex::new(last_numbers));
-        Self { store, replicator, views, slots, unreadable, journal, last_run, last_numbers, last_users, started, initialized }
+        Self { store, replicator, views, slots, unreadable, closing, journal, last_run, last_numbers, last_users, started, initialized }
     }
 
     /// True once the catalog was read for the first time and every index of it has loaded what was
@@ -126,15 +142,12 @@ impl Indexes {
         crate::info!(REPLICATION_MANAGER, "Shutting down.");
         let slots: Vec<Slot> = self.slots.write().unwrap_or_else(PoisonError::into_inner).drain().map(|(_, slot)| slot).collect();
         for mut generation in slots.into_iter().flat_map(|slot| [Some(slot.main), slot.staged]).flatten() {
-            generation.0.retired.store(true, Ordering::Relaxed);
-            generation.1.abort();
+            generation.retire();
             drop((&mut generation.1).await);
             // A commit in progress is finished (`InitialSyncManager.awaitShutdown`).
-            if let Some(mut closed) = generation.0.store_closed.get().cloned() {
-                let timeout = if generation.0.embedding.is_some() { EMBEDDING_SHUTDOWN_TIMEOUT } else { SHUTDOWN_TIMEOUT };
-                if tokio::time::timeout(timeout, async { while closed.changed().await.is_ok() {} }).await.is_err() {
-                    crate::log::crash("timed out waiting to shut down", "an index store is still busy");
-                }
+            let timeout = if generation.0.embedding.is_some() { EMBEDDING_SHUTDOWN_TIMEOUT } else { SHUTDOWN_TIMEOUT };
+            if tokio::time::timeout(timeout, generation.0.store_threads.closed()).await.is_err() {
+                crate::log::crash("timed out waiting to shut down", "an index store is still busy");
             }
         }
         if let Some(views) = &self.views {
@@ -194,7 +207,8 @@ impl Indexes {
         let kept: Vec<ObjectId> = readable.chain(unreadable.iter().map(|u| u.0.index_id)).collect();
         self.restore(&mut slots, &kept);
         plan::log(&slots, &desired, &kept);
-        slots.retain(|id, _| kept.contains(id));
+        let mut retired: Vec<Generation> =
+            slots.extract_if(|id, _| !kept.contains(id)).flat_map(|(_, slot)| [Some(slot.main), slot.staged]).flatten().collect();
         for (entry, stored) in desired {
             let id = entry.index_id;
             let same_as = |generation: &Generation| !differ(&generation.0.stored, &stored);
@@ -209,9 +223,12 @@ impl Indexes {
                     let recovers = slot.main.0.status() == Status::RecoveringNonTransient;
                     let model::Generation { user_version, attempt } = slot.main.0.generation;
                     let again = model::Generation { user_version, attempt: attempt + 1 };
-                    slot.staged = recovers.then(|| self.start(entry, stored, self.next_number(id), again));
+                    retired.extend(std::mem::replace(
+                        &mut slot.staged,
+                        recovers.then(|| self.start(entry, stored, self.next_number(id), again)),
+                    ));
                 }
-                Some(slot) => slot.staged = Some(self.start(entry, stored, self.next_number(id), self.next_user(id))),
+                Some(slot) => retired.extend(slot.staged.replace(self.start(entry, stored, self.next_number(id), self.next_user(id)))),
             }
         }
         for slot in slots.values_mut() {
@@ -221,7 +238,7 @@ impl Indexes {
             let kept = main.can_service_queries() || matches!(main, Status::Unknown | Status::DoesNotExist);
             let ready = |staged: &mut Generation| !kept || staged.0.status().can_service_queries();
             if let Some(staged) = slot.staged.take_if(ready) {
-                slot.main = staged;
+                retired.push(std::mem::replace(&mut slot.main, staged));
             }
         }
         let build = |role, generation: &Generation| Build { role, number: generation.0.number, entry: generation.0.entry.clone() };
@@ -236,9 +253,15 @@ impl Indexes {
         drop(slots);
         *current = unreadable;
         drop(current);
-        // A store is only deleted once no restart would look for it.
+        let mut closing = self.closing.lock().unwrap_or_else(PoisonError::into_inner);
+        retired.iter().for_each(Generation::retire);
+        closing.extend(retired);
+        closing.retain(|generation| !generation.is_closed());
+        let written: Vec<Arc<LiveIndex>> = live.iter().cloned().chain(closing.iter().map(|generation| generation.0.clone())).collect();
+        drop(closing);
+        // A store is only deleted once no restart would look for it, and nothing writes it.
         match self.journal.record(&builds) {
-            Ok(()) => self.replicator.sweep(&live, &unread),
+            Ok(()) => self.replicator.sweep(&written, &unread),
             Err(e) => crate::warn!(CONFIG_MANAGER, "failed to write config journal", "stack_trace" => e.to_string()),
         }
         if let Some(views) = &self.views {
@@ -481,7 +504,19 @@ mod tests {
         assert!(all(&indexes).is_empty());
         // Only this test still holds the index: the task that replicated into it is gone.
         assert!(replicated.iter().all(|index| Arc::strong_count(index) == 1));
-        assert!(replicated.iter().all(|index| index.store_closed.get().is_some_and(|closed| closed.has_changed().is_err())));
+        assert!(replicated.iter().all(|index| index.store_threads.receiver_count() == 0));
+    }
+
+    /// Applies `wanted` until only the stores of the generations in use are left, as the catalog
+    /// polls do while the stores of dropped generations close.
+    async fn until_swept(indexes: &Indexes, wanted: &[(CatalogEntry, StoredDefinition)], data: &Path) {
+        let swept = async {
+            while files(data).len() > all(indexes).len() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                indexes.apply(wanted.to_vec(), Vec::new());
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), swept).await.unwrap();
     }
 
     /// Ends the server as a crash does: nothing more is written.
@@ -543,6 +578,7 @@ mod tests {
         assert_eq!(builds(&indexes), [(0, 1), (3, 0)]);
         all(&indexes)[1].set_status(Status::Steady, None);
         apply(&indexes, &second).await;
+        until_swept(&indexes, std::slice::from_ref(&second), &data).await;
         assert_eq!((builds(&indexes), files(&data)), (vec![(3, 0)], vec![format!("{}.3.redb", id.to_hex())]));
         stop(indexes, &data).await;
         let indexes = server(&data);
@@ -562,6 +598,21 @@ mod tests {
         indexes.apply(Vec::new(), Vec::new());
         assert!(all(&indexes).is_empty() && files(&data).is_empty());
         assert!(crate::journal::read(&data).unwrap().builds.is_empty());
+    }
+
+    /// The files of a dropped index stay while its store may still commit into them, and are
+    /// deleted once it has closed them (`ReplicationIndexManager.drop`: shut down, then drop the
+    /// index). The aborted replication cannot end while this single thread applies.
+    #[tokio::test]
+    async fn a_dropped_index_is_deleted_only_once_its_store_has_closed() {
+        let data = data_directory("drop-while-open");
+        let indexes = server(&data);
+        apply(&indexes, &desired(ObjectId::new(), 2000)).await;
+        let stored = files(&data);
+        indexes.apply(Vec::new(), Vec::new());
+        assert_eq!(files(&data), stored);
+        until_swept(&indexes, &[], &data).await;
+        assert!(files(&data).is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

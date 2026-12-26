@@ -246,7 +246,7 @@ fn store_on_a_full_disk() -> Store {
         on_saved: None,
     };
     is_full.store(true, std::sync::atomic::Ordering::Relaxed);
-    Store::start(|| Some(durable)).unwrap()
+    Store::start(watch::Sender::new(()).subscribe(), || Some(durable)).unwrap()
 }
 
 #[tokio::test]
@@ -274,7 +274,7 @@ fn a_store_that_cannot_be_written_ends_the_process(#[case] test: &str, #[case] r
 }
 
 async fn ids_of(path: &Path, identity: &str) -> Result<Vec<Bson>> {
-    let (_, restored) = Store::open(path, identity.to_owned(), dynamic()).await?;
+    let (_, restored) = Store::open(path, identity.to_owned(), dynamic(), &watch::Sender::new(())).await?;
     Ok(restored.as_ref().map(ids).unwrap_or_default())
 }
 
@@ -333,13 +333,13 @@ async fn a_store_of_an_older_layout_is_refused() {
 #[tokio::test]
 async fn a_store_is_closed_only_after_its_last_commit() {
     let path = scratch("closed");
-    let (store, _) = Store::open(&path, "index".to_owned(), dynamic()).await.unwrap();
+    let threads = watch::Sender::new(());
+    let (store, _) = Store::open(&path, "index".to_owned(), dynamic(), &threads).await.unwrap();
     let documents: Vec<Document> = (0..2000).map(|id| doc! {"_id": id, "text": format!("word{id} ").repeat(50)}).collect();
     store.apply(Position::Dropped, Some(indexed(&documents)));
     drop(store.commit("failed to commit index"));
-    let mut closed = store.closed();
     drop(store);
-    while closed.changed().await.is_ok() {}
+    threads.closed().await;
     let restored = redb::ReadOnlyDatabase::open(&*path).map(drop);
     assert!(restored.is_ok(), "{restored:?}");
     let (_, restored) = open(&path);

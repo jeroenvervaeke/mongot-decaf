@@ -215,7 +215,7 @@ impl Target for IndexTarget {
 async fn load(path: &Path, index: &Arc<LiveIndex>) -> anyhow::Result<Store> {
     // A changed view has the same version number but other documents.
     let identity = hex::encode(Sha256::digest(index.entry.definition.to_string()));
-    let (store, restored) = Store::open(path, identity, index.empty_engine()).await?;
+    let (store, restored) = Store::open(path, identity, index.empty_engine(), &index.store_threads).await?;
     let live = Arc::downgrade(index);
     store.on_saved(move |disk| {
         if let Some(index) = live.upgrade() {

@@ -67,16 +67,16 @@ type Job = Box<dyn FnOnce(&mut Durable) + Send>;
 #[derive(Clone)]
 pub struct Store {
     jobs: mpsc::Sender<Job>,
-    closed: watch::Receiver<()>,
 }
 
 impl Store {
     /// Opens or creates the store. Gives the saved index on top of `empty`, or `None` for a new
     /// store. Fails for a file that is not a whole store of `identity`, which a crash while a
     /// store is created leaves, and for a store whose saved index is missing or cannot be read.
-    pub async fn open(path: &Path, identity: String, empty: Engine) -> Result<(Self, Option<Engine>)> {
+    /// The thread of the store holds a receiver of `threads` until it has closed its files.
+    pub async fn open(path: &Path, identity: String, empty: Engine, threads: &watch::Sender<()>) -> Result<(Self, Option<Engine>)> {
         let (path, (opened, result)) = (path.to_owned(), oneshot::channel());
-        let store = Self::start(move || {
+        let store = Self::start(threads.subscribe(), move || {
             // Reading a damaged file can panic.
             let read = panics::attempt(super::MANAGER, || Durable::open(&path, identity, empty));
             let (durable, outcome) = match read.unwrap_or_else(|panic| Err(anyhow::anyhow!("the file is damaged: {panic}"))) {
@@ -92,16 +92,15 @@ impl Store {
     }
 
     /// Starts the thread of the store that `open` gives. It ends when the last handle is dropped.
-    fn start(open: impl FnOnce() -> Option<Durable> + Send + 'static) -> Result<Self> {
+    fn start(closing: watch::Receiver<()>, open: impl FnOnce() -> Option<Durable> + Send + 'static) -> Result<Self> {
         let (jobs, queue) = mpsc::channel::<Job>();
-        let (closing, closed) = watch::channel(());
         std::thread::Builder::new().name("store".to_owned()).spawn(move || {
             let _closing = closing;
             if let Some(mut durable) = open() {
                 panics::run("failed to write the index store", || queue.iter().for_each(|job| job(&mut durable)));
             }
         })?;
-        Ok(Self { jobs, closed })
+        Ok(Self { jobs })
     }
 
     /// The position of the last commit. The reference also resumes from there, not from
@@ -136,12 +135,6 @@ impl Store {
             durable.on_saved = Some(Box::new(on_saved));
             Ok(())
         }));
-    }
-
-    /// Changes for the last time when the store has done every job it was given and closed its
-    /// file, which happens once every handle is dropped.
-    pub fn closed(&self) -> watch::Receiver<()> {
-        self.closed.clone()
     }
 
     /// Forgets the index and commits `position` with an empty one.
