@@ -22,7 +22,7 @@ use rayon::prelude::*;
 use super::blocks::BLOCK;
 use links::{Block, Selection, bottom_width, diverse, diverse_again, mix, read, selection, write};
 pub use nearest::{Accept, Near, Nearest, Precision, Row, is_blurred};
-use nearest::{Visited, index};
+use nearest::{Key, Visited, index};
 
 /// An upper layer with at most this many rows is looked at as a whole. A walk could miss a group of
 /// rows that few links lead to.
@@ -133,7 +133,7 @@ impl Graph {
         let found = self.walk(&mut visited, beam.max(count), &Prefetched(|row| near(row, Precision::Coarse), prefetch), accept);
         // Only the nearest are read in full.
         let nearest = found.get(..count).unwrap_or(&found);
-        self.settle(&mut visited, nearest, count, near, accept).0
+        self.settle(&mut visited, (nearest, in_full(nearest, near)), count, near, accept).0
     }
 
     /// The search with one precision.
@@ -225,16 +225,16 @@ impl Graph {
         let sparse = accept.filter(|accept| accept.share < SPARSE);
         // Paths through rejected rows are fewer, which a wider beam makes up for.
         let mut found = Nearest::new(if sparse.is_some() { (beam + beam / 2).max(SPARSE_BEAM) } else { beam });
-        let mut candidates: BinaryHeap<Near> = entries.iter().copied().filter(|near| visit(near.1)).collect();
-        candidates.iter().filter(|near| accepts(near.1)).for_each(|near| found.add(*near));
+        let mut candidates: BinaryHeap<Key> = entries.iter().copied().filter(|near| visit(near.1)).map(Key::from).collect();
+        candidates.iter().map(|key| Near::from(*key)).filter(|near| accepts(near.1)).for_each(|near| found.add(near));
         let (mut next, mut rejected) = (Vec::new(), Vec::new());
-        while let Some(candidate) = candidates.pop() {
+        while let Some(candidate) = candidates.pop().map(Near::from) {
             if !found.wants(candidate) {
                 break;
             }
             next.clear();
             rejected.clear();
-            if let Some(after) = candidates.peek() {
+            if let Some(after) = candidates.peek().map(|key| Near::from(*key)) {
                 super::kernels::prefetch(self.list(after.1, layer));
             }
             for row in self.neighbours(candidate.1, layer).filter(|row| visit(*row)) {
@@ -254,7 +254,7 @@ impl Graph {
             for row in &next {
                 let near = Near(near.near(*row), *row);
                 if found.wants(near) {
-                    candidates.push(near);
+                    candidates.push(Key::from(near));
                     if accepts(*row) {
                         found.add(near);
                     }
@@ -264,19 +264,18 @@ impl Graph {
         found.into_sorted()
     }
 
-    /// Puts what a search of the bottom layer found in the order of the full vectors. When the
-    /// coarse ones could not tell these rows apart, the search goes on from there with the full
-    /// ones. Also gives which of them was enough.
+    /// Puts what a search of the bottom layer found in the order of the full vectors, which
+    /// `settled` has for the same rows. When the coarse ones could not tell these rows apart, the
+    /// search goes on from there with the full ones. Also gives which of them was enough.
     fn settle(
         &self,
         visited: &mut Visited,
-        found: &[Near],
+        (found, mut settled): (&[Near], Vec<Near>),
         beam: usize,
         near: &impl Fn(Row, Precision) -> f32,
         accept: Option<Accept<'_>>,
     ) -> (Vec<Near>, Precision) {
         let full = |row| near(row, Precision::Full);
-        let mut settled: Vec<Near> = found.iter().map(|near| Near(full(near.1), near.1)).collect();
         if is_blurred(found, &settled) {
             return (self.search_layer(visited, &settled, beam, 0, &full, accept), Precision::Full);
         }
@@ -303,7 +302,8 @@ impl Graph {
             }
             let mut precision = Precision::Coarse;
             if layer == 0 {
-                let (settled, settled_by) = self.settle(&mut visited, &nearest, beam, &|row, precision| near(new, row, precision), None);
+                let near = |row, precision| near(new, row, precision);
+                let (settled, settled_by) = self.settle(&mut visited, (&nearest, in_full(&nearest, &near)), beam, &near, None);
                 // Found by the coarse distances, nearest first, unless the full ones were needed.
                 if settled_by == Precision::Full {
                     (nearest, precision) = (settled, Precision::Full);
@@ -359,6 +359,11 @@ impl Graph {
         let selection = if is_coarse { Selection { chosen, checked: links.len() } } else { Selection::default() };
         write(list, &links.iter().map(|near| near.1).collect::<Vec<_>>(), selection);
     }
+}
+
+/// The rows with their full distances.
+fn in_full(found: &[Near], near: &impl Fn(Row, Precision) -> f32) -> Vec<Near> {
+    found.iter().map(|found| Near(near(found.1, Precision::Full), found.1)).collect()
 }
 
 /// The locks of a new graph, or of one read from a file.

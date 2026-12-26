@@ -105,3 +105,14 @@ fn a_copy_of_the_links_leaves_the_selection_out() {
     assert!(heads(&graph).iter().any(|head| *head > u32::from(u16::MAX)), "the live graph keeps selections");
     assert!(heads(&graph.frozen()).iter().all(|head| *head <= 2 * 8), "a copy has only lengths");
 }
+
+#[test]
+fn keys_order_rows_as_their_distances_and_numbers_do() {
+    let values = [f32::NEG_INFINITY, -1.5, -0.0, 0.0, f32::MIN_POSITIVE, 0.25, 7.0, f32::INFINITY, f32::NAN, -f32::NAN];
+    let nears: Vec<Near> = values.iter().flat_map(|near| [0, 1, Row::MAX].map(|row| Near(*near, row))).collect();
+    for (a, b) in nears.iter().flat_map(|a| nears.iter().map(move |b| (a, b))) {
+        assert_eq!(Key::from(*a).cmp(&Key::from(*b)), a.cmp(b), "{a:?} {b:?}");
+        assert_eq!(Near::from(Key::from(*a)).0.to_bits(), a.0.to_bits());
+        assert_eq!(Near::from(Key::from(*a)).1, a.1);
+    }
+}

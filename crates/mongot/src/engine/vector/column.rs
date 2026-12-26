@@ -4,9 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::blocks::Blocks;
+use super::graph::Near;
 use super::quantize::{Quantized, Quantizer};
 use super::rows::{Element, Rows, Serial, Upkeep, index, scan, scan_values};
 use super::schema::Field;
@@ -14,6 +16,7 @@ use super::similarity::{FloatQuery, unit_interval};
 use super::together::{Ask, Passes};
 use super::{Search, Vector, kernels};
 use crate::definition::{Quantization, VectorSimilarity};
+use crate::engine::load;
 
 /// This many vectors that are added together get one quantizer.
 const LARGE_GROUP: usize = 100;
@@ -293,10 +296,16 @@ fn walk<T: Element>(
     query: &[T],
     count: usize,
     accepted: Option<&[u64]>,
-    score: impl Fn(usize) -> f32,
+    score: impl Fn(usize) -> f32 + Sync,
 ) -> Option<Vec<Scored>> {
     let nearest = rows.nearest(field.similarity, query, count, accepted)?;
-    Some(nearest.iter().map(|near| (score(index(near.1)), index(near.1))).collect())
+    let scored = |near: &Near| (score(index(near.1)), index(near.1));
+    // Each row is read from memory in full: the threads that other queries leave free share them.
+    Some(if load::threads() > 1 {
+        load::segments(|| nearest.par_iter().map(scored).collect())
+    } else {
+        nearest.iter().map(scored).collect()
+    })
 }
 
 /// The accepted rows that score highest, `keep` per thread.

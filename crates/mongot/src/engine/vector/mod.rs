@@ -6,6 +6,7 @@
 //! it. Documents are known by the serial number of their version, which merges do not change.
 
 mod blocks;
+mod coarse;
 mod column;
 mod element;
 mod graph;

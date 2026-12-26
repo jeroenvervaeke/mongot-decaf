@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use rayon::prelude::*;
 
 use super::blocks::Blocks;
+use super::coarse::{TAIL, packed, saved_coarse, unpacked};
 pub use super::element::Element;
 use super::graph::{Accept, Graph, Near, Nearest, Precision, Row, is_blurred};
 use super::kernels;
@@ -49,10 +50,11 @@ pub struct Rows<T> {
     pub data: Vectors<T>,
     /// The squared length of every vector.
     pub norms: Blocks<f32>,
-    /// The coarse form of every vector with its scale. Candidates are found with it, because most
-    /// of the time of a search goes into reading vectors from memory. No score depends on it.
+    /// The coarse form of every vector, followed by its scale and its squared length
+    /// ([`packed`]). Candidates are found with it, because most of the time of a search goes into
+    /// reading vectors from memory, and one place is read faster than three. No score depends on it.
+    #[serde(with = "saved_coarse")]
     pub(super) coarse: Blocks<i8>,
-    pub(super) scales: Blocks<f32>,
     /// The document version of every vector, in ascending order.
     pub serials: Blocks<Serial>,
     /// For scalar quantization, the codes of every vector, and their correction with the position
@@ -80,8 +82,7 @@ impl<T: Element> Rows<T> {
     pub fn new(width: usize, codes: usize, field: &Field) -> Self {
         let is_coarse = field.graph.is_some() && T::coarse(&[]).is_some();
         Self {
-            coarse: Blocks::new(if is_coarse { width } else { 0 }),
-            scales: Blocks::new(usize::from(is_coarse)),
+            coarse: Blocks::new(if is_coarse { width + TAIL } else { 0 }),
             codes: Blocks::new(codes),
             corrections: Blocks::new(codes.min(1)),
             data: Vectors::new(width),
@@ -104,8 +105,7 @@ impl<T: Element> Rows<T> {
             Arc::make_mut(&mut self.dead).push(0);
         }
         if let Some((coarse, scale)) = T::coarse(vector).filter(|_| self.has_coarse()) {
-            self.coarse.push(&coarse);
-            self.scales.push(&[scale]);
+            self.coarse.push(&packed(coarse, scale, T::norm(vector)));
         }
         self.data.push(vector);
         self.norms.push(&[T::norm(vector)]);
@@ -123,7 +123,6 @@ impl<T: Element> Rows<T> {
         self.data.push(&others.data.row_to_copy(row));
         self.norms.push(others.norms.row(row));
         self.coarse.push(others.coarse.row(row));
-        self.scales.push(others.scales.row(row));
         self.codes.push(others.codes.row(row));
         others.serials.get(row).into_iter().for_each(|serial| self.serials.push(&[first + serial]));
         let correction = others.corrections.get(row).map(|(correction, own)| (*correction, quantizer + own));
@@ -172,14 +171,14 @@ impl<T: Element> Rows<T> {
     }
 
     fn has_coarse(&self) -> bool {
-        self.scales.width() > 0
+        self.coarse.width() > 0
     }
 
     /// How near two rows are.
     #[inline]
     fn between(&self, similarity: VectorSimilarity, a: usize, b: usize, precision: Precision) -> f32 {
-        let scale = self.scales.get(a).copied().unwrap_or_default();
-        self.near(similarity, &self.data.row(a), (self.coarse.row(a), scale), self.norm(a), b, precision)
+        let (coarse, scale, _) = unpacked(self.coarse.row(a)).unwrap_or_default();
+        self.near(similarity, &self.data.row(a), (coarse, scale), self.norm(a), b, precision)
     }
 
     /// How near a vector is to a row: by the coarse form of both, if that is enough and the rows
@@ -195,25 +194,22 @@ impl<T: Element> Rows<T> {
         row: usize,
         precision: Precision,
     ) -> f32 {
-        let Some(own) = self.scales.get(row).filter(|_| precision == Precision::Coarse) else {
+        let Some((own, own_scale, own_norm)) = unpacked(self.coarse.row(row)).filter(|_| precision == Precision::Coarse) else {
             let near = T::near(similarity, vector, &self.data.row(row));
             return if similarity == VectorSimilarity::Cosine { near / (norm * self.norm(row)).sqrt() } else { near };
         };
-        let dot = kernels::simd::dot_coarse(coarse, self.coarse.row(row)) as f32 * scale * own;
+        let dot = kernels::simd::dot_coarse(coarse, own) as f32 * scale * own_scale;
         match similarity {
             VectorSimilarity::DotProduct => dot,
-            VectorSimilarity::Cosine => dot / (norm * self.norm(row)).sqrt(),
-            VectorSimilarity::Euclidean => 2.0 * dot - norm - self.norm(row),
+            VectorSimilarity::Cosine => dot / (norm * own_norm).sqrt(),
+            VectorSimilarity::Euclidean => 2.0 * dot - norm - own_norm,
         }
     }
 
-    /// Gets what a coarse comparison with a row reads ready: its coarse form, its scale and its
-    /// norm, which lie apart in memory.
+    /// Gets what a coarse comparison with a row reads ready.
     #[inline]
     fn prefetch(&self, row: usize) {
         kernels::prefetch(self.coarse.row(row));
-        kernels::prefetch(self.scales.row(row));
-        kernels::prefetch(self.norms.row(row));
     }
 
     #[inline]

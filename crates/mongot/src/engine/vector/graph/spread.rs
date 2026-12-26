@@ -9,7 +9,7 @@ use std::sync::{Mutex, PoisonError};
 
 use rayon::prelude::*;
 
-use super::{Accept, Graph, Measure, Near, Nearest, Precision, Prefetched, Row, SPARSE, Visited, index};
+use super::{Accept, Graph, Key, Measure, Near, Nearest, Precision, Prefetched, Row, SPARSE, Visited, index};
 use crate::engine::load;
 
 /// How many candidates a thread looks at before it passes what it found to the others. With
@@ -39,7 +39,9 @@ impl Graph {
         let found = self.walk_together(&starts, beam.max(count), threads, &coarse, accept);
         // Only the nearest are read in full.
         let nearest = found.get(..count).unwrap_or(&found);
-        self.settle(&mut visited, nearest, count, near, accept).0
+        // Each is read from memory in full: the threads share them out.
+        let settled = load::segments(|| nearest.par_iter().map(|found| Near(near(found.1, Precision::Full), found.1)).collect());
+        self.settle(&mut visited, (nearest, settled), count, near, accept).0
     }
 
     /// The best-first search of the bottom layer, as `search_layer`, by threads that each follow
@@ -56,14 +58,16 @@ impl Graph {
         let seen: Vec<AtomicU64> = (0..self.rows / 64 + 1).map(|_| AtomicU64::new(0)).collect();
         let visit = |row: Row| {
             let bit = 1_u64 << (row % 64);
-            seen.get(index(row) / 64).is_some_and(|word| word.fetch_or(bit, Ordering::Relaxed) & bit == 0)
+            // A read first: most rows were seen, and a write takes the word from the other threads.
+            seen.get(index(row) / 64)
+                .is_some_and(|word| word.load(Ordering::Relaxed) & bit == 0 && word.fetch_or(bit, Ordering::Relaxed) & bit == 0)
         };
         let accepts = |row: Row| accept.is_none_or(|accept| accept.has(row));
         let found = Mutex::new(Nearest::new(beam));
         let walk = |thread: usize| {
             let own = entries.iter().skip(thread).step_by(threads).copied();
-            let mut candidates: BinaryHeap<Near> = own.filter(|near| visit(near.1)).collect();
-            let mut pending: Vec<Near> = candidates.iter().copied().filter(|near| accepts(near.1)).collect();
+            let mut candidates: BinaryHeap<Key> = own.filter(|near| visit(near.1)).map(Key::from).collect();
+            let mut pending: Vec<Near> = candidates.iter().map(|key| Near::from(*key)).filter(|near| accepts(near.1)).collect();
             let (mut next, mut floor) = (Vec::new(), None);
             let wanted = |near: Near, floor: Option<Near>| floor.is_none_or(|floor| near > floor);
             for turn in 0.. {
@@ -71,7 +75,7 @@ impl Graph {
                     floor = share(&found, &mut pending);
                 }
                 // The floor only rises: a candidate below an old one is not wanted either.
-                let Some(candidate) = candidates.pop().filter(|candidate| wanted(*candidate, floor)) else {
+                let Some(candidate) = candidates.pop().map(Near::from).filter(|candidate| wanted(*candidate, floor)) else {
                     break;
                 };
                 next.clear();
@@ -81,7 +85,7 @@ impl Graph {
                 for row in &next {
                     let near = Near(near.near(*row), *row);
                     if wanted(near, floor) {
-                        candidates.push(near);
+                        candidates.push(Key::from(near));
                         if accepts(*row) {
                             pending.push(near);
                         }

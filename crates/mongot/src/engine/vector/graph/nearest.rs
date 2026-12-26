@@ -35,10 +35,34 @@ impl PartialOrd for Near {
     }
 }
 
+/// A [`Near`] as one number in the same order, which a heap compares faster: the bits of the
+/// distance as `f32::total_cmp` orders them, then the row turned around.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Key(u64);
+
+impl From<Near> for Key {
+    #[inline]
+    fn from(Near(near, row): Near) -> Self {
+        let bits = near.to_bits().cast_signed();
+        let ordered = (bits ^ ((bits >> 31).cast_unsigned() >> 1).cast_signed()).cast_unsigned() ^ (1 << 31);
+        Self(u64::from(ordered) << 32 | u64::from(!row))
+    }
+}
+
+impl From<Key> for Near {
+    #[inline]
+    fn from(Key(key): Key) -> Self {
+        let [a, b, c, d, e, f, g, h] = key.to_be_bytes();
+        let ordered = (u32::from_be_bytes([a, b, c, d]) ^ (1 << 31)).cast_signed();
+        let bits = ordered ^ ((ordered >> 31).cast_unsigned() >> 1).cast_signed();
+        Near(f32::from_bits(bits.cast_unsigned()), !u32::from_be_bytes([e, f, g, h]))
+    }
+}
+
 /// The `limit` nearest of the rows it is shown.
 pub struct Nearest {
     limit: usize,
-    heap: BinaryHeap<Reverse<Near>>,
+    heap: BinaryHeap<Reverse<Key>>,
 }
 
 impl Nearest {
@@ -49,26 +73,28 @@ impl Nearest {
     /// Whether a row as near as this would be kept.
     #[inline]
     pub fn wants(&self, near: Near) -> bool {
-        self.heap.len() < self.limit || self.heap.peek().is_some_and(|worst| near > worst.0)
+        self.heap.len() < self.limit || self.heap.peek().is_some_and(|worst| Key::from(near) > worst.0)
     }
 
     /// The farthest row kept once there are `limit`: no row as far as that is wanted.
     pub fn floor(&self) -> Option<Near> {
-        self.heap.peek().filter(|_| self.heap.len() >= self.limit).map(|worst| worst.0)
+        self.heap.peek().filter(|_| self.heap.len() >= self.limit).map(|worst| Near::from(worst.0))
     }
 
+    #[inline]
     pub fn add(&mut self, near: Near) {
-        if self.wants(near) {
-            self.heap.push(Reverse(near));
-            if self.heap.len() > self.limit {
-                self.heap.pop();
-            }
+        let key = Key::from(near);
+        if self.heap.len() < self.limit {
+            self.heap.push(Reverse(key));
+        } else if let Some(mut worst) = self.heap.peek_mut().filter(|worst| key > worst.0) {
+            // One sift instead of a push and a pop.
+            *worst = Reverse(key);
         }
     }
 
     /// The rows, nearest first.
     pub fn into_sorted(self) -> Vec<Near> {
-        self.heap.into_sorted_vec().into_iter().map(|near| near.0).collect()
+        self.heap.into_sorted_vec().into_iter().map(|key| Near::from(key.0)).collect()
     }
 }
 

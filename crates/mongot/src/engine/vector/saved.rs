@@ -144,7 +144,6 @@ impl<T: Element> Rows<T> {
             data: Vectors::new(self.data.width()),
             norms: Blocks::new(self.norms.width),
             coarse: Blocks::new(self.coarse.width),
-            scales: Blocks::new(self.scales.width),
             serials: Blocks::new(self.serials.width),
             codes: Blocks::new(self.codes.width),
             corrections: Blocks::new(self.corrections.width),
@@ -167,8 +166,8 @@ impl<T: Element> Rows<T> {
         let Values { rows, norms, serials, codes, corrections } = values;
         ensure!(file.rows() == *rows, "the chunk holds {} vectors, not {rows}", file.rows());
         self.data.push_file(file);
-        self.add_coarse(file)?;
         self.norms.push_rows(norms, *rows)?;
+        self.add_coarse(file)?;
         self.serials.push_rows(serials, *rows)?;
         self.codes.push_rows(codes, *rows)?;
         self.corrections.push_rows(corrections, *rows)
@@ -182,12 +181,12 @@ impl<T: Element> Rows<T> {
         if self.coarse.width == 0 {
             return Ok(());
         }
-        let (coarse, scales) = (&mut self.coarse, &mut self.scales);
+        let (coarse, norms) = (&mut self.coarse, &self.norms);
         file.map_rows(T::coarse, |made| {
             let damaged = || io::Error::new(io::ErrorKind::InvalidData, super::Damaged);
-            let (row, scale) = made.filter(|(row, _)| row.len() == coarse.width).ok_or_else(damaged)?;
-            coarse.push(&row);
-            scales.push(&[scale]);
+            let norm = norms.get(coarse.len()).copied();
+            let row = made.zip(norm).map(|((row, scale), norm)| super::coarse::packed(row, scale, norm));
+            coarse.push(&row.filter(|row| row.len() == coarse.width).ok_or_else(damaged)?);
             Ok(())
         })?;
         Ok(())
