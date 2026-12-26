@@ -11,6 +11,7 @@ use super::{Counter, Distribution, Gauge, Tags, float};
 use crate::java::number;
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry { groups: BTreeMap::new(), readers: Vec::new() });
+static READING: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
@@ -245,6 +246,8 @@ fn prometheus_name(name: &str, unit: &str, family: Family) -> String {
 }
 
 fn read() {
+    // A reading waits for one that runs the readers, so that it shows the meters they update.
+    let _reading = READING.lock().unwrap_or_else(PoisonError::into_inner);
     // The readers ask for meters, so they cannot run while the registry is locked.
     let mut readers = std::mem::take(&mut lock().readers);
     for reader in &mut readers {

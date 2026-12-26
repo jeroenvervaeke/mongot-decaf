@@ -189,3 +189,19 @@ fn record_every_kind() -> Box<dyn std::any::Any> {
     index.set_resolution("matview-1-u0", "view-1-0", Ok(()));
     Box::new((index, vector_index, replications, view))
 }
+
+/// A reading while another one runs the updates waits for them, rather than showing the meters
+/// as they were before.
+#[test]
+fn a_reading_during_an_update_shows_the_updated_meters() {
+    let slow = gauge("test.slowlyUpdated", &[]);
+    let updated = slow.clone();
+    before_reading(Duration::from_secs(3600), move || {
+        std::thread::sleep(Duration::from_millis(300));
+        updated.set(1.0);
+    });
+    let first = std::thread::spawn(render);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(render().contains("mongot_test_slowlyUpdated 1.0\n"));
+    assert!(first.join().is_ok());
+}

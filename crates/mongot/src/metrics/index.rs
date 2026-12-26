@@ -261,13 +261,13 @@ mod tests {
 
     #[test]
     fn the_meters_of_an_index_show_its_status_and_lag_until_it_is_gone() {
-        let index = IndexMeters::new("6b2f", Generation { user_version: 1, attempt: 0 }, "search");
+        let index = IndexMeters::new("gone-index", Generation { user_version: 1, attempt: 0 }, "search");
         index.set_status(Status::Steady);
         index.set_possible(Timestamp { time: 5, increment: 1 });
         index.progress.set_reached(Timestamp { time: 10, increment: 1 });
         index.set_possible(Timestamp { time: 13, increment: 9 });
         let text = crate::metrics::render();
-        let own = "generationId_logString=\"6b2f-f6-u1-a0\",indexFeatureVersion=\"4\",indexId_logString=\"6b2f\",indexType=\"search\"";
+        let own = "generationId_logString=\"gone-index-f6-u1-a0\",indexFeatureVersion=\"4\",indexId_logString=\"gone-index\",indexType=\"search\"";
         assert!(text.contains(&format!("mongot_index_stats_indexStatusCode{{{own},status=\"STEADY\"}} 1.0\n")));
         assert!(text.contains(&format!("mongot_index_stats_indexStatusCode{{{own},status=\"INITIAL_SYNC\"}} 0.0\n")));
         assert_eq!(index.progress.lag(), 3000.0);
@@ -275,17 +275,15 @@ mod tests {
         let now = Instant::now();
         index.set_embedded_roots(now, || 253);
         index.set_embedded_roots(now + Duration::from_secs(59), || 254);
-        assert!(
-            crate::metrics::render().contains(
-                "mongot_index_stats_numEmbeddedRootDocs{generationId_logString=\"6b2f-f6-u1-a0\",indexId_logString=\"6b2f\"} 253.0"
-            )
-        );
+        assert!(crate::metrics::render().contains(
+            "mongot_index_stats_numEmbeddedRootDocs{generationId_logString=\"gone-index-f6-u1-a0\",indexId_logString=\"gone-index\"} 253.0"
+        ));
         index.set_embedded_roots(now + ROOTS_CACHED, || 254);
         assert_eq!(index.embedded_roots.get().map(|(gauge, _)| gauge.get()), Some(254.0));
         index.set_visible(Timestamp { time: 10, increment: 1 });
         assert_eq!(index.visible.get(), index.progress.reached());
         drop(index);
-        assert!(!crate::metrics::render().contains("6b2f"));
+        assert!(!crate::metrics::render().contains("gone-index"));
     }
 
     #[test]
