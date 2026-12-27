@@ -118,7 +118,7 @@ fn facet(word: String) -> Document {
 fn first_batch(engine: &Engine, query: &Document) -> Vec<RawDocumentBuf> {
     let _running = crate::metrics::server::SERVER.running.hold();
     let options = RowOptions { sequence_tokens: false, intermediate: false, omit_rows: false, explained: false };
-    let mut execution = Execution::new(SearchQuery::parse(query).unwrap(), engine, options, 1024).unwrap();
+    let mut execution = Execution::new(SearchQuery::parse(query.clone()).unwrap(), engine, options, 1024).unwrap();
     let summary = execution.start(10, None).unwrap();
     let mut rows = vec![crate::bsonx::encode(&summary.meta).unwrap()];
     rows.extend(execution.rows(10).unwrap());

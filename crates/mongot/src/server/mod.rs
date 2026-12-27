@@ -6,7 +6,7 @@ mod opmsg;
 use std::sync::Arc;
 
 use axum::extract::State;
-use bson::RawDocumentBuf;
+use bson::RawDocument;
 use bytes::{Buf, BufMut, Bytes};
 use futures::future::BoxFuture;
 use tokio::sync::mpsc;
@@ -210,16 +210,16 @@ impl Handler {
     async fn handle(&self, message: Bytes) -> Result<Bytes, Status> {
         match self.framing {
             Framing::Bson => {
-                let body = RawDocumentBuf::from_bytes(message.to_vec()).map_err(|_e| Status::internal("cannot decode RawBsonDocument"))?;
+                let body = RawDocument::from_bytes(&message).map_err(|_e| Status::internal("cannot decode RawBsonDocument"))?;
                 let reply = commands::run(&self.app, &self.context, Ok(body)).await?;
                 Ok(Bytes::from(reply.into_bytes()))
             }
             Framing::OpMsg => {
                 let frame = opmsg::decode(&message).map_err(|e| Status::internal(e.to_string()))?;
-                let body = match frame.sections.into_iter().next() {
+                let body = match frame.sections.first() {
                     None => Err("OP_MSG must have at least one body section"),
                     Some(None) => Err("OP_MSG must have first section as a body section"),
-                    Some(Some(body)) => Ok(body),
+                    Some(Some(body)) => Ok(&**body),
                 };
                 let reply = commands::run(&self.app, &self.context, body).await?;
                 Ok(opmsg::encode(frame.request_id, reply.as_bytes()))

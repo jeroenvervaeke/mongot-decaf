@@ -226,7 +226,7 @@ fn scratch_features() {
             };
             let query = to_bson(query);
             let Some(query) = query.as_document() else { continue };
-            let results = SearchQuery::parse(query).map_err(|e| e.to_string()).and_then(|query| {
+            let results = SearchQuery::parse(query.clone()).map_err(|e| e.to_string()).and_then(|query| {
                 query.validate(options.omit_rows)?;
                 let mut execution = Execution::new(query, engine, options, 1024)?;
                 let summary = execution.start(size, explain)?;

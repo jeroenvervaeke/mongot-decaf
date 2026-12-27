@@ -16,8 +16,8 @@ pub const MERGE_BOUNDS: &str = "mongot.featureFlag.rangeBoundsMergeOptimization"
 /// optimizer is off or has nothing to do.
 pub fn optimized(operator: &Document) -> Option<(Document, usize)> {
     let enabled = [OPTIMIZER, MERGE_BOUNDS].into_iter().all(|flag| overrides::dynamic_feature_flag(flag).unwrap_or(false));
-    let mut operator = operator.clone();
-    let fired = if enabled { merge(&mut operator) } else { 0 };
+    let mut operator = enabled.then(|| operator.clone())?;
+    let fired = merge(&mut operator);
     (fired > 0).then_some((operator, fired))
 }
 

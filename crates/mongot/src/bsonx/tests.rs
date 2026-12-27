@@ -167,3 +167,10 @@ fn reads_one_or_many_tagged_values_and_deprecated_names() {
     let shapes = vec![Tagged(Shape::Circle { radius: 2 }), Tagged(Shape::Point)];
     assert_eq!(drawing.shapes, Some(OneOrMany(shapes)));
 }
+
+#[test]
+fn a_document_is_encoded_alone_after_a_larger_one() {
+    encode(&doc! {"text": "a longer document than the next one"}).unwrap();
+    let small = doc! {"n": 1};
+    assert_eq!(encode(&small).unwrap(), RawDocumentBuf::try_from(&small).unwrap());
+}

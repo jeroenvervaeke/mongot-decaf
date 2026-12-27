@@ -16,6 +16,8 @@ mod score_details;
 pub mod sort;
 use crate::engine::stored_source;
 
+use std::sync::LazyLock;
+
 use bson::{Document, doc};
 use serde::Deserialize;
 
@@ -83,6 +85,9 @@ struct Options {
     _concurrent: Option<bool>,
 }
 
+/// Every field a query document may have.
+static KNOWN: LazyLock<Vec<&str>> = LazyLock::new(|| [FIELDS, operator_names()].concat());
+
 /// The fields of a query document apart from its operators.
 const FIELDS: &[&str] = &[
     "concurrent",
@@ -125,8 +130,8 @@ pub struct SearchQuery {
 }
 
 impl SearchQuery {
-    pub fn parse(query: &Document) -> Parsed<Self> {
-        let root = Context::root();
+    pub fn parse(source: Document) -> Parsed<Self> {
+        let (root, query) = (Context::root(), &source);
         // `validateKnnBetaOperator` and `validateVectorSearchOperator`: what the vector operators exclude.
         let has = |keys: &[&str]| keys.iter().any(|key| query.contains_key(*key));
         let excluded = match () {
@@ -177,7 +182,7 @@ impl SearchQuery {
             (None, Some(token)) => Some((Token::parse(&root.child("searchBefore"), token)?, paginate::Direction::Before)),
             (None, None) => None,
         };
-        bsonx::reject_unknown(&root, query, &[FIELDS, operator_names()].concat())?;
+        bsonx::reject_unknown(&root, query, &KNOWN)?;
         Ok(Self {
             index: options.index.map_or_else(|| "default".to_owned(), |index| index.0),
             operator,
@@ -188,8 +193,13 @@ impl SearchQuery {
             facets,
             return_scope: options.return_scope,
             presentation: bsonx::from_document(&root, query)?,
-            source: query.clone(),
+            source,
         })
+    }
+
+    /// The query document itself.
+    pub fn source(&self) -> &Document {
+        &self.source
     }
 }
 

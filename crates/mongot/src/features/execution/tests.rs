@@ -17,7 +17,7 @@ fn rows(query: Document) -> Result<usize, String> {
         // Without it every document is in every range, which the rewrite sees.
         engine.upsert(&doc! {"_id": 2, "title": "other"});
         let options = RowOptions { sequence_tokens: false, intermediate: false, omit_rows: false, explained: false };
-        let mut execution = Execution::new(SearchQuery::parse(&query).map_err(|e| e.to_string())?, &engine, options, 1024)?;
+        let mut execution = Execution::new(SearchQuery::parse(query.clone()).map_err(|e| e.to_string())?, &engine, options, 1024)?;
         execution.start(10, None)?;
         Ok(execution.rows(10)?.len())
     })
@@ -98,7 +98,7 @@ fn a_phrase_is_not_highlighted_over_a_word_that_was_removed_between_two_values()
     engine.upsert(&doc! {"_id": 1, "f": ["apple pie the", "apple tart pie apple"]});
     let query = doc! {"phrase": {"path": "f", "query": "pie apple"}, "highlight": {"path": "f"}};
     let options = RowOptions { sequence_tokens: false, intermediate: false, omit_rows: false, explained: false };
-    let mut execution = Execution::new(SearchQuery::parse(&query).unwrap(), &engine, options, 1024).unwrap();
+    let mut execution = Execution::new(SearchQuery::parse(query.clone()).unwrap(), &engine, options, 1024).unwrap();
     execution.start(10, None).unwrap();
     let row = Document::try_from(&execution.rows(10).unwrap()[0]).unwrap();
     let passages = row.get_array("$searchHighlights").unwrap().iter().filter_map(Bson::as_document);
@@ -116,7 +116,7 @@ fn scores(query: &Document) -> Result<Vec<f32>, String> {
         engine.upsert(&doc! {"_id": id, "n": id, "items": [{"a": 1}, {"a": 2}]});
     }
     let options = RowOptions { sequence_tokens: false, intermediate: false, omit_rows: false, explained: false };
-    let query = SearchQuery::parse(query).map_err(|e| e.to_string())?;
+    let query = SearchQuery::parse(query.clone()).map_err(|e| e.to_string())?;
     query.validate(false)?;
     let mut execution = Execution::new(query, &engine, options, 1024)?;
     execution.start(2, None)?;

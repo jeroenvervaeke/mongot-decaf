@@ -6,7 +6,7 @@
 //! `serde::de::Error::custom("cannot be empty")` from a `TryFrom` or `deserialize_with`; the
 //! path is added here.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::sync::Arc;
 
@@ -16,7 +16,7 @@ use serde::de::{self, DeserializeOwned};
 
 use crate::scoped;
 
-use reader::Reader;
+use reader::{Reader, Value};
 
 mod reader;
 
@@ -121,12 +121,27 @@ pub fn decode(body: &RawDocument) -> Result<Document, String> {
 
 /// A reply as the document that goes on the wire.
 pub fn encode(reply: &impl Serialize) -> Result<RawDocumentBuf, bson::error::Error> {
-    bson::serialize_to_raw_document_buf(reply)
+    let mut buffer = ENCODED.take();
+    buffer.clear();
+    let written = bson::serialize_to_buffer(reply, &mut buffer).map(|()| buffer.to_vec());
+    if buffer.capacity() <= KEPT_BYTES {
+        ENCODED.set(buffer);
+    }
+    RawDocumentBuf::from_bytes(written?)
 }
+
+thread_local! {
+    /// The buffer that [`encode`] writes into, kept so that a document is not written into a
+    /// buffer that grows step by step, and then copied out at its size.
+    static ENCODED: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
+/// The largest buffer that [`encode`] keeps for the next document.
+const KEPT_BYTES: usize = 1 << 20;
 
 /// Reads `document` as a `T`. Errors name their field below `context`.
 pub fn from_document<T: DeserializeOwned>(context: &Context, document: &Document) -> Parsed<T> {
-    with_value(context, &Bson::Document(document.clone()))
+    read(context, Value::Document(document))
 }
 
 /// Reads `document` as a `T` whose top level may have fields `T` does not know, as the
@@ -153,7 +168,11 @@ thread_local! {
 
 /// Reads any BSON value as a `T`.
 pub fn with_value<T: DeserializeOwned>(context: &Context, value: &Bson) -> Parsed<T> {
-    T::deserialize(Reader::new(value, context.clone())).map_err(|e| e.at(context))
+    read(context, Value::Bson(value))
+}
+
+fn read<T: DeserializeOwned>(context: &Context, value: Value<'_>) -> Parsed<T> {
+    T::deserialize(Reader::new(value, context)).map_err(|e| e.at(context))
 }
 
 /// A field that keeps its BSON value as it is: `Raw(Bson)`.
@@ -253,6 +272,12 @@ impl<A: serde::Serialize, B: serde::Serialize> serde::Serialize for DocumentOr<A
             Self::Document(value) => value.serialize(serializer),
         }
     }
+}
+
+/// Checks that a value is a document without reading it, for a document that is taken out of
+/// the command afterwards; for `#[serde(deserialize_with = "bsonx::is_document")]`.
+pub fn is_document<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    deserializer.deserialize_map(de::IgnoredAny).map(drop)
 }
 
 /// A document with values of any BSON type; for `#[serde(deserialize_with = "bsonx::document")]`.

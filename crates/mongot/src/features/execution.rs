@@ -300,13 +300,10 @@ impl Execution {
 /// `SearchResult.toBson`, with a sequence token for results in `token` order.
 fn row(presenter: &Presenter<'_>, hit: &Hit, sort_values: bool, token: Option<Order<'_>>) -> Option<RawDocumentBuf> {
     let mut row = presenter.row(hit)?;
-    if sort_values {
-        row.insert("$searchSortValues", aggregate::numbered(&hit.sort_values));
-    }
+    row.sort_values = sort_values.then(|| aggregate::numbered(&hit.sort_values));
     if let Some(order) = token {
-        row.insert("$searchSequenceToken", Token::of(hit, &presenter.root_id(hit)?, order));
+        row.sequence_token = Some(Token::of(hit, &presenter.root_id(hit)?, order));
     }
-    row.extend(presenter.root(hit));
     encode(&row).ok()
 }
 

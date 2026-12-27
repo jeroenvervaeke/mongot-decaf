@@ -40,7 +40,7 @@ fn zero_or_one<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Err
 
 pub fn run(body: &Document) -> Parsed<Document> {
     let plan: Plan = from_document(&Context::root(), body)?;
-    let query = SearchQuery::parse(&plan.query)?;
+    let query = SearchQuery::parse(plan.query)?;
     query.validate(false).map_err(ParseError::plain)?;
     let directions = query.directions();
     let is_beta = query.sort.as_ref().is_some_and(|sort| sort.version == Version::BetaV1);

@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
-use bson::{Bson, Document, RawDocumentBuf, doc};
+use bson::{Bson, Document, RawDocument, RawDocumentBuf, doc};
 use tonic::Status;
 
 use crate::app::App;
-use crate::bsonx::{Context, encode, with_value};
+use crate::bsonx::encode;
 use crate::bulkhead::Rejection;
 use crate::errors::{COMMAND_NOT_FOUND, CommandError, ErrorCode, coded_error, error_body};
 use crate::metrics::commands::{COMMANDS, QUERIES};
@@ -22,11 +22,7 @@ async fn unwound<T>(work: impl Future<Output = Result<T, CommandError>>) -> Resu
 }
 
 /// Runs the command in `body` and returns its reply document. `Err` ends the gRPC call.
-pub async fn run(
-    app: &Arc<App>,
-    context: &Arc<StreamContext>,
-    body: Result<RawDocumentBuf, &'static str>,
-) -> Result<RawDocumentBuf, Status> {
+pub async fn run(app: &Arc<App>, context: &Arc<StreamContext>, body: Result<&RawDocument, &'static str>) -> Result<RawDocumentBuf, Status> {
     let outcome = match &body {
         Err(message) => Err((*message).into()),
         Ok(body) => match body.iter().next() {
@@ -37,7 +33,9 @@ pub async fn run(
                 if !context.unary {
                     requests.inc();
                 }
-                let outcome = unwound(dispatch(app, context, name.as_str(), body)).await;
+                // Boxed, so that the layers around it pass a pointer rather than move the large
+                // future of every command from one to the next.
+                let outcome = unwound(Box::pin(dispatch(app, context, name.as_str(), body))).await;
                 COMMANDS.latency_of(name.as_str()).into_iter().for_each(|latency| latency.since(started));
                 outcome
             }
@@ -81,7 +79,7 @@ fn envoy_retry(error: &CommandError, context: &StreamContext, via_load_balancer:
     }
 }
 
-async fn dispatch(app: &Arc<App>, context: &Arc<StreamContext>, name: &str, body: &RawDocumentBuf) -> Result<Outcome, CommandError> {
+async fn dispatch(app: &Arc<App>, context: &Arc<StreamContext>, name: &str, body: &RawDocument) -> Result<Outcome, CommandError> {
     let body = || crate::bsonx::decode(body);
     // A query is parsed before it is admitted, so a malformed one is never shed.
     let admit = |rejection: Rejection| match rejection {
@@ -95,9 +93,8 @@ async fn dispatch(app: &Arc<App>, context: &Arc<StreamContext>, name: &str, body
         "buildinfo" => doc! {"version": "4.2.0", "versionArray": [4, 2, 0, 0], "ok": 1},
         "ping" => doc! {"ok": 1},
         "search" | "searchBeta" => {
-            // The decoded command is read where it is, without a copy.
-            let request = with_value(&Context::root(), &Bson::Document(body()?))?;
-            let outcome = app.bulkhead.run(cancelled, search::run(app, context, request)).await.map_err(admit)?;
+            let (request, query) = search::Search::parse(body()?)?;
+            let outcome = app.bulkhead.run(cancelled, search::run(app, context, request, query)).await.map_err(admit)?;
             return outcome
                 .inspect_err(|error| QUERIES.count_failure("search", error, &QUERIES.invalid_searches, &QUERIES.searches_timed_out));
         }

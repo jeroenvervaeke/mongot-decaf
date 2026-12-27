@@ -1,8 +1,9 @@
 //! What a result row shows of a hit (`SearchResult`): its id or its stored source, highlights
 //! and score details. Queries with `returnScope` show embedded documents.
 
-use bson::{Document, doc};
-use serde::Deserialize;
+use bson::{Bson, Document};
+use serde::{Deserialize, Serialize};
+use serde_with::skip_serializing_none;
 
 use super::Hit;
 use super::highlight::{Highlight, Highlighter};
@@ -40,6 +41,28 @@ struct NodePreference {
     _key: crate::query::options::NonEmpty,
 }
 
+/// A result row, with its fields in the order of the reply.
+#[skip_serializing_none]
+#[derive(Serialize)]
+pub struct Row {
+    #[serde(rename = "_id")]
+    id: Option<Bson>,
+    #[serde(rename = "$searchScore")]
+    score: f64,
+    #[serde(rename = "$searchHighlights")]
+    highlights: Option<Vec<Document>>,
+    #[serde(rename = "$searchScoreDetails")]
+    score_details: Option<Document>,
+    #[serde(rename = "storedSource")]
+    stored_source: Option<Document>,
+    #[serde(rename = "$searchSortValues")]
+    pub sort_values: Option<Document>,
+    #[serde(rename = "$searchSequenceToken")]
+    pub sequence_token: Option<String>,
+    #[serde(rename = "$searchRootDocumentId")]
+    root_id: Option<Bson>,
+}
+
 /// Makes the rows of one query.
 pub struct Presenter<'a> {
     engine: &'a Engine,
@@ -74,24 +97,20 @@ impl<'a> Presenter<'a> {
         Ok(Self { engine, highlighter, score_details, stored, scope })
     }
 
-    /// The row of a hit up to its sort values.
-    pub fn row(&self, hit: &Hit) -> Option<Document> {
+    /// The row of a hit without its sort values and sequence token.
+    pub fn row(&self, hit: &Hit) -> Option<Row> {
         let source = if self.stored.is_some() || self.highlighter.is_some() { self.engine.element(hit.doc)? } else { Document::new() };
-        let mut row = Document::new();
-        if self.stored.is_none() {
-            row.insert("_id", self.root_id(hit)?);
-        }
-        row.insert("$searchScore", f64::from(hit.score));
-        row.extend(self.highlighter.as_ref().map(|highlighter| ("$searchHighlights".to_owned(), highlighter.of(&source).into())));
-        row.extend(self.score_details.as_ref().map(|details| ("$searchScoreDetails".to_owned(), details.of(hit.doc).into())));
-        row.extend(self.stored.as_ref().map(|stored| ("storedSource".to_owned(), stored.project(&source).into())));
-        Some(row)
-    }
-
-    /// The last field of a row: the id of the root document of an embedded one.
-    pub fn root(&self, hit: &Hit) -> Document {
-        let id = self.root_id(hit).filter(|_| self.scope.is_some() && self.stored.is_some());
-        id.map_or_else(Document::new, |id| doc! {"$searchRootDocumentId": id})
+        Some(Row {
+            id: if self.stored.is_none() { Some(self.root_id(hit)?) } else { None },
+            score: f64::from(hit.score),
+            highlights: self.highlighter.as_ref().map(|highlighter| highlighter.of(&source)),
+            score_details: self.score_details.as_ref().map(|details| details.of(hit.doc)),
+            stored_source: self.stored.as_ref().map(|stored| stored.project(&source)),
+            sort_values: None,
+            sequence_token: None,
+            // The id of the root document of an embedded one.
+            root_id: (self.scope.is_some() && self.stored.is_some()).then(|| self.root_id(hit)).flatten(),
+        })
     }
 
     pub fn root_id(&self, hit: &Hit) -> Option<bson::Bson> {

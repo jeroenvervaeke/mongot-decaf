@@ -20,7 +20,7 @@ fn explain_highlights_and_score_details_know_the_query(#[case] text: &str, #[cas
     let query = doc! {"queryString": {"defaultPath": "f", "query": text}, "highlight": {"path": "f"}, "scoreDetails": true};
     let options = RowOptions { sequence_tokens: false, intermediate: false, omit_rows: false, explained: false };
     let run = |options: RowOptions, explain: Option<Request>| {
-        let mut execution = Execution::new(SearchQuery::parse(&query).unwrap(), &engine, options, 1024).unwrap();
+        let mut execution = Execution::new(SearchQuery::parse(query.clone()).unwrap(), &engine, options, 1024).unwrap();
         let summary = execution.start(10, explain).unwrap();
         (summary, execution.rows(10).unwrap())
     };
@@ -59,7 +59,7 @@ fn a_sort_on_the_score_counts_every_match(#[case] sort: Document, #[case] count:
     }
     let query = doc! {"text": {"query": "x", "path": "f"}, "sort": sort};
     let options = RowOptions { sequence_tokens: false, intermediate: false, omit_rows: false, explained: false };
-    let mut execution = Execution::new(SearchQuery::parse(&query).unwrap(), &engine, options, 1024).unwrap();
+    let mut execution = Execution::new(SearchQuery::parse(query.clone()).unwrap(), &engine, options, 1024).unwrap();
     let summary = execution.start(5, None).unwrap();
     assert_eq!(summary.meta.get_document("count").unwrap().get_i64("lowerBound").unwrap(), count);
 }

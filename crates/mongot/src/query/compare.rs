@@ -74,7 +74,7 @@ fn reply(engine: &Engine, command: &Document) -> Result<Bson, String> {
         next.insert("query", query);
         return reply(engine, &next);
     }
-    let query = SearchQuery::parse(query).map_err(|e| e.to_string())?;
+    let query = SearchQuery::parse(query.clone()).map_err(|e| e.to_string())?;
     query.validate(false)?;
     let intermediate = command.contains_key("intermediate");
     let explain = command.get_str("explain").ok().map(|verbosity| explain::Request {

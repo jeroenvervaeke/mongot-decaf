@@ -28,7 +28,7 @@ mod typed_value;
 pub mod vector;
 pub mod vector_filter;
 
-use bson::{Bson, Document};
+use bson::Document;
 use serde::Deserialize;
 
 use crate::analysis::Analyzer;
@@ -318,21 +318,21 @@ pub fn operator_names() -> &'static [&'static str] {
 
 /// Whether a query document names an operator.
 pub fn has_operator(query: &Document) -> bool {
-    NAMES.iter().any(|name| query.contains_key(*name))
+    query.keys().any(|key| NAMES.contains(&key.as_str()))
 }
 
 /// Parses the operator of a query document: the one key that names an operator.
 pub fn parse_operator(context: &Context, query: &Document) -> Parsed<Box<dyn Operator>> {
-    let names = NAMES.join(", ");
-    match NAMES.iter().filter(|name| query.contains_key(**name)).count() {
-        0 => Err(format!("Query should contain either an operator [{names}] or a collector [facet]")),
+    let names = || NAMES.join(", ");
+    match query.keys().filter(|key| NAMES.contains(&key.as_str())).count() {
+        0 => Err(format!("Query should contain either an operator [{}] or a collector [facet]", names())),
         1 if query.contains_key("facet") => Err("Top-level operator is not allowed to be used with collector".to_owned()),
         1 => Ok(()),
-        _ => Err(format!("at most one of [{names}] may be present")),
+        _ => Err(format!("at most one of [{}] may be present", names())),
     }
     .map_err(ParseError::plain)?;
     let at_top = query.contains_key("knnBeta") || query.contains_key("vectorSearch");
-    let operator: Nested = scoped::with(&AT_TOP, at_top, || bsonx::with_value(context, &Bson::Document(query.clone())))?;
+    let operator: Nested = scoped::with(&AT_TOP, at_top, || bsonx::from_document(context, query))?;
     Ok(Box::new(operator))
 }
 

@@ -4,14 +4,15 @@
 pub mod getmore;
 pub mod plan;
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
-use bson::{Document, RawDocumentBuf, doc};
+use bson::{Bson, Document, RawDocumentBuf, doc};
 use heck::ToShoutySnakeCase;
 use serde::{Deserialize, Serialize};
 
 use crate::app::App;
-use crate::bsonx::encode;
+use crate::bsonx::{self, Context, Parsed, encode};
 use crate::cursor::{Batch, Cursor, CursorOptions, Rows};
 use crate::definition::IndexKind;
 use crate::embedding::query::resolve_operator;
@@ -46,8 +47,9 @@ pub struct Search {
     #[serde(rename = "collectionUUID", deserialize_with = "crate::bsonx::uuid")]
     collection_uuid: bson::Uuid,
     view_name: Option<String>,
-    #[serde(deserialize_with = "crate::bsonx::document")]
-    query: Document,
+    /// Taken out of the command by [`Search::parse`].
+    #[serde(rename = "query", deserialize_with = "crate::bsonx::is_document")]
+    _query: (),
     explain: Option<Explain>,
     intermediate: Option<i32>,
     #[serde(default)]
@@ -64,6 +66,15 @@ pub struct Explain {
 }
 
 impl Search {
+    /// Reads a `search` command and takes its query out of it, so that the query is not copied.
+    pub fn parse(mut body: Document) -> Parsed<(Self, Document)> {
+        let search = bsonx::from_document(&Context::root(), &body)?;
+        match body.remove("query") {
+            Some(Bson::Document(query)) => Ok((search, query)),
+            _ => Err(Context::root().child("query").error("must be a document")),
+        }
+    }
+
     fn explained(&self, verbosity: Verbosity, index: &str) -> explain::Request {
         let given = Some(self.cursor_options).filter(|options| *options != CursorOptions::default());
         explain::Request {
@@ -78,33 +89,34 @@ impl Search {
 
 /// `MongotCursorBatch`.
 #[derive(Debug, Serialize)]
-pub struct BatchReply {
+pub struct BatchReply<'a> {
     pub cursor: Batch,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub vars: Option<Document>,
+    pub vars: Option<Cow<'a, Document>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explain: Option<Document>,
     pub ok: i32,
 }
 
-impl BatchReply {
+impl BatchReply<'_> {
     pub fn new(cursor: Batch, vars: Option<Document>) -> Self {
-        Self { cursor, vars, explain: None, ok: 1 }
+        Self { cursor, vars: vars.map(Cow::Owned), explain: None, ok: 1 }
     }
 
     /// `calculateEmptyBatchSize`: the bytes of a reply around its rows, measured with the
     /// largest id and namespace a reply can have.
-    pub fn envelope_bytes(vars: Option<Document>, kind: Option<&'static str>) -> usize {
+    pub fn envelope_bytes(vars: Option<&Document>, kind: Option<&'static str>) -> usize {
         let ns = "\0".repeat(255);
         let cursor = Batch { id: i64::MAX, next_batch: Vec::new(), ns, kind };
-        encode(&BatchReply::new(cursor, vars)).map_or(0, |reply| reply.as_bytes().len())
+        let reply = BatchReply { vars: vars.map(Cow::Borrowed), ..BatchReply::new(cursor, None) };
+        encode(&reply).map_or(0, |reply| reply.as_bytes().len())
     }
 }
 
 /// `MongotIntermediateCursorBatch`: the meta cursor first, then the results cursor.
 #[derive(Debug, Serialize)]
 struct IntermediateReply {
-    cursors: [BatchReply; 2],
+    cursors: [BatchReply<'static>; 2],
     ok: i32,
 }
 
@@ -117,7 +129,7 @@ pub fn namespace(db: &str, collection: &str, view: Option<&str>) -> String {
 }
 
 /// Runs a `search` or `searchBeta`.
-pub async fn run(app: &Arc<App>, context: &StreamContext, request: Search) -> Result<Outcome, CommandError> {
+pub async fn run(app: &Arc<App>, context: &StreamContext, request: Search, query: Document) -> Result<Outcome, CommandError> {
     QUERIES.searches.inc();
     request.deadline_timestamp_ms.iter().for_each(|_| QUERIES.searches_with_deadline.inc());
     let options = request.cursor_options;
@@ -131,10 +143,10 @@ pub async fn run(app: &Arc<App>, context: &StreamContext, request: Search) -> Re
     } else if options.batch_size == Some(0) {
         return Err("batchSize must be positive but was 0".into());
     }
-    if options.requires_search_sequence_token && request.query.contains_key("vectorSearch") {
+    if options.requires_search_sequence_token && query.contains_key("vectorSearch") {
         return Err("Pagination is not supported with the 'vectorSearch' operator. Use $skip and $limit stages instead.".into());
     }
-    let mut query = SearchQuery::parse(&request.query)?;
+    let mut query = SearchQuery::parse(query)?;
     query.validate(request.optimization_flags.get_bool("omitSearchDocumentResults").unwrap_or(false))?;
     let (db, view) = (&request.db, request.view_name.as_deref());
     let index = resolve(app, db, request.collection_uuid, view, &query.index)?;
@@ -153,12 +165,13 @@ pub async fn run(app: &Arc<App>, context: &StreamContext, request: Search) -> Re
     let ns = namespace(db, collection, view);
     if let Some(index) = &index {
         check_kind(index, &query.index, request.intermediate.is_some())?;
+        let vector = vector_searches(index, query.source());
         // Counted before the query is embedded, so that a failure to embed counts too.
-        if let Some((queries, _)) = vector_searches(index, &request) {
+        if let Some((queries, _)) = vector {
             queries.inc();
         }
         if let Some(operator) = query.operator_mut() {
-            resolve_operator(app.embedder.as_deref(), index, operator).await.inspect_err(|_| count_vector_failure(index, &request))?;
+            resolve_operator(app.embedder.as_deref(), index, operator).await.inspect_err(|_| count_vector_failure(vector))?;
         }
     }
     let (app, prepared) = (app.clone(), Prepared { index, query, stop, explained, started, ns });
@@ -176,12 +189,12 @@ struct Prepared {
 }
 
 /// The counters of the `vectorSearch` operators of a query on a search index, if it has one.
-fn vector_searches<'a>(index: &'a LiveIndex, request: &Search) -> Option<&'a (Arc<Counter>, Arc<Counter>)> {
-    index.meters.search_vector_searches.as_ref().filter(|_| request.query.contains_key("vectorSearch"))
+fn vector_searches<'a>(index: &'a LiveIndex, query: &Document) -> Option<&'a (Arc<Counter>, Arc<Counter>)> {
+    index.meters.search_vector_searches.as_ref().filter(|_| query.contains_key("vectorSearch"))
 }
 
-fn count_vector_failure(index: &LiveIndex, request: &Search) {
-    vector_searches(index, request).iter().for_each(|(_, failed)| failed.inc());
+fn count_vector_failure(counters: Option<&(Arc<Counter>, Arc<Counter>)>) {
+    counters.iter().for_each(|(_, failed)| failed.inc());
 }
 
 /// Runs the query of a `search`, opens its cursor and answers with the first batch.
@@ -191,12 +204,13 @@ fn answer(app: &App, request: &Search, Prepared { index, query, stop, explained,
     let (Summary { meta, meta_rows, mut explain }, rows) = match &index {
         Some(index) => {
             index.meters.queries.inc();
-            let features = Features::of_search(&request.query, request.explain.is_some(), options.requires_search_sequence_token);
+            let features = Features::of_search(query.source(), request.explain.is_some(), options.requires_search_sequence_token);
+            let vector = vector_searches(index, query.source());
             let executed = stop::within(stop.clone(), || execute(app, index, query, request, explained));
             let executed = executed.map_err(|reason| stopped(&reason, EXPIRED)).and_then(|executed| executed);
             let executed = executed.inspect_err(|_| {
                 index.meters.count_failed_query();
-                count_vector_failure(index, request);
+                count_vector_failure(vector);
             })?;
             features.count();
             executed
@@ -226,7 +240,7 @@ fn answer(app: &App, request: &Search, Prepared { index, query, stop, explained,
     explain.iter_mut().for_each(|explain| explain::set_cursor(explain, results));
     if request.intermediate.is_none() {
         let vars = Some(doc! {"SEARCH_META": meta});
-        let limit = SOFT_LIMIT_BYTES.saturating_sub(BatchReply::envelope_bytes(vars.clone(), None));
+        let limit = SOFT_LIMIT_BYTES.saturating_sub(BatchReply::envelope_bytes(vars.as_ref(), None));
         let cursor = first_batch(app, &stop, results, limit, options, None)?;
         return Ok((COMMANDS.search.encode(&BatchReply { explain, ..BatchReply::new(cursor, vars) })?, vec![results]));
     }
@@ -353,7 +367,6 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::bsonx::{Context, from_document};
 
     /// Without the flag only a cancel of the stream stops a query, as in Java; a deadline that
     /// passed long ago does not.
@@ -396,9 +409,9 @@ mod tests {
             "cursorOptions": {"somethingNew": 1},
             "futureField": true,
         };
-        from_document::<Search>(&Context::root(), &body).unwrap();
+        Search::parse(body.clone()).unwrap();
         body.extend(change);
-        let error = from_document::<Search>(&Context::root(), &body).unwrap_err();
+        let error = Search::parse(body).unwrap_err();
         assert_eq!(error.to_string(), message);
     }
 
