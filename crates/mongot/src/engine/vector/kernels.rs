@@ -178,6 +178,7 @@ fn quantize<const L: usize>(vector: &[f32], min: f32, max: f32) -> (Vec<u8>, f32
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::vector::coarse::lanes;
 
     /// The kernels without vector instructions, with the lane count the CPU makes `simd` use.
     fn scalar(a: &[f32], b: &[f32], step: fn(f32, f32, f32) -> f32) -> f32 {
@@ -301,7 +302,7 @@ mod tests {
         let cases =
             [(bytes(1), bytes(2)), (vec![-127; len], vec![-127; len]), (vec![-127; len], vec![127; len]), (vec![127; len], vec![127; len])];
         for (a, b) in &cases {
-            assert_eq!(simd::dot_coarse(a, b), dot_i8(a, b));
+            assert_eq!(simd::dot_coarse(&lanes(a), &lanes(b)), dot_i8(a, b));
         }
     }
 

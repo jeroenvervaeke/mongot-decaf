@@ -35,8 +35,10 @@ const LOCKS: usize = 1 << 12;
 const SPARSE: f64 = 0.4;
 /// The least beam of a walk with so few accepted rows.
 const SPARSE_BEAM: usize = 200;
-/// How many rows of a layer that is looked at as a whole are asked for from memory at once.
-const PREFETCHED: usize = 16;
+/// How many rows ahead of the one measured are asked for from memory. Their loads overlap with
+/// each other and with the work on the rows before them; with all rows asked for first, the work
+/// waited until every load had at least started.
+const AHEAD: usize = 4;
 /// How many rows of an upper layer the search of the next one starts from. With only the nearest
 /// row, as in Lucene, a walk misses some groups of vectors in a large graph, where Lucene would
 /// walk a graph per segment.
@@ -171,11 +173,7 @@ impl Graph {
         match self.layers.get(layer - 1) {
             Some(rows) if rows.len() <= SCANNED || above.is_empty() => {
                 let mut nearest = Nearest::new(beam);
-                // As in a walk, the loads of rows overlap when a few are asked for first.
-                for some in rows.chunks(PREFETCHED) {
-                    some.iter().for_each(|row| near.prefetch(*row));
-                    some.iter().for_each(|row| nearest.add(Near(near.near(*row), *row)));
-                }
+                measured(rows, near).for_each(|near| nearest.add(near));
                 nearest.into_sorted()
             }
             _ => self.search_layer(visited, above, beam, layer, near, None),
@@ -249,13 +247,10 @@ impl Graph {
                 }
                 next.extend(self.neighbours(*row, layer).filter(|behind| accepts(*behind) && visit(*behind)));
             }
-            // The rows are far apart in memory: their loads overlap when all are asked for first.
-            next.iter().for_each(|row| near.prefetch(*row));
-            for row in &next {
-                let near = Near(near.near(*row), *row);
+            for near in measured(&next, near) {
                 if found.wants(near) {
                     candidates.push(Key::from(near));
-                    if accepts(*row) {
+                    if accepts(near.1) {
                         found.add(near);
                     }
                 }
@@ -364,6 +359,18 @@ impl Graph {
 /// The rows with their full distances.
 fn in_full(found: &[Near], near: &impl Fn(Row, Precision) -> f32) -> Vec<Near> {
     found.iter().map(|found| Near(near(found.1, Precision::Full), found.1)).collect()
+}
+
+/// How near each of `rows` is, in their order, with the rows `AHEAD` of it asked for from memory:
+/// the rows are far apart in memory.
+fn measured<'a>(rows: &'a [Row], near: &'a impl Measure) -> impl Iterator<Item = Near> + 'a {
+    rows.iter().take(AHEAD).for_each(|row| near.prefetch(*row));
+    rows.iter().enumerate().map(move |(at, row)| {
+        if let Some(ahead) = rows.get(at + AHEAD) {
+            near.prefetch(*ahead);
+        }
+        Near(near.near(*row), *row)
+    })
 }
 
 /// The locks of a new graph, or of one read from a file.

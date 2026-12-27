@@ -59,18 +59,17 @@ fn the_graph_finds_as_many_of_the_nearest_of_100k_uniform_random_vectors_for_man
 #[case(f32::MIN_POSITIVE, 0.0)]
 #[case(-2.5, 1e30)]
 fn a_coarse_form_keeps_its_scale_and_length(#[case] scale: f32, #[case] norm: f32) {
-    let coarse = vec![-127, 0, 5, 127];
-    assert_eq!(unpacked(&packed(coarse.clone(), scale, norm)), Some((coarse.as_slice(), scale, norm)));
+    let mut coarse = Coarse::new(4);
+    coarse.push(&[-127, 0, 5, 127], scale, norm);
+    assert_eq!(coarse.row(0), Some((lanes(&[-127, 0, 5, 127]).as_slice(), scale, norm)));
 }
 
 #[test]
 fn coarse_forms_are_saved_as_when_their_scales_were_apart() {
-    #[derive(Serialize, Deserialize)]
-    struct Saved(#[serde(with = "saved_coarse")] Blocks<i8>);
     let former = postcard::to_stdvec(&(Blocks::<i8>::new(DIMENSIONS), Blocks::<f32>::new(1))).unwrap();
     let rows = Rows::<f32>::new(DIMENSIONS, 0, &field());
-    assert_eq!(postcard::to_stdvec(&Saved(rows.coarse)).unwrap(), former);
-    assert_eq!(postcard::from_bytes::<Saved>(&former).unwrap().0.width(), DIMENSIONS + TAIL);
+    assert_eq!(postcard::to_stdvec(&rows.coarse).unwrap(), former);
+    assert_eq!(postcard::from_bytes::<Coarse>(&former).unwrap().width(), DIMENSIONS);
 }
 
 fn field() -> Field {

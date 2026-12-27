@@ -16,6 +16,16 @@ of one tenant from another. In these images a query without `indexNamespace` fin
 every tenant. Later versions refuse such an index, and an index that is stored already fails instead of
 answering.
 
+## Approximate vector search at one client in rc3.16 to rc3.24
+
+In the images `rc3.16` to `rc3.24`, an approximate `$vectorSearch` that runs while no other query
+runs can return different documents for the same query on the same index. Such a query walks the
+graph on several threads, and the threads share which documents they have seen and how near a
+document must be to be kept, so the result depends on which thread gets there first. The Java mongot
+returns the same documents each time. Later versions walk the graph in fixed steps and merge the
+steps in order, so the result is the same on any number of threads and on every run. Recall was the
+same before and after.
+
 ## Indexes are kept in memory
 
 This is the most important difference. The Java mongot reads an index from disk, and the operating

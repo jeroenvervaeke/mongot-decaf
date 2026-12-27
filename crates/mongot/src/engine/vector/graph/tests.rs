@@ -70,6 +70,30 @@ fn a_walk_on_several_threads_finds_the_nearest_rows_as_one_walk_does() {
     assert!(together >= 450, "{together} of 500");
 }
 
+/// A walk finds the same rows on any number of threads, every time. The points are far apart in
+/// many dimensions, so the walk is unsure which rows are nearest and the order it goes in matters.
+#[test]
+fn a_walk_finds_the_same_rows_on_any_number_of_threads() {
+    const DIMENSIONS: u64 = 64;
+    let coordinates = |seed: u64| (0..DIMENSIONS).map(move |at| unit(mix(seed * DIMENSIONS + at))).collect::<Vec<f32>>();
+    let points: Vec<Vec<f32>> = (0..4_000_u64).map(coordinates).collect();
+    let point = |row: Row| points.get(index(row)).map_or(&[][..], Vec::as_slice);
+    let distance = |a: &[f32], b: &[f32]| -a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f32>();
+    let mut graph = Graph::new(8, 32);
+    graph.extend(points.len(), &|a, b, _| distance(point(a), point(b)), &|_| ());
+    for seed in 0..10_u64 {
+        let query = coordinates(1_000_000 + seed);
+        let near = |row: Row, _: Precision| distance(&query, point(row));
+        let on_one = graph.search_spread((10, 100), 1, &near, &|_| (), None);
+        for threads in [2, 4, 8] {
+            for time in 0..3 {
+                let found = graph.search_spread((10, 100), threads, &near, &|_| (), None);
+                assert_eq!(found, on_one, "query {seed} on {threads} threads, time {time}");
+            }
+        }
+    }
+}
+
 /// Links chosen again from what was chosen before, with new candidates among them, are those that
 /// a choice from scratch makes, for points so close that many are not diverse.
 #[rstest::rstest]

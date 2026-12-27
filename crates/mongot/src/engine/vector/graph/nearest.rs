@@ -76,11 +76,6 @@ impl Nearest {
         self.heap.len() < self.limit || self.heap.peek().is_some_and(|worst| Key::from(near) > worst.0)
     }
 
-    /// The farthest row kept once there are `limit`: no row as far as that is wanted.
-    pub fn floor(&self) -> Option<Near> {
-        self.heap.peek().filter(|_| self.heap.len() >= self.limit).map(|worst| Near::from(worst.0))
-    }
-
     #[inline]
     pub fn add(&mut self, near: Near) {
         let key = Key::from(near);

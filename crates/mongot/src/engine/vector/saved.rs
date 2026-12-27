@@ -12,6 +12,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::blocks::Blocks;
+use super::coarse::Coarse;
 use super::column::Column;
 use super::rows::{Element, Rows, Serial};
 use super::stored::{ChunkFile, Vectors};
@@ -143,7 +144,7 @@ impl<T: Element> Rows<T> {
         Self {
             data: Vectors::new(self.data.width()),
             norms: Blocks::new(self.norms.width),
-            coarse: Blocks::new(self.coarse.width),
+            coarse: Coarse::new(self.coarse.width()),
             serials: Blocks::new(self.serials.width),
             codes: Blocks::new(self.codes.width),
             corrections: Blocks::new(self.corrections.width),
@@ -178,15 +179,15 @@ impl<T: Element> Rows<T> {
     /// Adds the coarse forms of the rows of `file`, from their vectors. Fails when a page of them
     /// cannot be read, so that the index is built again.
     fn add_coarse(&mut self, file: &ChunkFile) -> Result<()> {
-        if self.coarse.width == 0 {
+        if !self.coarse.is_kept() {
             return Ok(());
         }
         let (coarse, norms) = (&mut self.coarse, &self.norms);
         file.map_rows(T::coarse, |made| {
             let damaged = || io::Error::new(io::ErrorKind::InvalidData, super::Damaged);
             let norm = norms.get(coarse.len()).copied();
-            let row = made.zip(norm).map(|((row, scale), norm)| super::coarse::packed(row, scale, norm));
-            coarse.push(&row.filter(|row| row.len() == coarse.width).ok_or_else(damaged)?);
+            let ((row, scale), norm) = made.zip(norm).filter(|((row, _), _)| row.len() == coarse.width()).ok_or_else(damaged)?;
+            coarse.push(&row, scale, norm);
             Ok(())
         })?;
         Ok(())
