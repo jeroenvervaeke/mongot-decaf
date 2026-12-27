@@ -2,12 +2,16 @@
 
 /// A heap with the least item on top. It orders equal items, and items that changed while they were
 /// in it, as Lucene's does. What is less is told on every call, as it can depend on more than the items.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Queue<T>(Vec<T>);
 
 impl<T> Queue<T> {
     pub const fn new() -> Self {
         Self(Vec::new())
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
     }
 
     pub fn len(&self) -> usize {

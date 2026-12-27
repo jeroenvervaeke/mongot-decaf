@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Range;
 
 use super::DocId;
 use super::norms::Norms;
@@ -252,6 +253,16 @@ impl<'a> Term<'a> {
             Some(&u8::MAX) => self.field.large.get(&posting).copied().unwrap_or_default(),
             freq => freq.copied().map_or(0, u32::from),
         }
+    }
+
+    /// The sum of the frequencies of a range of postings.
+    pub fn freq_total(self, postings: Range<usize>) -> usize {
+        let freqs = self.field.freqs.get(self.list.postings + postings.start..self.list.postings + postings.end).unwrap_or_default();
+        let (total, most) = freqs.iter().fold((0, 0), |(total, most), freq| (total + u32::from(*freq), most.max(*freq)));
+        if most == u8::MAX {
+            return postings.map(|posting| at(self.freq(posting))).sum();
+        }
+        at(total)
     }
 
     /// Visits every document of the segment that has the term, with each of its positions.

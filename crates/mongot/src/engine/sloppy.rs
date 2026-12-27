@@ -37,59 +37,106 @@ impl Repeats {
     }
 }
 
-/// The phrase frequency of one document. `lists` holds, per query position, its offset and the
-/// document positions of its terms minus that offset, so an exact match is a value all lists
-/// share. Every match within `slop` adds `1 / (1 + its length)`. The term furthest behind is
-/// advanced until it passes the next one; the shortest span seen on the way is the match.
-pub fn sloppy_freq(lists: &[(i64, &[i64])], repeats: &Repeats, slop: i64) -> f32 {
-    #[expect(clippy::cast_precision_loss, clippy::as_conversions, reason = "Lucene divides by the match length as a float")]
-    let weight = |length: i64| {
-        if length <= slop { 1.0 / (1.0 + length as f32) } else { 0.0 }
-    };
-    if slop == 0 {
-        // `ExactPhraseMatcher` follows the first position, which can have the same term twice.
-        let Some(((_, first), others)) = lists.split_first() else { return 0.0 };
-        let matches = first.iter().filter(|start| others.iter().all(|(_, list)| list.binary_search(start).is_ok()));
-        return float(narrow(matches.count()));
+/// Room for the phrase frequencies of many documents, so that each one does not allocate its own.
+#[derive(Debug, Default)]
+pub struct Room {
+    at: Vec<usize>,
+    queue: Queue<usize>,
+}
+
+impl Room {
+    /// The phrase frequency of one document. `lists` holds, per query position, its offset and the
+    /// document positions of its terms minus that offset, so an exact match is a value all lists
+    /// share. Every match within `slop` adds `1 / (1 + its length)`. The term furthest behind is
+    /// advanced until it passes the next one; the shortest span seen on the way is the match.
+    pub fn freq<L: AsRef<[i64]>>(&mut self, lists: &[(i64, L)], repeats: &Repeats, slop: i64) -> f32 {
+        if slop == 0 {
+            // `ExactPhraseMatcher` follows the first position, which can have the same term twice.
+            let Some(((_, first), others)) = lists.split_first() else { return 0.0 };
+            let matches = first.as_ref().iter().filter(|start| others.iter().all(|(_, list)| list.as_ref().binary_search(start).is_ok()));
+            return float(narrow(matches.count()));
+        }
+        if let ([(first, own), (second, other)], []) = (lists, repeats.groups.as_slice()) {
+            return pair([(*first, own.as_ref()), (*second, other.as_ref())], slop);
+        }
+        self.at.clear();
+        self.at.resize(lists.len(), 0);
+        self.queue.clear();
+        Cursors { lists, at: &mut self.at, end: i64::MIN, queue: &mut self.queue }.freq(repeats, slop)
     }
-    let mut cursors = Cursors { lists, at: vec![0; lists.len()], end: i64::MIN, queue: Queue::new() };
-    if cursors.spread(repeats).is_none() {
-        return 0.0;
-    }
-    (0..lists.len()).for_each(|term| cursors.push(term));
-    cursors.end = (0..lists.len()).filter_map(|term| cursors.position(term)).max().unwrap_or(i64::MIN);
-    let mut freq = 0.0_f32;
-    while let Some(term) = cursors.pop()
-        && let (Some(start), Some(next)) = (cursors.position(term), cursors.queue.top().and_then(|next| cursors.position(*next)))
-    {
-        let mut length = cursors.end - start;
-        loop {
-            let Some(position) = cursors.advance(term).and_then(|()| cursors.part(term, repeats)) else {
-                return freq + weight(length);
-            };
+}
+
+/// The walk of [`Cursors::freq`] for two positions without repeats. The one behind always moves
+/// past the other, so they take turns, and no queue is needed.
+fn pair(lists: [(i64, &[i64]); 2], slop: i64) -> f32 {
+    let [(first, own), (second, other)] = lists;
+    let (Some(&a), Some(&b)) = (own.first(), other.first()) else { return 0.0 };
+    let (mut behind, mut ahead) = if (a, first) <= (b, second) { (own, other) } else { (other, own) };
+    let (mut end, mut freq) = (a.max(b), 0.0);
+    while let (Some((&start, mut rest)), Some(&next)) = (behind.split_first(), ahead.first()) {
+        let mut length = end - start;
+        while let Some(&position) = rest.first() {
+            end = end.max(position);
             if position > next {
                 break;
             }
-            length = length.min(cursors.end - position);
+            length = length.min(end - position);
+            rest = rest.get(1..).unwrap_or_default();
         }
-        cursors.push(term);
-        freq += weight(length);
+        if rest.is_empty() {
+            return freq + weight(length, slop);
+        }
+        freq += weight(length, slop);
+        (behind, ahead) = (ahead, rest);
     }
     freq
 }
 
-/// Where each term of a phrase is in a text.
-struct Cursors<'a> {
-    lists: &'a [(i64, &'a [i64])],
-    at: Vec<usize>,
-    end: i64,
-    /// The terms but for the one that moves, with the one furthest behind on top.
-    queue: Queue<usize>,
+/// What a match of a length adds to the frequency.
+#[expect(clippy::cast_precision_loss, clippy::as_conversions, reason = "Lucene divides by the match length as a float")]
+fn weight(length: i64, slop: i64) -> f32 {
+    if length <= slop { 1.0 / (1.0 + length as f32) } else { 0.0 }
 }
 
-impl Cursors<'_> {
+/// Where each term of a phrase is in a text.
+struct Cursors<'a, L> {
+    lists: &'a [(i64, L)],
+    at: &'a mut Vec<usize>,
+    end: i64,
+    /// The terms but for the one that moves, with the one furthest behind on top.
+    queue: &'a mut Queue<usize>,
+}
+
+impl<L: AsRef<[i64]>> Cursors<'_, L> {
+    fn freq(&mut self, repeats: &Repeats, slop: i64) -> f32 {
+        let weight = |length| weight(length, slop);
+        if self.spread(repeats).is_none() {
+            return 0.0;
+        }
+        (0..self.lists.len()).for_each(|term| self.push(term));
+        self.end = (0..self.lists.len()).filter_map(|term| self.position(term)).max().unwrap_or(i64::MIN);
+        let mut freq = 0.0_f32;
+        while let Some(term) = self.pop()
+            && let (Some(start), Some(next)) = (self.position(term), self.queue.top().and_then(|next| self.position(*next)))
+        {
+            let mut length = self.end - start;
+            loop {
+                let Some(position) = self.advance(term).and_then(|()| self.part(term, repeats)) else {
+                    return freq + weight(length);
+                };
+                if position > next {
+                    break;
+                }
+                length = length.min(self.end - position);
+            }
+            self.push(term);
+            freq += weight(length);
+        }
+        freq
+    }
+
     fn position(&self, term: usize) -> Option<i64> {
-        self.lists.get(term)?.1.get(*self.at.get(term)?).copied()
+        self.lists.get(term)?.1.as_ref().get(*self.at.get(term)?).copied()
     }
 
     /// Its position and its offset in the query, which decides between terms at the same position.
@@ -98,15 +145,15 @@ impl Cursors<'_> {
     }
 
     fn push(&mut self, term: usize) {
-        let mut queue = std::mem::replace(&mut self.queue, Queue::new());
+        let mut queue = std::mem::take(self.queue);
         queue.push(term, |a, b| self.place(*a) < self.place(*b));
-        self.queue = queue;
+        *self.queue = queue;
     }
 
     fn pop(&mut self) -> Option<usize> {
-        let mut queue = std::mem::replace(&mut self.queue, Queue::new());
+        let mut queue = std::mem::take(self.queue);
         let first = queue.pop(|a, b| self.place(*a) < self.place(*b));
-        self.queue = queue;
+        *self.queue = queue;
         first
     }
 
@@ -189,7 +236,34 @@ mod tests {
     // "a b" in "a b x a b" with slop 1: two exact matches.
     #[case(&[(0, &[0, 3][..]), (1, &[0, 3][..])], 1, 2.0)]
     fn sloppy_phrases_weigh_each_match_by_its_length(#[case] lists: &[(i64, &[i64])], #[case] slop: i64, #[case] freq: f32) {
-        assert_eq!(sloppy_freq(lists, &Repeats::default(), slop), freq);
+        assert_eq!(Room::default().freq(lists, &Repeats::default(), slop), freq);
+    }
+
+    /// Two positions without repeats take the turns that the queue would give them.
+    #[test]
+    fn two_positions_walk_as_the_queue_does() {
+        let mut seed = 7_u64;
+        let mut below = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            i64::try_from((seed >> 33) % n).unwrap()
+        };
+        for _ in 0..5000 {
+            let offsets = [below(3), 3 + below(3)];
+            let offsets = if below(2) == 0 { offsets } else { [offsets[1], offsets[0]] };
+            let lists: Vec<(i64, Vec<i64>)> = offsets
+                .iter()
+                .map(|offset| {
+                    let mut list: Vec<i64> = (0..1 + below(5)).map(|_| below(12) - offset).collect();
+                    list.sort_unstable();
+                    list.dedup();
+                    (*offset, list)
+                })
+                .collect();
+            let slop = 1 + below(4);
+            let (mut at, mut queue) = (vec![0; 2], Queue::default());
+            let walked = Cursors { lists: &lists, at: &mut at, end: i64::MIN, queue: &mut queue }.freq(&Repeats::default(), slop);
+            assert_eq!(Room::default().freq(&lists, &Repeats::default(), slop), walked, "{lists:?} slop {slop}");
+        }
     }
 
     /// The frequencies are those of Lucene. Each letter is a term, and a blank separates positions.
@@ -209,6 +283,6 @@ mod tests {
         };
         let lists: Vec<_> = positions.iter().map(list).collect();
         let lists: Vec<(i64, &[i64])> = lists.iter().map(|(offset, list)| (*offset, list.as_slice())).collect();
-        assert_eq!(sloppy_freq(&lists, &Repeats::of(&positions), slop), freq);
+        assert_eq!(Room::default().freq(&lists, &Repeats::of(&positions), slop), freq);
     }
 }

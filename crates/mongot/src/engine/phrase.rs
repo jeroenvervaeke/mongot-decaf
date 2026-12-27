@@ -10,8 +10,8 @@ use super::bm25::Scorer;
 use super::field::{Field, Term};
 use super::node::{float, norm};
 use super::positions::Positions;
-use super::sloppy::{Repeats, sloppy_freq};
-use super::window::{EMPTY, FULL, Mask, WINDOW, at, combine, narrow, slots};
+use super::sloppy::{Repeats, Room};
+use super::window::{EMPTY, FULL, Mask, WINDOW, at, combine, is_empty, narrow, slots};
 
 /// The documents of a segment where terms occur at their relative positions, within `slop`
 /// moves. A position that accepts several terms takes the occurrences of any of them.
@@ -57,6 +57,10 @@ impl<'a> Phrase<'a> {
             let mut any = EMPTY;
             terms.iter().for_each(|term| term.docs(window, &docs, &mut any));
             combine(&mut docs, &any, |a, b| a & b);
+            // Most windows have none of a rare term, and need nothing more.
+            if is_empty(&docs) {
+                return;
+            }
         }
         let norms = self.positions.iter().flat_map(|(_, terms)| terms).map(|term| term.norms(window)).next().unwrap_or_default();
         // Per term: the offset it is expected at, where it is among the documents, and a reader
@@ -76,6 +80,7 @@ impl<'a> Phrase<'a> {
         let mut stamp = 0;
         let last = self.positions.iter().map(|(offset, _)| *offset).max().unwrap_or_default();
         let mut lists: Vec<(i64, Vec<i64>)> = self.positions.iter().map(|(offset, _)| (*offset, Vec::new())).collect();
+        let mut room = Room::default();
         for slot in slots(&docs) {
             let mut own = terms.iter_mut().filter_map(|(index, offset, postings, positions)| {
                 postings.next_if(|(own, _)| *own == slot).map(|(_, posting)| (*index, *offset, posting, positions))
@@ -118,8 +123,7 @@ impl<'a> Phrase<'a> {
                     }
                 }
                 lists.iter_mut().for_each(|(_, list)| list.sort_unstable());
-                let lists: Vec<(i64, &[i64])> = lists.iter().map(|(offset, list)| (*offset, list.as_slice())).collect();
-                sloppy_freq(&lists, &self.repeats, self.slop)
+                room.freq(&lists, &self.repeats, self.slop)
             };
             if freq > 0.0 {
                 visit(slot, self.scorer.score(freq, norm(&norms, slot)));

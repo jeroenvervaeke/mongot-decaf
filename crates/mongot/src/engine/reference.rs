@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use bson::{Bson, Document, doc};
 
 use super::mappings::Definition;
-use super::sloppy::{Repeats, sloppy_freq};
+use super::sloppy::{Repeats, Room};
 use super::typed::{Arity, nearness, within};
 use super::*;
 
@@ -179,8 +179,11 @@ impl Reference {
                             (i64::from(*offset), list)
                         })
                         .collect();
-                    let lists: Vec<(i64, &[i64])> = lists.iter().map(|(offset, list)| (*offset, list.as_slice())).collect();
-                    if lists.iter().any(|(_, list)| list.is_empty()) { 0.0 } else { sloppy_freq(&lists, &repeats, i64::from(*slop)) }
+                    if lists.iter().any(|(_, list)| list.is_empty()) {
+                        0.0
+                    } else {
+                        Room::default().freq(&lists, &repeats, i64::from(*slop))
+                    }
                 };
                 let freqs = field.lengths.keys().map(|doc| (*doc, freq(*doc))).filter(|(_, freq)| *freq > 0.0);
                 freqs.map(|(doc, freq)| (doc, scorer(doc, freq))).collect()

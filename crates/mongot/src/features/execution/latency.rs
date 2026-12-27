@@ -1,7 +1,8 @@
 //! Throughput of the public benchmark's `compound` and `fuzzy` queries over its 1,000,000 text
 //! documents, with 1, 8 and 32 clients, after a warm-up with 4 that also fills the filter cache.
 //! `cargo test --release -p mongot compound_query_throughput -- --ignored --nocapture`
-//! `facet_query_throughput` measures the benchmark's string facet over a text operator.
+//! `facet_query_throughput` measures the benchmark's string facet over a text operator,
+//! `phrase_query_throughput`, `term_query_throughput` and `highlight_query_throughput` those classes.
 
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
@@ -83,9 +84,21 @@ fn engine() -> Engine {
     engine.into_inner().unwrap()
 }
 
-fn queries(query: impl Fn(String) -> Document) -> Vec<Document> {
+fn queries(query: impl Fn(&mut Random) -> Document) -> Vec<Document> {
     let mut random = Random(1);
-    (0..QUERIES).map(|_| query(random.word())).collect()
+    (0..QUERIES).map(|_| query(&mut random)).collect()
+}
+
+fn term(random: &mut Random) -> Document {
+    doc! {"text": {"query": random.word(), "path": "body"}}
+}
+
+fn phrase(random: &mut Random) -> Document {
+    doc! {"phrase": {"query": random.words(2), "path": "body", "slop": 1}}
+}
+
+fn highlight(random: &mut Random) -> Document {
+    doc! {"text": {"query": random.word(), "path": "body"}, "highlight": {"path": "body"}}
 }
 
 fn compound(word: String) -> Document {
@@ -141,21 +154,42 @@ fn measure(engine: &Engine, queries: &[Document], clients: usize) -> (f64, Durat
 #[test]
 #[ignore = "a measurement that takes minutes"]
 fn compound_query_throughput() {
-    throughput(&queries(compound));
+    throughput(&queries(|random| compound(random.word())));
 }
 
 /// `cargo test --release -p mongot fuzzy_query_throughput -- --ignored --nocapture`
 #[test]
 #[ignore = "a measurement that takes minutes"]
 fn fuzzy_query_throughput() {
-    throughput(&queries(fuzzy));
+    throughput(&queries(|random| fuzzy(random.word())));
 }
 
 /// `cargo test --release -p mongot facet_query_throughput -- --ignored --nocapture`
 #[test]
 #[ignore = "a measurement that takes minutes"]
 fn facet_query_throughput() {
-    throughput(&queries(facet));
+    throughput(&queries(|random| facet(random.word())));
+}
+
+/// `cargo test --release -p mongot phrase_query_throughput -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement that takes minutes"]
+fn phrase_query_throughput() {
+    throughput(&queries(phrase));
+}
+
+/// `cargo test --release -p mongot term_query_throughput -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement that takes minutes"]
+fn term_query_throughput() {
+    throughput(&queries(term));
+}
+
+/// `cargo test --release -p mongot highlight_query_throughput -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement that takes minutes"]
+fn highlight_query_throughput() {
+    throughput(&queries(highlight));
 }
 
 fn throughput(queries: &[Document]) {
