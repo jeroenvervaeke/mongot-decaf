@@ -4,18 +4,20 @@
 
 # mongot-decaf
 
-**mongot without the Java, brewed in Rust.**
+**All the search. None of the Java.**
 
-`mongot` is the process that powers MongoDB Search. It runs alongside `mongod`, keeps search indexes in sync with your data, and answers search queries. It is also written in Java, so it brings a JVM with it.
+`mongot` is the Java process behind MongoDB Search. `mongot-decaf` is a reimplementation of it in Rust.
 
-`mongot-decaf` is a reimplementation in Rust. The goal is the same job with no JVM to ship, no heap to tune and no garbage collector to wait for.
+> **Status:** proof of concept, created by Jeroen Vervaeke. Not an official MongoDB product, and not affiliated with or endorsed by MongoDB, Inc. Not ready for production.
 
-> **Status:** early and experimental. Not ready for production, or for mornings.
+## Benchmarks
+
+See [mongot-decaf-benchmark](https://github.com/jeroenvervaeke/mongot-decaf-benchmark) for a comparison with the Java `mongot`.
 
 ## License
 
-`mongot-decaf` is derived from [mongot Community](https://github.com/mongodb/mongot), the source-available edition of `mongot`. Because of that, it is licensed under the same terms as mongot Community: the [Server Side Public License, version 1](LICENSE) (SSPL). The SSPL is not an OSI-approved open-source license. Section 13 of the SSPL adds a condition for offering the software as a service: "If you make the functionality of the Program or a modified version available to third parties as a service, you must make the Service Source Code available via network download to everyone at no charge, under the terms of this License." Read section 13 of [LICENSE](LICENSE) for what counts as a service and what the Service Source Code includes.
+`mongot-decaf` is derived from [mongot Community](https://github.com/mongodb/mongot) and has the same license: the [Server Side Public License, version 1](LICENSE) (SSPL).
 
 ---
 
-<sub>Unofficial project, not affiliated with or endorsed by MongoDB, Inc. MongoDB is a trademark of MongoDB, Inc.</sub>
+<sub>MongoDB is a trademark of MongoDB, Inc.</sub>
