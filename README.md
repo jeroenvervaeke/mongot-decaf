@@ -4,13 +4,15 @@
 
 # mongot-decaf
 
-**mongot without the Java, brewed in Rust.**
+**All the search. None of the Java.**
 
 `mongot` is the process that powers MongoDB Search. It runs alongside `mongod`, keeps search indexes in sync with your data, and answers search queries. It is also written in Java, so it brings a JVM with it.
 
 `mongot-decaf` is a reimplementation in Rust. The goal is the same job with no JVM to ship, no heap to tune and no garbage collector to wait for.
 
-> **Status:** early and experimental. Not ready for production, or for mornings.
+> **Status:** this is a proof of concept created by Jeroen Vervaeke. It is not an official MongoDB product, and it is not affiliated with or endorsed by MongoDB, Inc. It is not ready for production, or for mornings.
+>
+> It is still under MongoDB's license for mongot Community, the SSPL. See [License](#license).
 
 ## Benchmarks
 
@@ -22,4 +24,4 @@
 
 ---
 
-<sub>Unofficial project, not affiliated with or endorsed by MongoDB, Inc. MongoDB is a trademark of MongoDB, Inc.</sub>
+<sub>MongoDB is a trademark of MongoDB, Inc.</sub>
