@@ -12,6 +12,10 @@
 
 > **Status:** early and experimental. Not ready for production, or for mornings.
 
+## Benchmarks
+
+[mongot-decaf-benchmark](https://github.com/jeroenvervaeke/mongot-decaf-benchmark) compares the speed and resource use of `mongot-decaf` with the official Java `mongot`. It holds the results, the method and the script to run the comparison yourself.
+
 ## License
 
 `mongot-decaf` is derived from [mongot Community](https://github.com/mongodb/mongot), the source-available edition of `mongot`. Because of that, it is licensed under the same terms as mongot Community: the [Server Side Public License, version 1](LICENSE) (SSPL). The SSPL is not an OSI-approved open-source license. Section 13 of the SSPL adds a condition for offering the software as a service: "If you make the functionality of the Program or a modified version available to third parties as a service, you must make the Service Source Code available via network download to everyone at no charge, under the terms of this License." Read section 13 of [LICENSE](LICENSE) for what counts as a service and what the Service Source Code includes.
