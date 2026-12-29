@@ -1,0 +1,235 @@
+counter embedding.materializedView.stats.indexing.bloomFilterIdPostingCreated
+timer+ embedding.materializedView.stats.indexing.commitDurations milliseconds
+counter embedding.materializedView.stats.indexing.invalidGeometryField
+counter embedding.materializedView.stats.indexing.lucene99IdPostingCreated
+counter embedding.materializedView.stats.indexing.sortableStringTruncated
+counter embedding.materializedView.stats.indexing.vectorFieldsIndexed
+counter embedding.materializedView.stats.query.aggregationBucketLimitRejections
+timer+ embedding.materializedView.stats.query.aggregationCollectionLatencies milliseconds
+counter embedding.materializedView.stats.query.aggregationDenseSpills
+histogram embedding.materializedView.stats.query.aggregationMaxPathBucketsPerQuery 10.0,100.0,1000.0,10000.0,100000.0,1000000.0
+histogram embedding.materializedView.stats.query.aggregationNestingPerQuery 1.0,2.0,3.0,4.0
+histogram embedding.materializedView.stats.query.aggregationObservedBuckets 10.0,100.0,1000.0,10000.0,100000.0,1000000.0,1.0E7,1.0E8
+histogram embedding.materializedView.stats.query.aggregationObservedHeapBytes 1048576.0,8388608.0,6.7108864E7,5.36870912E8,4.294967296E9
+timer+ embedding.materializedView.stats.query.aggregationPartitionMergeLatencies milliseconds
+histogram embedding.materializedView.stats.query.aggregationRequestedBucketsPerQuery 10.0,100.0,1000.0,10000.0,100000.0,1000000.0
+counter embedding.materializedView.stats.query.autoNumCandidatesQueries
+histogram embedding.materializedView.stats.query.autoNumCandidatesValues 100.0,500.0,1000.0,2000.0,5000.0,10000.0
+summary+ embedding.materializedView.stats.query.batchDataSize
+summary+ embedding.materializedView.stats.query.batchDocumentCount
+counter embedding.materializedView.stats.query.batchWithTies
+counter embedding.materializedView.stats.query.benefitFromIndexSortCount
+timer+ embedding.materializedView.stats.query.embeddedScopedSortChildEvaluationLatency milliseconds
+summary+ embedding.materializedView.stats.query.embeddedScopedSortMatchingChildrenPerSegment
+counter embedding.materializedView.stats.query.extractableLimitQueries
+counter embedding.materializedView.stats.query.extractableLimitSecondBatchQueries
+counter embedding.materializedView.stats.query.failedExplainQueryAggregate
+counter embedding.materializedView.stats.query.fallBackHeuristicFailureCounter
+counter embedding.materializedView.stats.query.fallBackHeuristicSuccessCounter
+counter embedding.materializedView.stats.query.feature name=aggregation
+counter embedding.materializedView.stats.query.feature name=aggregation_group_date
+counter embedding.materializedView.stats.query.feature name=aggregation_group_number
+counter embedding.materializedView.stats.query.feature name=aggregation_group_string
+counter embedding.materializedView.stats.query.feature name=aggregation_metric_avg
+counter embedding.materializedView.stats.query.feature name=aggregation_metric_count
+counter embedding.materializedView.stats.query.feature name=aggregation_metric_first
+counter embedding.materializedView.stats.query.feature name=aggregation_metric_last
+counter embedding.materializedView.stats.query.feature name=aggregation_metric_max
+counter embedding.materializedView.stats.query.feature name=aggregation_metric_min
+counter embedding.materializedView.stats.query.feature name=aggregation_metric_sum
+counter embedding.materializedView.stats.query.feature name=all
+counter embedding.materializedView.stats.query.feature name=allDocuments
+counter embedding.materializedView.stats.query.feature name=any
+counter embedding.materializedView.stats.query.feature name=approximate
+counter embedding.materializedView.stats.query.feature name=autoEmbedding
+counter embedding.materializedView.stats.query.feature name=autocomplete
+counter embedding.materializedView.stats.query.feature name=compound
+counter embedding.materializedView.stats.query.feature name=concurrent
+counter embedding.materializedView.stats.query.feature name=constant
+counter embedding.materializedView.stats.query.feature name=dismax
+counter embedding.materializedView.stats.query.feature name=embedded
+counter embedding.materializedView.stats.query.feature name=embeddedDocument
+counter embedding.materializedView.stats.query.feature name=embeddedScopedFacet
+counter embedding.materializedView.stats.query.feature name=embeddedScopedSort
+counter embedding.materializedView.stats.query.feature name=equals
+counter embedding.materializedView.stats.query.feature name=exact
+counter embedding.materializedView.stats.query.feature name=exists
+counter embedding.materializedView.stats.query.feature name=explain
+counter embedding.materializedView.stats.query.feature name=facet
+counter embedding.materializedView.stats.query.feature name=function
+counter embedding.materializedView.stats.query.feature name=fuzzy
+counter embedding.materializedView.stats.query.feature name=geoShape
+counter embedding.materializedView.stats.query.feature name=geoWithin
+counter embedding.materializedView.stats.query.feature name=hasAncestor
+counter embedding.materializedView.stats.query.feature name=hasRoot
+counter embedding.materializedView.stats.query.feature name=highlightWithAutocomplete
+counter embedding.materializedView.stats.query.feature name=highlighting
+counter embedding.materializedView.stats.query.feature name=in
+counter embedding.materializedView.stats.query.feature name=knnBeta
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_allDocuments
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_autocomplete
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_compound
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_embeddedDocument
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_equals
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_exists
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_geoShape
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_geoWithin
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_hasAncestor
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_hasRoot
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_in
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_knnBeta
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_moreLikeThis
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_near
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_phrase
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_queryString
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_range
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_regex
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_search
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_searchPhrase
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_searchPhrasePrefix
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_spanContains
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_spanFirst
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_spanNear
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_spanOr
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_spanSubtract
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_spanTerm
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_term
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_termFuzzy
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_termPrefix
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_termRegex
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_termWildcard
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_text
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_vectorSearch
+counter embedding.materializedView.stats.query.feature name=knn_beta_filter_wildcard
+counter embedding.materializedView.stats.query.feature name=moreLikeThis
+counter embedding.materializedView.stats.query.feature name=near
+counter embedding.materializedView.stats.query.feature name=pathBoost
+counter embedding.materializedView.stats.query.feature name=phrase
+counter embedding.materializedView.stats.query.feature name=phraseSynonyms
+counter embedding.materializedView.stats.query.feature name=queryString
+counter embedding.materializedView.stats.query.feature name=query_collector_facet_drill_sideways_generic
+counter embedding.materializedView.stats.query.feature name=query_collector_facet_drill_sideways_optimizable
+counter embedding.materializedView.stats.query.feature name=range
+counter embedding.materializedView.stats.query.feature name=regex
+counter embedding.materializedView.stats.query.feature name=requireSequenceTokens
+counter embedding.materializedView.stats.query.feature name=returnScope
+counter embedding.materializedView.stats.query.feature name=returnStoredSource
+counter embedding.materializedView.stats.query.feature name=scoreDetails
+counter embedding.materializedView.stats.query.feature name=search
+counter embedding.materializedView.stats.query.feature name=searchPhrase
+counter embedding.materializedView.stats.query.feature name=searchPhrasePrefix
+counter embedding.materializedView.stats.query.feature name=sequenceToken
+counter embedding.materializedView.stats.query.feature name=sort
+counter embedding.materializedView.stats.query.feature name=sort_noData_highest
+counter embedding.materializedView.stats.query.feature name=sort_noData_lowest
+counter embedding.materializedView.stats.query.feature name=spanContains
+counter embedding.materializedView.stats.query.feature name=spanFirst
+counter embedding.materializedView.stats.query.feature name=spanNear
+counter embedding.materializedView.stats.query.feature name=spanOr
+counter embedding.materializedView.stats.query.feature name=spanSubtract
+counter embedding.materializedView.stats.query.feature name=spanTerm
+counter embedding.materializedView.stats.query.feature name=synonyms
+counter embedding.materializedView.stats.query.feature name=term
+counter embedding.materializedView.stats.query.feature name=termFuzzy
+counter embedding.materializedView.stats.query.feature name=termPrefix
+counter embedding.materializedView.stats.query.feature name=termRegex
+counter embedding.materializedView.stats.query.feature name=termWildcard
+counter embedding.materializedView.stats.query.feature name=text
+counter embedding.materializedView.stats.query.feature name=textSynonyms
+counter embedding.materializedView.stats.query.feature name=textSynonymsWithoutMatchCriteria
+counter embedding.materializedView.stats.query.feature name=tracking
+counter embedding.materializedView.stats.query.feature name=valueBoost
+counter embedding.materializedView.stats.query.feature name=vectorSearch
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_allDocuments
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_autocomplete
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_compound
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_embeddedDocument
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_equals
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_exists
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_geoShape
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_geoWithin
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_hasAncestor
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_hasRoot
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_in
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_knnBeta
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_moreLikeThis
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_near
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_phrase
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_queryString
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_range
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_regex
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_search
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_searchPhrase
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_searchPhrasePrefix
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_spanContains
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_spanFirst
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_spanNear
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_spanOr
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_spanSubtract
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_spanTerm
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_term
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_termFuzzy
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_termPrefix
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_termRegex
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_termWildcard
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_text
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_vectorSearch
+counter embedding.materializedView.stats.query.feature name=vectorSearch_filter_wildcard
+counter embedding.materializedView.stats.query.feature name=vectorSearch_operator_closedRange
+counter embedding.materializedView.stats.query.feature name=vectorSearch_operator_eq
+counter embedding.materializedView.stats.query.feature name=vectorSearch_operator_exists
+counter embedding.materializedView.stats.query.feature name=vectorSearch_operator_in
+counter embedding.materializedView.stats.query.feature name=vectorSearch_operator_lowerBound
+counter embedding.materializedView.stats.query.feature name=vectorSearch_operator_ne
+counter embedding.materializedView.stats.query.feature name=vectorSearch_operator_nin
+counter embedding.materializedView.stats.query.feature name=vectorSearch_operator_not
+counter embedding.materializedView.stats.query.feature name=vectorSearch_operator_upperBound
+counter embedding.materializedView.stats.query.feature name=vectorSearch_queryVector_array
+counter embedding.materializedView.stats.query.feature name=vectorSearch_queryVector_binDataBit
+counter embedding.materializedView.stats.query.feature name=vectorSearch_queryVector_binDataFloat16
+counter embedding.materializedView.stats.query.feature name=vectorSearch_queryVector_binDataFloat32
+counter embedding.materializedView.stats.query.feature name=vectorSearch_queryVector_binDataInt8
+counter embedding.materializedView.stats.query.feature name=wildcard
+counter embedding.materializedView.stats.query.feature name=wildcardPaths
+summary+ embedding.materializedView.stats.query.getMoreCommandCallsPerQuery
+counter embedding.materializedView.stats.query.indexSortRangeQueryOptimizationAppliedCount
+counter embedding.materializedView.stats.query.internallyFailedQueries indexFeatureVersion=4
+counter embedding.materializedView.stats.query.invalidQueries
+counter embedding.materializedView.stats.query.knnSearchMode mode=approximate
+counter embedding.materializedView.stats.query.knnSearchMode mode=exact
+counter embedding.materializedView.stats.query.knnSearchMode mode=fallbackToExact
+counter embedding.materializedView.stats.query.knnSearchMode mode=fullScan
+counter embedding.materializedView.stats.query.lenientFailures
+histogram embedding.materializedView.stats.query.limitPerQuery 10.0,50.0,100.0,200.0,500.0,1000.0
+timer+ embedding.materializedView.stats.query.luceneTopDocsSearchLatencies milliseconds
+counter embedding.materializedView.stats.query.noProgressBatches
+counter embedding.materializedView.stats.query.npeQueries
+histogram embedding.materializedView.stats.query.numCandidatesPerQuery 100.0,500.0,1000.0,2000.0,5000.0,10000.0 quantization=binaryQuantized
+histogram embedding.materializedView.stats.query.numCandidatesPerQuery 100.0,500.0,1000.0,2000.0,5000.0,10000.0 quantization=scalarQuantized
+histogram embedding.materializedView.stats.query.numCandidatesPerQuery 100.0,500.0,1000.0,2000.0,5000.0,10000.0 quantization=unquantized
+counter embedding.materializedView.stats.query.optimizerFailures
+counter embedding.materializedView.stats.query.optimizerInvocations
+histogram embedding.materializedView.stats.query.optimizerIterations 1.0,2.0,4.0,8.0
+histogram embedding.materializedView.stats.query.optimizerLatencySeconds 5.0E-5,1.0E-4,5.0E-4,0.001,0.005,0.01
+counter embedding.materializedView.stats.query.optimizer.rule.fired.RangeBoundsMergeMqlAndClauseRule
+counter embedding.materializedView.stats.query.optimizer.rule.fired.RangeBoundsMergeMqlSimpleClauseRule
+counter embedding.materializedView.stats.query.optimizer.rule.fired.RangeBoundsMergeOperatorRule
+summary+ embedding.materializedView.stats.query.orphanedDeletedDocsRatio
+counter embedding.materializedView.stats.query.phantomSearcherCleanupCount
+histogram embedding.materializedView.stats.query.totalFacetBucketsPerQuery 1000.0,10000.0,50000.0
+counter embedding.materializedView.stats.query.totalHitsCount
+counter embedding.materializedView.stats.query.vectorCommandCalls indexType=vector_search_auto_embedding
+counter embedding.materializedView.stats.query.vectorRescoringFailureCount
+timer+ embedding.materializedView.stats.query.vectorResultLatencies milliseconds indexType=vector_search_auto_embedding
+timer+ embedding.materializedView.stats.query.vectorSearchGetMoreTopDocsLatencyTimer milliseconds
+timer+ embedding.materializedView.stats.query.vectorSearchInitialTopDocsLatencyTimer milliseconds
+counter embedding.materializedView.stats.query.vectorSearchQueriesOverSearchIndexes
+histogram embedding.materializedView.stats.query.vectorSearchVisitedNodesPerSegment 100.0,500.0,1000.0,2000.0,5000.0,10000.0,50000.0 filter=false mode=approximate
+histogram embedding.materializedView.stats.query.vectorSearchVisitedNodesPerSegment 100.0,500.0,1000.0,2000.0,5000.0,10000.0,50000.0 filter=false mode=exact
+histogram embedding.materializedView.stats.query.vectorSearchVisitedNodesPerSegment 100.0,500.0,1000.0,2000.0,5000.0,10000.0,50000.0 filter=true mode=approximate
+histogram embedding.materializedView.stats.query.vectorSearchVisitedNodesPerSegment 100.0,500.0,1000.0,2000.0,5000.0,10000.0,50000.0 filter=true mode=exact
+counter embedding.materializedView.stats.query.vectorSearchVisitedNodes filter=false mode=approximate
+counter embedding.materializedView.stats.query.vectorSearchVisitedNodes filter=false mode=exact
+counter embedding.materializedView.stats.query.vectorSearchVisitedNodes filter=true mode=approximate
+counter embedding.materializedView.stats.query.vectorSearchVisitedNodes filter=true mode=exact

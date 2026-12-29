@@ -1,0 +1,73 @@
+[package]
+name = "mongot"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true
+serde_norway.workspace = true
+bson.workspace = true
+mongodb.workspace = true
+tonic = { workspace = true, features = ["tls-aws-lc"] }
+tonic-health.workspace = true
+tokio-stream.workspace = true
+futures.workspace = true
+bytes = "1"
+http = "1"
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+uuid = "1"
+jiff = "0.2"
+clap = { version = "4", features = ["string"] }
+pkcs8 = { version = "0.10", features = ["3des", "encryption", "pem", "sha1-insecure"] }
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+des = "0.8"
+md-5 = "0.11"
+flate2 = "1"
+rustix = { version = "1", features = ["fs", "param", "system"] }
+fancy-regex = "0.21"
+indexmap = { version = "2", features = ["serde"] }
+serde_with = "3"
+heck = "0.5"
+unicode-properties = "0.1"
+fst = "0.4"
+tantivy-stemmers = { version = "0.4", default-features = false, features = ["arabic", "armenian_mkrtchyan", "basque", "catalan", "danish", "dutch", "english_porter", "english_porter_2", "estonian_freienthal", "finnish", "french", "german", "greek", "hungarian", "indonesian_tala", "irish_gaelic", "italian", "lithuanian_jocas", "norwegian_bokmal", "portuguese", "romanian", "russian", "spanish", "swedish", "turkish_cilden"] }
+rphonetic = "4"
+nltk-porter = "0.1"
+strsim = "0.11"
+regex.workspace = true
+multiversion = "0.8"
+pulp = { version = "0.22", default-features = false, features = ["std", "x86-v3"] }
+rayon = "1"
+rustc-hash = "2"
+tikv-jemallocator = { version = "0.6", features = ["background_threads"] }
+prost = "0.14"
+base64 = "0.22"
+hex.workspace = true
+reqwest = { workspace = true, features = ["rustls"] }
+sha2 = "0.10"
+webpki-root-certs = "1"
+zstd = "0.13"
+rand = "0.9"
+unicode-normalization = "0.1"
+geo = { version = "0.34", default-features = false, features = ["use-serde"] }
+libm = "0.2"
+redb = "5.0.1"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+crc32fast = "1"
+quick_cache = "0.6"
+lz4_flex = "0.14"
+serde_variant = "0.1.3"
+tokio-util = { version = "0.7", features = ["rt"] }
+
+[dev-dependencies]
+rstest.workspace = true
+# A paused clock lets tests of long waits run at once.
+tokio = { workspace = true, features = ["test-util"] }

@@ -1,0 +1,53 @@
+# The stock analyzers of Lucene 10.4: the name after `lucene.`, then what follows the tokenizer, in
+# Lucene's order. A step is one that analysis/stock.rs names, or a table of stemmers.txt: after `stem:`
+# a stemmer, which leaves keywords alone and is no part of normalizing a term, and else a rewrite of
+# every term. `stop` removes the stop words of the analyzer, `stop:name` those of another list.
+# cjk and its three other names, smartcn, kuromoji and nori are one piece each in analysis/: their steps here are only what
+# normalizing a term takes.
+standard lower
+simple lower
+whitespace 
+keyword 
+cjk width lower
+chinese width lower
+japanese width lower
+korean width lower
+thai lower decimal_digits stop
+arabic lower decimal_digits stop arabic_normalize stem:arabic
+armenian lower stop snowball
+basque lower stop snowball
+bulgarian lower stop stem:bulgarian
+catalan catalan_elision lower stop snowball
+czech lower stop stem:czech
+danish lower stop snowball
+dutch lower stop dutch_overrides snowball
+english stem:english_possessive lower stop porter
+finnish lower stop snowball
+french french_elision lower stop stem:french
+german lower stop german_normalize stem:german
+hungarian lower stop snowball
+irish stop:irish_hyphenations irish_elision irish_normalize lower_units stop snowball
+italian italian_elision lower stop stem:italian
+latvian lower stop stem:latvian
+lithuanian lower stop snowball
+norwegian lower stop snowball
+persian lower decimal_digits arabic_normalize persian_normalize stop stem:persian
+portuguese lower stop stem:portuguese
+romanian lower stop romanian_normalize snowball
+russian lower stop snowball
+sorani sorani_normalize lower decimal_digits stop stem:sorani
+spanish lower stop stem:spanish
+swedish lower stop snowball
+turkish apostrophe turkish_lower stop snowball
+hindi lower decimal_digits indic hindi_normalize stop stem:hindi
+greek lower greek_lower_normalize stop greek
+bengali lower decimal_digits indic bengali_normalize stop stem:bengali
+brazilian lower stop brazilian
+galician lower stop stem:galician
+indonesian lower stop indonesian
+polish lower stop stempel
+morfologik morfologik:polish
+ukrainian lower stop morfologik:ukrainian
+smartcn lower
+kuromoji width lower
+nori lower

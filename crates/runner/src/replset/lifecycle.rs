@@ -239,6 +239,10 @@ async fn start_member(
         &alias,
         "--memory",
         &memory,
+        // mongod keeps the files of dropped collections open for minutes, about 8 per scenario,
+        // so a run of fast scenarios exceeds docker's default soft limit of 1024.
+        "--ulimit",
+        "nofile=64000:64000",
         "-p",
         &publish,
     ];

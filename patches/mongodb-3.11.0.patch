@@ -1,0 +1,130 @@
+--- a/src/client/auth/x509.rs
++++ b/src/client/auth/x509.rs
+@@ -6,12 +6,16 @@
+     client::options::ServerApi,
+     cmap::{Command, Connection, RawCommandResponse},
+     error::{Error, Result},
++    operation::CommandErrorBody,
+     options::Credential,
+ };
+ 
+ /// Constructs the first client message in the X.509 handshake for speculative authentication
+ pub(crate) fn build_speculative_client_first(credential: &Credential) -> Result<Command> {
+-    self::build_client_first(credential, None)
++    let mut command = self::build_client_first(credential, None)?;
++    // Inside `hello` nothing else tells the server which database to authenticate on.
++    command.body.append(cstr!("db"), "$external");
++    Ok(command)
+ }
+ 
+ /// Constructs the first client message in the X.509 handshake.
+@@ -54,22 +58,21 @@
+     server_api: Option<&ServerApi>,
+     server_first: impl Into<Option<Document>>,
+ ) -> Result<()> {
+-    let server_response: Document = match server_first.into() {
+-        Some(_) => return Ok(()),
+-        None => send_client_first(conn, credential, server_api)
+-            .await?
+-            .auth_response_body("MONGODB-X509")?,
+-    };
++    if server_first.into().is_some() {
++        return Ok(());
++    }
++    let response = send_client_first(conn, credential, server_api).await?;
++    let server_response: Document = response.auth_response_body("MONGODB-X509")?;
+ 
+     if server_response
+         .get("ok")
+         .and_then(crate::bson_util::get_int)
+         != Some(1)
+     {
+-        return Err(Error::authentication_error(
+-            "MONGODB-X509",
+-            "Authentication failed",
+-        ));
++        let refused: Option<CommandErrorBody> = response.auth_response_body("MONGODB-X509").ok();
++        let refused = refused.map(|body| Error::from(body).with_server_response(&response));
++        let error = Error::authentication_error("MONGODB-X509", "Authentication failed");
++        return Err(error.with_source(refused));
+     }
+ 
+     Ok(())
+--- a/src/client/options.rs
++++ b/src/client/options.rs
+@@ -1292,6 +1292,9 @@
+     /// server.
+     pub cert_key_file_path: Option<PathBuf>,
+ 
++    /// The content to use instead of that of a file at `cert_key_file_path`.
++    pub cert_key_pem: Option<String>,
++
+     /// Whether or not the [`Client`](../struct.Client.html) should return an error if the hostname
+     /// is invalid.
+     ///
+@@ -1310,6 +1313,7 @@
+             allow_invalid_certificates,
+             ca_file_path,
+             cert_key_file_path,
++            cert_key_pem: _,
+             #[cfg(feature = "openssl-tls")]
+             allow_invalid_hostnames,
+             #[cfg(feature = "cert-key-password")]
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -97,6 +97,8 @@
+ 
+     pub(crate) server_response: Option<Box<RawDocumentBuf>>,
+ 
++    pub(crate) server_address: Option<Box<ServerAddress>>,
++
+     #[cfg(feature = "error-backtrace")]
+     pub(crate) backtrace: Arc<std::backtrace::Backtrace>,
+ }
+@@ -131,6 +133,7 @@
+             wire_version: None,
+             source: None,
+             server_response: None,
++            server_address: None,
+             #[cfg(feature = "error-backtrace")]
+             backtrace: Arc::new(std::backtrace::Backtrace::capture()),
+         }
+@@ -297,8 +300,16 @@
+         self.server_response.as_deref()
+     }
+ 
+-    /// Adds the server's response to this error if it is not already present.
++    /// The address of the server whose response this error is, if it is one.
++    pub fn server_address(&self) -> Option<&ServerAddress> {
++        self.server_address.as_deref()
++    }
++
++    /// Adds the server's response and address to this error if they are not already present.
+     pub(crate) fn with_server_response(mut self, response: &RawCommandResponse) -> Self {
++        if self.server_address.is_none() {
++            self.server_address = Some(Box::new(response.source_address().clone()));
++        }
+         if self.server_response.is_none() {
+             self.server_response = Some(Box::new(response.raw_body().to_owned()));
+         }
+--- a/src/runtime/tls_rustls.rs
++++ b/src/runtime/tls_rustls.rs
+@@ -87,7 +87,17 @@
+         })?
+         .with_root_certificates(store);
+ 
+-    let mut config = if let Some(path) = cfg.cert_key_file_path {
++    let mut config = if let Some(pem) = cfg.cert_key_pem {
++        let invalid = |message: String| ErrorKind::InvalidTlsConfig { message };
++        let certs = CertificateDer::pem_slice_iter(pem.as_bytes())
++            .collect::<std::result::Result<Vec<_>, _>>()
++            .map_err(|error| invalid(error.to_string()))?;
++        let key = PrivateKeyDer::from_pem_slice(pem.as_bytes())
++            .map_err(|error| invalid(error.to_string()))?;
++        config_builder
++            .with_client_auth_cert(certs, key)
++            .map_err(|error| invalid(error.to_string()))?
++    } else if let Some(path) = cfg.cert_key_file_path {
+         let mut file = BufReader::new(File::open(&path)?);
+         let mut certs = vec![];
+ 

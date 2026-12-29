@@ -1,0 +1,41 @@
+# What an update of its index does with a materialized view, in the format of the
+# conformance suite. `view-lease.yaml` says how to run it.
+area: vector
+description: The materialized view of an updated index.
+scenarios:
+
+- id: vector.view.the-same-definition-again
+  title: An update that changes nothing compares the view with the collection again
+  source:
+  - src/main/java/com/xgen/mongot/replication/mongodb/autoembedding/MaterializedViewIndexGenerationUtil.java
+  tags: [replication, needs-hook]
+  setup:
+    files:
+    - {path: "<secretsDir>/query.key", content: "test-query-key", mode: "0600"}
+    - {path: "<secretsDir>/indexing.key", content: "test-indexing-key", mode: "0600"}
+    mongot:
+      config:
+        embedding: &embedding
+          providerEndpoint: "<embeddingUrl>"
+          queryKeyFile: "<secretsDir>/query.key"
+          indexingKeyFile: "<secretsDir>/indexing.key"
+          isAutoEmbeddingViewWriter: true
+    embedding: {model: voyage-4, dimensions: 256, vector: hash}
+    mongod:
+      collections:
+      - ns: test.products
+        uuid: &products "09000000-0000-4000-8000-0000000000a1"
+        generate: {count: 150, doc: {description: "a red bicycle"}}
+    indexes:
+    - ns: test.products
+      name: ae
+      type: vectorSearch
+      definition: &definition
+        fields: [{type: autoEmbed, path: description, model: voyage-4, modality: text, numDimensions: 256, similarity: euclidean}]
+  steps:
+  - mongod: {mark: update}
+  - client: {stream: m, method: manage, send: {manageSearchIndex: products, collectionUUID: {$uuid: *products}, $db: test, userCommand: {updateSearchIndex: products, name: ae, definition: *definition}}}
+    expect: {reply: {ok: 1}}
+  - wait:
+      until: {mongod: {expectReceived: {since: update, match: {command: aggregate, ns: test.products, hint: {_id: 1}}, count: {$$gte: 1}}}}
+      timeoutMs: 60000

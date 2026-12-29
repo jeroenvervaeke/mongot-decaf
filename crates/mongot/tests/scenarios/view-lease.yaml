@@ -1,0 +1,100 @@
+# The checkpoint that a mongot keeps in the lease of a materialized view, in the format of the
+# conformance suite. To run it, put it in a copy of the suite:
+#   cp -r conformance /tmp/suite && cp crates/mongot/tests/scenarios/view-lease.yaml /tmp/suite/scenarios
+#   runner check --conformance /tmp/suite --image <image> --file view-lease
+# Every start of mongot looks the image name up again. To hand the view from one implementation to
+# the other, point the tag given to --image at the other image once the first container runs.
+area: vector
+description: The checkpoint in the lease of a materialized view.
+scenarios:
+
+- id: vector.lease.quiet-then-restart
+  title: A restart after a quiet time follows the change stream from a checkpoint of the quiet time
+  source:
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/IndexingWorkScheduler.java
+  tags: [restart, replication, needs-hook]
+  setup: &setup
+    files:
+    - {path: "<secretsDir>/query.key", content: "test-query-key", mode: "0600"}
+    - {path: "<secretsDir>/indexing.key", content: "test-indexing-key", mode: "0600"}
+    mongot:
+      config:
+        embedding: &embedding
+          providerEndpoint: "<embeddingUrl>"
+          queryKeyFile: "<secretsDir>/query.key"
+          indexingKeyFile: "<secretsDir>/indexing.key"
+          isAutoEmbeddingViewWriter: true
+    embedding: {model: voyage-4, dimensions: 256, vector: hash}
+    mongod:
+      collections:
+      - ns: test.products
+        uuid: &products "09000000-0000-4000-8000-0000000000a1"
+        generate: {count: 150, doc: {description: "a red bicycle"}}
+    indexes:
+    - ns: test.products
+      name: ae
+      type: vectorSearch
+      definition: &definition
+        fields: [{type: autoEmbed, path: description, model: voyage-4, modality: text, numDimensions: 256, similarity: euclidean}]
+  steps:
+  - mongod: {find: {db: __mdb_internal_search, collection: auto_embedding_leases, filter: {}}}
+    capture: {early: docs.0.commitInfo}
+  - wait: {ms: 12000}
+  - mongod: {find: {db: __mdb_internal_search, collection: auto_embedding_leases, filter: {}}}
+    expect: {docs: [{$$partial: {commitInfo: {$$ne: {$$ref: early}}}}]}
+  - mongod: {mark: restart}
+  - mongot: restart
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
+  - mongod: {expectReceived: {since: restart, match: {command: aggregate, ns: test.products, hint: {_id: 1}}, count: 0}}
+  - mongod: {expectReceived: {since: restart, match: {command: aggregate, ns: test.products}, count: {$$gte: 1}}}
+
+- id: vector.lease.takeover-in-a-scan
+  title: A mongot without data of its own continues the scan of a view where another one stopped
+  source:
+  - src/main/java/com/xgen/mongot/replication/mongodb/initialsync/BufferlessCollectionScanner.java
+  - src/main/java/com/xgen/mongot/replication/mongodb/common/BufferlessIdOrderInitialSyncResumeInfo.java
+  tags: [restart, replication, fault, needs-hook]
+  setup:
+    <<: *setup
+    indexes: []
+  steps:
+  # The first batch of a scan has 101 documents; the scan waits for the second one.
+  - mongod: {fault: {match: {command: getMore, ns: test.products}, times: always, delayMs: 120000}}
+  - client:
+      stream: m
+      method: manage
+      send:
+        manageSearchIndex: products
+        collectionUUID: {$uuid: *products}
+        $db: test
+        userCommand:
+          createSearchIndexes: products
+          indexes: [{name: ae, type: vectorSearch, definition: *definition}]
+    expect: {reply: {$$partial: {ok: 1}}}
+  - wait:
+      until:
+        mongod: {find: {db: __mdb_internal_search, collection: auto_embedding_leases, filter: {}}}
+        expect: {docs: [{$$partial: {commitInfo: {$$regex: "initialSyncResumeInfo.*bufferlessInitialSync.*lastScannedId"}}}]}
+      timeoutMs: 60000
+  - mongod: {find: {db: __mdb_internal_search, collection: auto_embedding_leases, filter: {}}}
+    capture: {view: docs.0._id}
+  - mongot: stop
+  # Changes before and after the checkpoint, while no mongot runs.
+  - mongod: {delete: {ns: test.products, filter: {_id: 50}}}
+  - mongod: {delete: {ns: test.products, filter: {_id: 140}}}
+  - mongod: {insert: {ns: test.products, docs: [{_id: 0.5, description: "a blue car"}]}}
+  - mongod: {clearFaults: true}
+  - mongod: {mark: takeover}
+  - mongot: {restartWithConfig: {embedding: *embedding, storage: {dataPath: "<dataDir>/second"}}}
+  - wait: {index: {ns: test.products, name: ae, status: READY}, timeoutMs: 180000}
+  # The scan started at the checkpoint, not at the first document.
+  - mongod:
+      expectReceived:
+        since: takeover
+        match: {command: aggregate, ns: test.products, hint: {_id: 1}}
+        count: 1
+        first: {$$partial: {pipeline: [$sort: {_id: 1}, $match: {$expr: {$gte: ["$_id", 101]}}, $$rest: true]}}
+  - mongod: {find: {db: __mdb_internal_search, collection: {$$ref: view}, filter: {}}}
+    expect: {docs: {$$len: 149}}
+  - mongod: {find: {db: __mdb_internal_search, collection: {$$ref: view}, filter: {_id: {$in: [0.5, 50, 140]}}}}
+    expect: {docs: [{$$partial: {_id: 0.5}}]}

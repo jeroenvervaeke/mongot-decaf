@@ -1,0 +1,156 @@
+# The lowerBound count of sorted searches with more than the hits threshold of matches, in the format
+# of the conformance suite. `view-lease.yaml` says how to run it.
+#
+# index/lucene/LuceneOperatorSearchManager.java:36-43 passes the count threshold (default 1000) as
+# the hits threshold of TopFieldCollectorManager (index/lucene/AbstractLuceneSearchManager.java:56-61),
+# and the count is totalHits (index/lucene/LuceneMetaResultsBuilder.java:83). Lucene counts every
+# hit up to max(threshold, batch size) and then lets the sort comparators skip documents
+# (TopFieldCollector.java:73-110, 335). How many it still counts after that depends on how the
+# index is split into segments, which differs between two builds of the same documents: three
+# fresh builds of 3000 documents gave 2437, 2056 and 1820 for a double sort, and three builds of
+# 1M documents gave 20244, 48416 and 46233 for an ascending int64 sort. So for a sort on fields
+# only the bounds are fixed: more than the threshold and at most the true count, as in
+# query.count.lower-bound-above-threshold (07a). A sort with the score counted every match on
+# every build of 3000 documents: led by the ascending score nothing skips documents
+# (RelevanceComparator has no competitive iterator, and TopFieldCollector.java:340-351 sets no
+# minimum score), and with equal scores neither the minimum score nor a field comparator that
+# keeps ties (Pruning.GREATER_THAN, FieldValueHitQueue.java:141) has anything to skip. Below the
+# threshold the count is exact.
+area: query
+description: The lowerBound count of sorted searches with more matches than the hits threshold.
+scenarios:
+
+- id: query.sort-count.int64
+  title: An int64 sort over 1500 matches counts more than the default threshold and at most 1500
+  source: &source
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneOperatorSearchManager.java
+  - src/main/java/com/xgen/mongot/index/lucene/AbstractLuceneSearchManager.java
+  - src/main/java/com/xgen/mongot/index/lucene/LuceneMetaResultsBuilder.java
+  tags: []
+  setup: &setup
+    mongod:
+      topology: replicaSet
+      collections:
+      - ns: test.many
+        uuid: "c0ffee0c-0000-4000-8000-000000000001"
+        generate: {count: 1500, doc: {l: {$numberLong: "7"}, r: 2.5, d: {$date: {$numberLong: "1704067200000"}}, t: k, body: x}}
+    indexes:
+    - ns: test.many
+      name: default
+      type: search
+      definition:
+        mappings:
+          dynamic: false
+          fields:
+            l: {type: number, representation: int64}
+            r: {type: number}
+            d: {type: date}
+            t: {type: token}
+            body: {type: string}
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: &send {search: many, $db: test, collectionUUID: {$uuid: "c0ffee0c-0000-4000-8000-000000000001"}, cursorOptions: {batchSize: 5}, query: {text: {query: x, path: body}, sort: {l: 1}}}
+    expect: &above
+      reply:
+        cursor: {id: {$$ne: {$numberLong: "0"}}, ns: test.many, nextBatch: {$$len: 5}}
+        vars: {SEARCH_META: {count: {lowerBound: {$$gte: {$numberLong: "1001"}, $$lte: {$numberLong: "1500"}}}}}
+        ok: 1
+
+- id: query.sort-count.double
+  title: A double sort over 1500 matches counts more than the default threshold and at most 1500
+  source: *source
+  tags: []
+  setup: *setup
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {<<: *send, query: {text: {query: x, path: body}, sort: {r: -1}, count: {type: lowerBound}}}
+    expect: *above
+
+- id: query.sort-count.date
+  title: A date sort over 1500 matches counts more than the default threshold and at most 1500
+  source: *source
+  tags: []
+  setup: *setup
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {<<: *send, query: {text: {query: x, path: body}, sort: {d: -1}}}
+    expect: *above
+
+- id: query.sort-count.token
+  title: A token sort over 1500 matches counts more than the default threshold and at most 1500
+  source: *source
+  tags: []
+  setup: *setup
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {<<: *send, query: {text: {query: x, path: body}, sort: {t: 1}}}
+    expect: *above
+
+- id: query.sort-count.score
+  title: A sort on the score counts every match
+  source: *source
+  tags: []
+  setup: *setup
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {<<: *send, query: {text: {query: x, path: body}, sort: {s: {$meta: searchScore}}}}
+    expect: &every
+      reply:
+        cursor: {id: {$$ne: {$numberLong: "0"}}, ns: test.many, nextBatch: {$$len: 5}}
+        vars: {SEARCH_META: {count: {lowerBound: {$numberLong: "1500"}}}}
+        ok: 1
+
+- id: query.sort-count.score-ascending
+  title: A sort on the ascending score counts every match
+  source: *source
+  tags: []
+  setup: *setup
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {<<: *send, query: {text: {query: x, path: body}, sort: {s: {$meta: searchScore, order: 1}}}}
+    expect: *every
+
+- id: query.sort-count.int64-then-score
+  title: A sort on a field and then the score counts every match
+  source: *source
+  tags: []
+  setup: *setup
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {<<: *send, query: {text: {query: x, path: body}, sort: {l: 1, s: {$meta: searchScore}}}}
+    expect: *every
+
+- id: query.sort-count.threshold-above-matches
+  title: A sort with a threshold above the matches counts every match, and so does count total
+  source: *source
+  tags: []
+  setup: *setup
+  steps:
+  - client:
+      stream: s1
+      method: search
+      send: {<<: *send, query: {text: {query: x, path: body}, sort: {r: -1}, count: {type: lowerBound, threshold: 2000}}}
+    expect: *every
+  - client:
+      stream: s2
+      method: search
+      send: {<<: *send, query: {text: {query: x, path: body}, sort: {l: -1}, count: {type: total}}}
+    expect:
+      reply:
+        cursor: {id: {$$ne: {$numberLong: "0"}}, ns: test.many, nextBatch: {$$len: 5}}
+        vars: {SEARCH_META: {count: {total: {$numberLong: "1500"}}}}
+        ok: 1
